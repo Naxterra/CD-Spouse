@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace nax::sj {
+
+struct SpouseJobsConfig {
+    bool enabled = true;
+    bool preserve_witches = true;
+    bool preserve_all_job_npcs = true;
+    bool live_dynamic_guard = true;
+    bool audio_feedback = true;
+    uint32_t hotkey_toggle = 0; // None by default (no collision with sibling plugins)
+    uint32_t hotkey_dump = 0;   // None by default
+};
+
+enum class ConfigLoadStatus {
+    Loaded,
+    Created,
+    FailedToWriteDefault,
+};
+
+SpouseJobsConfig default_config() noexcept;
+SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept;
+SpouseJobsConfig parse_config_text(const std::string& text);
+std::string serialize_config(const SpouseJobsConfig& cfg);
+
+ConfigLoadStatus load_or_create_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg);
+bool reload_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg);
+bool save_config_file(const std::wstring& path, const SpouseJobsConfig& cfg);
+
+uint32_t parse_hotkey_value(const std::string& raw, uint32_t fallback) noexcept;
+std::string hotkey_name(uint32_t vk);
+bool is_supported_hotkey(uint32_t vk) noexcept;
+
+} // namespace nax::sj

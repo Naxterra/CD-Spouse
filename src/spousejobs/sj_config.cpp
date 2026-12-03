@@ -1,0 +1,228 @@
+#include "sj_config.h"
+
+#include "../common/hotkey_chord.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace nax::sj {
+
+namespace {
+
+std::string trim(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string strip_utf8_bom(std::string s) {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+    return s;
+}
+
+bool parse_bool(const std::string& val, bool fallback) noexcept {
+    const std::string v = to_lower(trim(val));
+    if (v == "1" || v == "true" || v == "yes" || v == "on") {
+        return true;
+    }
+    if (v == "0" || v == "false" || v == "no" || v == "off") {
+        return false;
+    }
+    return fallback;
+}
+
+bool write_file_atomic(const std::wstring& path, const std::string& content) {
+    const std::wstring tmp_path = path + L".tmp";
+    {
+        std::ofstream out(tmp_path.c_str(), std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool read_file_text(const std::wstring& path, std::string& out_text) {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) {
+        return false;
+    }
+    out_text = ss.str();
+    return true;
+}
+
+} // namespace
+
+bool is_supported_hotkey(uint32_t vk) noexcept {
+    return nax::hk::is_safe_hotkey_chord(vk);
+}
+
+uint32_t parse_hotkey_value(const std::string& raw, uint32_t fallback) noexcept {
+    uint32_t parsed = 0;
+    if (!nax::hk::parse_hotkey_chord(raw, parsed)) {
+        return fallback;
+    }
+    return is_supported_hotkey(parsed) ? parsed : fallback;
+}
+
+std::string hotkey_name(uint32_t chord) {
+    const uint32_t vk = nax::hk::chord_vk(chord);
+    if (vk >= '0' && vk <= '9') {
+        return nax::hk::format_modifier_prefix(nax::hk::chord_mods(chord)) + "D" + std::string(1, static_cast<char>(vk));
+    }
+    return nax::hk::format_hotkey_chord(chord);
+}
+
+SpouseJobsConfig default_config() noexcept {
+    return SpouseJobsConfig{};
+}
+
+SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
+    if (!is_supported_hotkey(cfg.hotkey_toggle)) {
+        cfg.hotkey_toggle = 0;
+    }
+    if (!is_supported_hotkey(cfg.hotkey_dump)) {
+        cfg.hotkey_dump = 0;
+    }
+    if (cfg.hotkey_toggle != 0 && cfg.hotkey_toggle == cfg.hotkey_dump) {
+        cfg.hotkey_dump = 0;
+    }
+    return cfg;
+}
+
+SpouseJobsConfig parse_config_text(const std::string& text) {
+    SpouseJobsConfig cfg = default_config();
+    std::istringstream iss(strip_utf8_bom(text));
+    std::string line;
+    std::string section;
+
+    while (std::getline(iss, line)) {
+        const size_t hash_pos = line.find('#');
+        const size_t semi_pos = line.find(';');
+        const size_t cut = std::min(hash_pos, semi_pos);
+        if (cut != std::string::npos) {
+            line.erase(cut);
+        }
+        line = trim(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (line.front() == '[' && line.back() == ']') {
+            section = to_lower(trim(line.substr(1, line.size() - 2)));
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = to_lower(trim(line.substr(0, eq)));
+        const std::string val = trim(line.substr(eq + 1));
+
+        if (section.empty() || section == "general") {
+            if (key == "enabled") cfg.enabled = parse_bool(val, cfg.enabled);
+            else if (key == "preservewitches") cfg.preserve_witches = parse_bool(val, cfg.preserve_witches);
+            else if (key == "preservealljobnpcs") cfg.preserve_all_job_npcs = parse_bool(val, cfg.preserve_all_job_npcs);
+            else if (key == "livedynamicguard") cfg.live_dynamic_guard = parse_bool(val, cfg.live_dynamic_guard);
+            else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
+        } else if (section == "hotkeys") {
+            if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
+            else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
+        }
+    }
+
+    return clamp_config(cfg);
+}
+
+std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
+    const SpouseJobsConfig cfg = clamp_config(raw_cfg);
+    std::ostringstream out;
+    out << "; Nax-SpouseJobs configuration (Crimson Desert)\n";
+    out << "; Preserves Witch stores, merchant shops, blacksmiths, stables, and other NpcInfo services on married spouses.\n\n";
+    out << "[General]\n";
+    out << "Enabled=" << (cfg.enabled ? 1 : 0) << "\n";
+    out << "PreserveWitches=" << (cfg.preserve_witches ? 1 : 0) << "\n";
+    out << "PreserveAllJobNpcs=" << (cfg.preserve_all_job_npcs ? 1 : 0) << "\n";
+    out << "LiveDynamicGuard=" << (cfg.live_dynamic_guard ? 1 : 0) << "\n";
+    out << "AudioFeedback=" << (cfg.audio_feedback ? 1 : 0) << "\n\n";
+    out << "[Hotkeys]\n";
+    out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
+    out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
+    out << "DumpSpouseStatus=" << hotkey_name(cfg.hotkey_dump) << "\n";
+    return out.str();
+}
+
+ConfigLoadStatus load_or_create_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg) {
+    std::string text;
+    if (read_file_text(path, text)) {
+        out_cfg = parse_config_text(text);
+        return ConfigLoadStatus::Loaded;
+    }
+    out_cfg = default_config();
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return ConfigLoadStatus::FailedToWriteDefault;
+    }
+    const std::string content = serialize_config(out_cfg);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return ConfigLoadStatus::FailedToWriteDefault;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != static_cast<DWORD>(content.size())) {
+        DeleteFileW(path.c_str());
+        return ConfigLoadStatus::FailedToWriteDefault;
+    }
+    return ConfigLoadStatus::Created;
+}
+
+bool reload_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg) {
+    std::string text;
+    if (!read_file_text(path, text) || text.empty()) {
+        return false;
+    }
+    out_cfg = parse_config_text(text);
+    return true;
+}
+
+bool save_config_file(const std::wstring& path, const SpouseJobsConfig& cfg) {
+    return write_file_atomic(path, serialize_config(cfg));
+}
+
+} // namespace nax::sj

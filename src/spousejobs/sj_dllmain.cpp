@@ -1,0 +1,322 @@
+#include "sj_config.h"
+#include "sj_game_api.h"
+
+#include "../common/hotkey_chord.h"
+#include "../common/logger.h"
+#include "../common/ui_sound.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cwctype>
+#include <string>
+#include <vector>
+
+namespace {
+
+HMODULE g_self_module = nullptr;
+std::atomic<bool> g_stop_requested{false};
+std::atomic<nax::sj::SimulationTickFn> g_orig_tick_fn{nullptr};
+
+std::wstring g_ini_path;
+FILETIME g_ini_mtime{};
+nax::sj::SpouseJobsConfig g_cfg{};
+nax::sj::SpouseJobsBridge g_bridge{};
+
+uint64_t g_last_reload_check_ms = 0;
+uint64_t g_last_catalog_attempt_ms = 0;
+uint64_t g_last_guard_ms = 0;
+bool g_in_tick = false;
+bool g_tables_reconciled = false;
+bool g_prev_toggle_down = false;
+bool g_prev_dump_down = false;
+
+std::wstring to_lower_w(std::wstring s) {
+    for (wchar_t& c : s) {
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    return s;
+}
+
+std::wstring get_module_path(HMODULE mod) {
+    std::vector<wchar_t> buf(MAX_PATH);
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) return std::wstring(buf.data(), len);
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
+}
+
+std::wstring get_module_dir(HMODULE mod) {
+    const std::wstring path = get_module_path(mod);
+    if (path.empty()) return L".";
+    const size_t slash = path.find_last_of(L"\\/");
+    return (slash != std::wstring::npos) ? path.substr(0, slash) : L".";
+}
+
+bool is_game_host_process() {
+    const std::wstring exe = to_lower_w(get_module_path(nullptr));
+    const size_t slash = exe.find_last_of(L"\\/");
+    const std::wstring base = (slash != std::wstring::npos) ? exe.substr(slash + 1) : exe;
+    return base == L"crimsondesert.exe";
+}
+
+bool get_file_mtime(const std::wstring& path, FILETIME& out_ft) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    out_ft = fad.ftLastWriteTime;
+    return true;
+}
+
+bool is_current_process_foreground() noexcept {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void sync_hotkeys() noexcept {
+    g_prev_toggle_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle);
+    g_prev_dump_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_dump);
+}
+
+bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
+    return nax::hk::consume_chord_rising_edge_async(chord, prev_down);
+}
+
+bool maybe_hot_reload_config(uint64_t now_ms) {
+    if (now_ms >= g_last_reload_check_ms && (now_ms - g_last_reload_check_ms) < 500) {
+        return false;
+    }
+    g_last_reload_check_ms = now_ms;
+
+    FILETIME ft{};
+    if (!get_file_mtime(g_ini_path, ft)) return false;
+    if (ft.dwLowDateTime == g_ini_mtime.dwLowDateTime && ft.dwHighDateTime == g_ini_mtime.dwHighDateTime) {
+        return false;
+    }
+
+    nax::sj::SpouseJobsConfig reloaded = g_cfg;
+    if (!nax::sj::reload_config_file(g_ini_path, reloaded)) {
+        return false;
+    }
+    g_ini_mtime = ft;
+    g_cfg = reloaded;
+    sync_hotkeys();
+    nax::Logger::instance().info(
+        "Hot-reloaded NaxSpouseJobs.ini: Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d",
+        g_cfg.enabled ? 1 : 0,
+        g_cfg.preserve_witches ? 1 : 0,
+        g_cfg.preserve_all_job_npcs ? 1 : 0,
+        g_cfg.live_dynamic_guard ? 1 : 0);
+    return true;
+}
+
+struct ReentrancyGuard {
+    bool& flag;
+    explicit ReentrancyGuard(bool& f) : flag(f) { flag = true; }
+    ~ReentrancyGuard() { flag = false; }
+};
+
+void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
+    if (auto orig = g_orig_tick_fn.load(std::memory_order_acquire)) {
+        orig(self, active);
+    }
+
+    if (g_stop_requested.load(std::memory_order_acquire) || g_in_tick) {
+        return;
+    }
+    ReentrancyGuard guard(g_in_tick);
+
+    const uint64_t now_ms = GetTickCount64();
+
+    // 1. Hot-reload INI changes off the heavy path and reconcile CharacterInfo fallback tables when changed.
+    bool needs_reconcile = !g_tables_reconciled;
+    if (maybe_hot_reload_config(now_ms)) {
+        needs_reconcile = true;
+    }
+
+    // 2. Drain any server-shard dynamic guard feedback.
+    g_bridge.drain_server_feedback();
+
+    // 3. Process optional hotkeys while foreground (exact modifier match per bound chord).
+    if (is_current_process_foreground()) {
+        if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
+            g_cfg.enabled = !g_cfg.enabled;
+            needs_reconcile = true;
+            if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
+                get_file_mtime(g_ini_path, g_ini_mtime);
+            }
+            if (g_cfg.audio_feedback) {
+                nax::play_ui_sound_async(g_cfg.enabled ? nax::UiSoundKind::ToggleOn : nax::UiSoundKind::ToggleOff);
+            }
+        }
+        if (consume_rising_edge(g_cfg.hotkey_dump, g_prev_dump_down)) {
+            g_bridge.dump_diagnostics(g_cfg);
+            if (g_cfg.audio_feedback) {
+                nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+            }
+        }
+    } else {
+        sync_hotkeys();
+    }
+
+    // 4. Track world readiness and cleanly restore foreign CharacterInfo buffers when returning to main menu / exiting.
+    bool world_ready = false;
+    bool is_loading = false;
+    bool left_world_cleanly = false;
+    const bool in_world = g_bridge.update_world_readiness(now_ms, world_ready, is_loading, left_world_cleanly);
+    if (left_world_cleanly) {
+        g_bridge.restore_all_character_tables_quiesced();
+        g_tables_reconciled = false;
+    }
+
+    // 5. Reconcile CharacterInfo + 0x200 static job interactions during save loading or while in-world
+    // (never re-patching on the title/main menu so clean game exit always tears down original engine pointers).
+    if (needs_reconcile && !left_world_cleanly && (is_loading || in_world)) {
+        const bool throttle_ok = g_tables_reconciled ||
+            g_last_catalog_attempt_ms == 0 ||
+            (now_ms >= g_last_catalog_attempt_ms && (now_ms - g_last_catalog_attempt_ms) >= 1000u);
+        if (throttle_ok) {
+            g_last_catalog_attempt_ms = now_ms;
+            nax::sj::ReconcileSummary summary{};
+            if (g_bridge.reconcile_character_tables(g_cfg, !in_world, summary)) {
+                g_tables_reconciled = true;
+            }
+        }
+    }
+
+    // 6. Run periodic Tier 1 live guard only while world is settled (past loading screens).
+    if (!world_ready || active == 0) {
+        return;
+    }
+    if (g_last_guard_ms == 0 || (now_ms - g_last_guard_ms) >= 1000u) {
+        g_last_guard_ms = now_ms;
+        g_bridge.run_live_dynamic_guard(g_cfg, now_ms);
+    }
+}
+
+DWORD WINAPI bootstrap_thread(LPVOID param) {
+    HMODULE thread_ref = reinterpret_cast<HMODULE>(param);
+
+    if (!is_game_host_process()) {
+        if (thread_ref) {
+            FreeLibraryAndExitThread(thread_ref, 0);
+        }
+        return 0;
+    }
+
+    const std::wstring dir = get_module_dir(g_self_module);
+    g_ini_path = dir + L"\\NaxSpouseJobs.ini";
+    const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
+
+    nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
+    nax::Logger::instance().info("Nax-SpouseJobs v1.0.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+        GetCurrentProcessId());
+
+    const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
+    if (cfg_status == nax::sj::ConfigLoadStatus::Loaded || cfg_status == nax::sj::ConfigLoadStatus::Created) {
+        get_file_mtime(g_ini_path, g_ini_mtime);
+    }
+    nax::Logger::instance().info(
+        "Config ready: Enabled=%d PreserveWitches=%d PreserveAllJobNpcs=%d LiveDynamicGuard=%d ToggleKey=%s DumpKey=%s",
+        g_cfg.enabled ? 1 : 0,
+        g_cfg.preserve_witches ? 1 : 0,
+        g_cfg.preserve_all_job_npcs ? 1 : 0,
+        g_cfg.live_dynamic_guard ? 1 : 0,
+        nax::sj::hotkey_name(g_cfg.hotkey_toggle).c_str(),
+        nax::sj::hotkey_name(g_cfg.hotkey_dump).c_str());
+
+    // Grace delay so DRM startup and sibling ASI plugins settle cleanly.
+    for (int i = 0; i < 25 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
+        Sleep(100);
+    }
+    if (g_stop_requested.load(std::memory_order_acquire)) {
+        nax::Logger::instance().shutdown();
+        if (thread_ref) {
+            FreeLibraryAndExitThread(thread_ref, 0);
+        }
+        return 0;
+    }
+
+    const uintptr_t exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!g_bridge.initialize(exe_base)) {
+        nax::Logger::instance().error("Symbol resolution failed; Nax-SpouseJobs remains idle.");
+        nax::Logger::instance().shutdown();
+        if (thread_ref) {
+            FreeLibraryAndExitThread(thread_ref, 0);
+        }
+        return 0;
+    }
+
+    // Pin module before installing the simulation-thread heap vtable hook.
+    HMODULE pinned_mod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&nax_sj_simulation_tick_hook),
+            &pinned_mod)) {
+        nax::Logger::instance().error("Failed to pin NaxSpouseJobs.asi before hooking (err=%lu).", GetLastError());
+        nax::Logger::instance().shutdown();
+        if (thread_ref) {
+            FreeLibraryAndExitThread(thread_ref, 0);
+        }
+        return 0;
+    }
+
+    sync_hotkeys();
+
+    bool logged_ready = false;
+    while (!g_stop_requested.load(std::memory_order_acquire)) {
+        if (g_bridge.ensure_tick_vtable_hook(&nax_sj_simulation_tick_hook, g_orig_tick_fn)) {
+            if (!logged_ready) {
+                logged_ready = true;
+                nax::Logger::instance().info("Nax-SpouseJobs active (zero code patches).");
+                nax::Logger::instance().flush();
+            }
+            nax::Logger::instance().flush_if_dirty();
+            Sleep(1000);
+        } else {
+            nax::Logger::instance().flush_if_dirty();
+            Sleep(250);
+        }
+    }
+
+    nax::Logger::instance().shutdown();
+    if (thread_ref) {
+        FreeLibraryAndExitThread(thread_ref, 0);
+    }
+    return 0;
+}
+
+} // namespace
+
+BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpv_reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self_module = mod;
+        DisableThreadLibraryCalls(mod);
+
+        HMODULE thread_ref = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&DllMain),
+                &thread_ref)) {
+            HANDLE h = CreateThread(nullptr, 0, bootstrap_thread, thread_ref, 0, nullptr);
+            if (h) {
+                CloseHandle(h);
+            }
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_stop_requested.store(true, std::memory_order_release);
+        g_bridge.notify_shutdown();
+        if (lpv_reserved != nullptr) {
+            return TRUE;
+        }
+    }
+    return TRUE;
+}

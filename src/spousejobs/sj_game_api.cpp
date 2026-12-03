@@ -1,0 +1,1809 @@
+#include "sj_game_api.h"
+
+#include "../common/aob_scanner.h"
+#include "../common/logger.h"
+
+#include <windows.h>
+#include <intrin.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace nax::sj {
+
+namespace {
+
+constexpr uint16_t kOpcodePickUpItemOnceTimer = 0x080E;
+constexpr uint8_t kActorTypeGimmick = 7;
+constexpr size_t kInfoEntryStride = 0x30;
+constexpr size_t kDynamicInteractionStride = 0x38;
+constexpr size_t kMaxServerHandlerSize = 0x40;
+constexpr size_t kServerHandlerVtableSlots = 8;
+constexpr uint64_t kPostLoadSettleMs = 2000;
+constexpr uint32_t kMaxLoadedActors = 8192;
+constexpr uint64_t kServerDynamicCooldownMs = 3000;
+constexpr uint64_t kServerCmdSlotTimeoutMs = 3000;
+
+// ClientActorManager + 0x118 per-frame tick helper vtable slot (+0x188 / 8 = 49).
+constexpr size_t kTickObjOffset = 0x118;
+constexpr size_t kTickVtableSlot = 0x188 / sizeof(uintptr_t); // 49
+constexpr size_t kMaxVtableSlots = 512;
+constexpr uintptr_t kVtableChainMagic = 0x4E4158565443484BULL; // "NAXVTCHK"
+constexpr size_t kMaxVtableChainEntries = 8;
+
+using FnGetTrocHandlerMgr = void*(__fastcall*)();
+using FnFindTrocHandler = void*(__fastcall*)(void* mgr_unused, uint16_t opcode, uint32_t table_ver);
+using FnAllocServerTimerTask = void*(__fastcall*)(void* unused, uint32_t payload_size);
+using FnPostServerTimerPacket = void(__fastcall*)(void* server_net, void* task, void* handler, uint8_t force_queue);
+using FnActorReadLock = void(__fastcall*)(void* lock_out, void* actor_lock_ptr);
+using FnActorWriteLock = void*(__fastcall*)(void* guard_out, void* actor_lock_ptr, uint8_t priority_flag);
+using FnActorWriteUnlock = void(__fastcall*)(void* guard);
+using FnGetLivingTogetherEntry = const uint8_t*(__fastcall*)(const void* misc_comp, uint16_t player_char_idx, const uint32_t* npc_id_ptr);
+using FnDynInteractionGrow = void(__fastcall*)(void* dyn_array, uint32_t min_capacity);
+using FnFindActorByKey = void(__fastcall*)(void* server_actor_mgr, void* actor_ref_out, uint32_t actor_key);
+using FnActorRefRelease = void(__fastcall*)(void* actor_ref);
+
+// Exact 13-byte (0x0D) wire token matching the cloned 0x080E Troc handler payload contract.
+#pragma pack(push, 1)
+struct NaxServerSpouseWireToken {
+    uint16_t opcode = kOpcodePickUpItemOnceTimer;
+    uint8_t tag = 0xFCu;
+    uint32_t magic = 0x4A53584Eu; // 'NXSJ'
+    uint32_t seq = 0;
+    uint16_t slot_idx = 0;
+};
+#pragma pack(pop)
+static_assert(sizeof(NaxServerSpouseWireToken) == 0x0D, "NaxServerSpouseWireToken must match 13-byte 0x080E contract");
+
+struct NaxServerSpouseCmd {
+    uint32_t seq = 0;
+    uint32_t target_actor_key = 0;
+    uint16_t expected_char_idx = kInvalidIndex16;
+    uint16_t job_key = kInvalidIndex16;
+    uint16_t shop_360_idx = kInvalidIndex16;
+    uint16_t shop_120_idx = kInvalidIndex16;
+    uint16_t func_talk_360_idx = kInvalidIndex16;
+};
+
+constexpr size_t kServerCmdSlotCount = 16; // power of 2
+struct NaxServerSpouseCmdSlot {
+    std::atomic<uint32_t> ready_seq{0};
+    std::atomic<uint64_t> dispatched_ms{0};
+    NaxServerSpouseCmd data{};
+};
+
+struct ServerSpouseFeedback {
+    uint32_t actor_key = 0;
+    uint16_t job_key = kInvalidIndex16;
+    uint8_t status = 0; // 0=ignored/not-needed, 1=appended, 2=already-present, 3=actor-not-found, 4=fault
+    uint32_t new_count = 0;
+};
+
+constexpr uint32_t kFeedbackRingCap = 16; // power of 2
+struct ServerFeedbackRing {
+    std::atomic<uint32_t> write_idx{0};
+    std::atomic<uint32_t> read_idx{0};
+    ServerSpouseFeedback items[kFeedbackRingCap] = {};
+};
+
+ResolvedSpouseSymbols g_server_syms{};
+std::atomic<bool> g_server_syms_ready{false};
+std::atomic<bool> g_server_shutdown{false};
+std::atomic<uint32_t> g_server_cmd_seq{1};
+NaxServerSpouseCmdSlot g_server_cmd_slots[kServerCmdSlotCount]{};
+
+alignas(16) uint8_t g_spouse_handler_storage[kMaxServerHandlerSize] = {};
+uintptr_t g_spouse_handler_vtable_storage[kServerHandlerVtableSlots + 1] = {};
+std::atomic<bool> g_spouse_handler_ready{false};
+
+ServerFeedbackRing& feedback_ring() {
+    static ServerFeedbackRing ring;
+    return ring;
+}
+
+void push_server_feedback(const ServerSpouseFeedback& item) noexcept {
+    auto& ring = feedback_ring();
+    const uint32_t w = ring.write_idx.load(std::memory_order_relaxed);
+    const uint32_t r = ring.read_idx.load(std::memory_order_acquire);
+    if ((w - r) >= kFeedbackRingCap) {
+        return;
+    }
+    ring.items[w & (kFeedbackRingCap - 1u)] = item;
+    ring.write_idx.store(w + 1u, std::memory_order_release);
+}
+
+bool is_in_module(uintptr_t va, uintptr_t module_base, uint32_t image_size) noexcept {
+    if (!va || !module_base || image_size == 0) return false;
+    return va >= module_base && (va - module_base) < static_cast<uintptr_t>(image_size);
+}
+
+bool is_in_range(uintptr_t va, uintptr_t base, size_t size) noexcept {
+    if (!va || !base || size == 0) return false;
+    return va >= base && (va - base) < size;
+}
+
+bool is_executable_code_ptr(uintptr_t va) noexcept {
+    if (va < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const DWORD prot = mbi.Protect & 0xFFu;
+    return prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
+           prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool has_valid_engine_tls() noexcept {
+    __try {
+        auto** tls_array = reinterpret_cast<void**>(__readgsqword(0x58));
+        if (!tls_array) return false;
+        return tls_array[0] != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_resolve_rip_checked(const uint8_t* instr_ptr, uintptr_t instr_va,
+    const uint8_t* expected_prefix, size_t prefix_len, size_t disp_offset, size_t instr_len,
+    uintptr_t& out_target) noexcept {
+    out_target = 0;
+    __try {
+        if (!instr_ptr) return false;
+        if (expected_prefix && prefix_len > 0 && std::memcmp(instr_ptr, expected_prefix, prefix_len) != 0) {
+            return false;
+        }
+        out_target = nax::resolve_rip_relative(instr_ptr, instr_va, disp_offset, instr_len);
+        return out_target != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_target = 0;
+        return false;
+    }
+}
+
+struct TickObjProbe {
+    void* tick_obj = nullptr;
+    uintptr_t* orig_vtable = nullptr;
+    uintptr_t orig_rtti_col = 0;
+    uintptr_t orig_fn_va = 0;
+    size_t slot_count = 0;
+    bool chained_from_other_asi = false;
+    size_t prior_chain_count = 0;
+    uintptr_t prior_chain[kMaxVtableChainEntries] = {};
+};
+
+bool seh_probe_tick_obj(const ResolvedSpouseSymbols& syms, void* already_hooked_obj,
+    uintptr_t* already_hooked_vt, SimulationTickFn self_hook_fn,
+    TickObjProbe& out, bool& out_already_hooked) noexcept {
+    out = TickObjProbe{};
+    out_already_hooked = false;
+    __try {
+        if (!syms.g_game_client || !syms.code_base || syms.code_size == 0) return false;
+        auto* game_client = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!game_client) return false;
+        auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(game_client + 0x30);
+        if (!actor_mgr) return false;
+        void* tick_obj = *reinterpret_cast<void* const*>(actor_mgr + kTickObjOffset);
+        if (!tick_obj) return false;
+        auto* cur_vt = *reinterpret_cast<uintptr_t* const*>(tick_obj);
+        if (!cur_vt) return false;
+
+        const uintptr_t vt_va = reinterpret_cast<uintptr_t>(cur_vt);
+        const bool vt_in_exe = is_in_module(vt_va, syms.module_base, syms.image_size);
+        const uintptr_t self_va = reinterpret_cast<uintptr_t>(self_hook_fn);
+
+        if (tick_obj == already_hooked_obj && (cur_vt == already_hooked_vt || cur_vt[kTickVtableSlot] == self_va)) {
+            out_already_hooked = true;
+            return true;
+        }
+
+        for (size_t i = 0; i < kTickVtableSlot; ++i) {
+            if (!is_in_range(cur_vt[i], syms.code_base, syms.code_size)) {
+                return false;
+            }
+        }
+
+        const uintptr_t fn_va = cur_vt[kTickVtableSlot];
+        bool chained = false;
+        if (vt_in_exe) {
+            static constexpr uint8_t kExpectedStub[7] = {0x88, 0x91, 0xD6, 0x01, 0x00, 0x00, 0xC3};
+            if (!is_in_range(fn_va, syms.code_base, syms.code_size) ||
+                fn_va + sizeof(kExpectedStub) > syms.code_base + syms.code_size ||
+                std::memcmp(reinterpret_cast<const void*>(fn_va), kExpectedStub, sizeof(kExpectedStub)) != 0) {
+                return false;
+            }
+        } else {
+            if (fn_va == self_va || !is_executable_code_ptr(fn_va)) return false;
+            if (!is_in_module(cur_vt[-1], syms.module_base, syms.image_size)) return false;
+            chained = true;
+        }
+
+        size_t count = kTickVtableSlot + 1;
+        for (size_t i = kTickVtableSlot + 1; i < kMaxVtableSlots; ++i) {
+            if (!is_in_range(cur_vt[i], syms.code_base, syms.code_size)) {
+                break;
+            }
+            ++count;
+        }
+
+        size_t prior_count = 0;
+        if (!vt_in_exe && cur_vt[count] == 0 && cur_vt[count + 1] == kVtableChainMagic) {
+            const size_t footer_cnt = static_cast<size_t>(cur_vt[count + 2]);
+            if (footer_cnt <= kMaxVtableChainEntries) {
+                for (size_t i = 0; i < footer_cnt; ++i) {
+                    const uintptr_t member = cur_vt[count + 3 + i];
+                    if (member == self_va) {
+                        out_already_hooked = true;
+                        return true;
+                    }
+                    out.prior_chain[prior_count++] = member;
+                }
+            }
+        }
+        out.prior_chain_count = prior_count;
+        out.tick_obj = tick_obj;
+        out.orig_vtable = cur_vt;
+        out.orig_rtti_col = cur_vt[-1];
+        out.orig_fn_va = fn_va;
+        out.slot_count = count;
+        out.chained_from_other_asi = chained;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = TickObjProbe{};
+        out_already_hooked = false;
+        return false;
+    }
+}
+
+bool seh_copy_and_cas_vtable(const TickObjProbe& probe, uintptr_t* dest_storage, uintptr_t hook_fn_va) noexcept {
+    __try {
+        dest_storage[0] = probe.orig_rtti_col;
+        std::memcpy(dest_storage + 1, probe.orig_vtable, probe.slot_count * sizeof(uintptr_t));
+        dest_storage[1 + kTickVtableSlot] = hook_fn_va;
+        dest_storage[1 + probe.slot_count] = 0;
+        dest_storage[2 + probe.slot_count] = kVtableChainMagic;
+        size_t out_chain_cnt = 0;
+        for (size_t i = 0; i < probe.prior_chain_count && out_chain_cnt + 1 < kMaxVtableChainEntries; ++i) {
+            dest_storage[4 + probe.slot_count + out_chain_cnt++] = probe.prior_chain[i];
+        }
+        dest_storage[4 + probe.slot_count + out_chain_cnt++] = hook_fn_va;
+        dest_storage[3 + probe.slot_count] = out_chain_cnt;
+        void* prev = InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID*>(probe.tick_obj),
+            reinterpret_cast<PVOID>(dest_storage + 1),
+            reinterpret_cast<PVOID>(probe.orig_vtable));
+        return prev == reinterpret_cast<PVOID>(probe.orig_vtable);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct InfoMgrView {
+    const uint8_t* arr = nullptr;
+    uint32_t count = 0;
+};
+
+bool seh_get_info_mgr_view(void** global_ptr, InfoMgrView& out) noexcept {
+    out = InfoMgrView{};
+    __try {
+        if (!global_ptr) return false;
+        const auto* mgr = reinterpret_cast<const uint8_t*>(*global_ptr);
+        if (!mgr) return false;
+        const auto* arr = *reinterpret_cast<const uint8_t* const*>(mgr + 0x18);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(mgr + 0x20);
+        if (!arr || cnt == 0 || cnt > 200000) return false;
+        out.arr = arr;
+        out.count = cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = InfoMgrView{};
+        return false;
+    }
+}
+
+bool seh_read_info_entry(const InfoMgrView& view, uint32_t idx, uint32_t& out_key,
+    const uint8_t*& out_name_obj, uint8_t*& out_info_ptr) noexcept {
+    out_key = 0;
+    out_name_obj = nullptr;
+    out_info_ptr = nullptr;
+    if (!view.arr || idx >= view.count) return false;
+    __try {
+        const uint8_t* e = view.arr + static_cast<size_t>(idx) * kInfoEntryStride;
+        out_key = *reinterpret_cast<const uint32_t*>(e + 0x00);
+        out_name_obj = *reinterpret_cast<const uint8_t* const*>(e + 0x08);
+        out_info_ptr = *reinterpret_cast<uint8_t* const*>(e + 0x20);
+        return out_info_ptr != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_pa_string(const uint8_t* str_obj, char* buf, size_t buf_cap, size_t& out_len) noexcept {
+    out_len = 0;
+    if (!str_obj || !buf || buf_cap == 0) return false;
+    buf[0] = '\0';
+    __try {
+        const char* p = *reinterpret_cast<const char* const*>(str_obj + 0x00);
+        const uint32_t len = *reinterpret_cast<const uint32_t*>(str_obj + 0x08);
+        if (!p || len == 0 || len > 4096) return false;
+        const size_t copy_len = (len < buf_cap - 1) ? len : (buf_cap - 1);
+        std::memcpy(buf, p, copy_len);
+        buf[copy_len] = '\0';
+        out_len = copy_len;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        buf[0] = '\0';
+        out_len = 0;
+        return false;
+    }
+}
+
+std::string read_pa_str(const uint8_t* str_obj) {
+    char buf[256];
+    size_t len = 0;
+    if (seh_read_pa_string(str_obj, buf, sizeof(buf), len)) {
+        return std::string(buf, len);
+    }
+    return {};
+}
+
+bool seh_read_char_job_fields(const uint8_t* char_info, bool& out_is_marriageable, uint16_t& out_npc_idx) noexcept {
+    out_is_marriageable = false;
+    out_npc_idx = kInvalidIndex16;
+    if (!char_info) return false;
+    __try {
+        out_is_marriageable = (char_info[0x20] != 0);
+        out_npc_idx = *reinterpret_cast<const uint16_t*>(char_info + 0xA2);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_npc_job_fields(const uint8_t* npc_info, uint16_t& out_store_idx, uint64_t& out_func_mask) noexcept {
+    out_store_idx = kInvalidIndex16;
+    out_func_mask = 0;
+    if (!npc_info) return false;
+    __try {
+        out_store_idx = *reinterpret_cast<const uint16_t*>(npc_info + 0x12);
+        out_func_mask = *reinterpret_cast<const uint64_t*>(npc_info + 0x18);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_char_interaction_array(const uint8_t* char_info,
+    uint16_t*& out_ptr, uint32_t& out_count, uint32_t& out_cap) noexcept {
+    out_ptr = nullptr;
+    out_count = 0;
+    out_cap = 0;
+    if (!char_info) return false;
+    __try {
+        out_ptr = *reinterpret_cast<uint16_t* const*>(char_info + 0x200);
+        out_count = *reinterpret_cast<const uint32_t*>(char_info + 0x208);
+        out_cap = *reinterpret_cast<const uint32_t*>(char_info + 0x20C);
+        if (out_count > kMaxSaneCharInteractions) return false;
+        if (out_count > 0 && !out_ptr) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_ptr = nullptr;
+        out_count = 0;
+        out_cap = 0;
+        return false;
+    }
+}
+
+bool seh_copy_char_interactions(const uint16_t* src, uint32_t count, uint16_t* dst) noexcept {
+    if (count == 0) return true;
+    if (!src || !dst || count > kMaxSaneCharInteractions) return false;
+    __try {
+        std::memcpy(dst, src, static_cast<size_t>(count) * sizeof(uint16_t));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Publishes an augmented interaction buffer onto CharacterInfo + 0x200.
+// Writes data pointer and capacity before publishing the larger count so concurrent readers never read past orig_ptr.
+bool seh_apply_char_interaction_array(uint8_t* char_info, uint16_t* new_ptr, uint32_t new_count, uint32_t new_cap) noexcept {
+    if (!char_info || !new_ptr || new_count == 0 || new_count > new_cap) return false;
+    __try {
+        *reinterpret_cast<uint16_t**>(char_info + 0x200) = new_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + 0x20C) = new_cap;
+        MemoryBarrier();
+        *reinterpret_cast<uint32_t*>(char_info + 0x208) = new_count;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Shrinks count in-place while keeping a valid non-null buffer pointer alive during live gameplay toggles
+// so concurrent readers never observe nullptr with a non-zero count.
+bool seh_shrink_char_interaction_count_live(uint8_t* char_info, uint32_t orig_count) noexcept {
+    if (!char_info) return false;
+    __try {
+        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Writes job_key into an already-valid buffer with spare capacity and publishes the enlarged count without changing ptr.
+bool seh_append_char_interaction_inplace(uint8_t* char_info, uint16_t* buf_ptr, uint32_t orig_count, uint16_t job_key) noexcept {
+    if (!char_info || !buf_ptr) return false;
+    __try {
+        buf_ptr[orig_count] = job_key;
+        MemoryBarrier();
+        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count + 1u;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Restores the exact original pointer, count, and capacity onto CharacterInfo + 0x200.
+// Must only be invoked while quiesced outside the live world (no world actors running getInteractions).
+bool seh_restore_char_interaction_array(uint8_t* char_info, uint16_t* orig_ptr, uint32_t orig_count, uint32_t orig_cap) noexcept {
+    if (!char_info) return false;
+    __try {
+        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count;
+        MemoryBarrier();
+        *reinterpret_cast<uint16_t**>(char_info + 0x200) = orig_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + 0x20C) = orig_cap;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct RawPlayerState {
+    bool ready = false;
+    bool is_loading = false;
+    const uint8_t* self_player = nullptr;
+    const uint8_t* self_comps = nullptr;
+    const uint8_t* actor_mgr = nullptr;
+    uint32_t self_actor_key = 0;
+    uint32_t self_session_id = 0;
+    uint16_t self_char_idx = kInvalidIndex16;
+};
+
+bool seh_read_player_state(const ResolvedSpouseSymbols& syms, RawPlayerState& out) noexcept {
+    out = RawPlayerState{};
+    __try {
+        if (!syms.g_game_client || !syms.g_client_net) return false;
+        const auto* client_net = reinterpret_cast<const uint8_t*>(*syms.g_client_net);
+        if (!client_net || client_net[0x112] == 0) return false;
+        const auto* game_client = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!game_client) return false;
+
+        // Loading screen guard 1: game_client + 0x60 -> +0x24C in 1..24.
+        const auto* loading_mgr = *reinterpret_cast<const uint8_t* const*>(game_client + 0x60);
+        if (loading_mgr) {
+            const uint8_t load_state = loading_mgr[0x24C];
+            if (static_cast<uint8_t>(load_state - 1u) <= 0x17u) {
+                out.is_loading = true;
+                return false;
+            }
+        }
+
+        const auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(game_client + 0x30);
+        if (!actor_mgr) return false;
+
+        const auto* sp = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50);
+        const auto* su = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x58);
+        if (!sp) return false;
+
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        if (!comps) return false;
+
+        // Loading screen guard 2: transform + 0x3DC != 0.
+        const auto* tf = *reinterpret_cast<const uint8_t* const*>(comps + 0x1A0);
+        if (!tf || tf[0x3DC] != 0) return false;
+
+        const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+        if (self_key == 0) return false;
+
+        uint16_t self_char_idx = kInvalidIndex16;
+        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+        if (status_comp) {
+            self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        }
+
+        uint32_t user_key = 0;
+        if (su) {
+            user_key = *reinterpret_cast<const uint32_t*>(su + 0x60);
+        }
+        const uint32_t client_sess = *reinterpret_cast<const uint32_t*>(sp + 0x58);
+
+        out.ready = true;
+        out.self_player = sp;
+        out.self_comps = comps;
+        out.actor_mgr = actor_mgr;
+        out.self_actor_key = self_key;
+        out.self_session_id = (user_key != 0) ? user_key : client_sess;
+        out.self_char_idx = self_char_idx;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = RawPlayerState{};
+        return false;
+    }
+}
+
+bool seh_get_actor_container(const uint8_t* actor_mgr,
+    uint8_t* const*& out_arr, uint32_t& out_cnt) noexcept {
+    out_arr = nullptr;
+    out_cnt = 0;
+    __try {
+        if (!actor_mgr) return false;
+        const auto* container = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x08);
+        if (!container) return false;
+        auto* const* arr = *reinterpret_cast<uint8_t* const* const*>(container + 0x58);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(container + 0x60);
+        if (!arr || cnt == 0 || cnt > kMaxLoadedActors) return false;
+        out_arr = arr;
+        out_cnt = cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct LiveNpcProbe {
+    uint8_t* actor = nullptr;
+    uint8_t* inter_comp = nullptr;
+    uint32_t actor_key = 0;
+    uint16_t char_idx = kInvalidIndex16;
+    uint32_t npc_id = 0;
+    uint32_t dyn_count = 0;
+};
+
+bool seh_probe_loaded_npc(uint8_t* const* arr, uint32_t idx, uint32_t self_actor_key, LiveNpcProbe& out) noexcept {
+    out = LiveNpcProbe{};
+    __try {
+        uint8_t* a = arr[idx];
+        if (!a) return false;
+        const uint32_t akey = *reinterpret_cast<const uint32_t*>(a + 0x60);
+        if (akey == 0 || akey == self_actor_key) return false;
+        const auto* info = *reinterpret_cast<const uint8_t* const*>(a + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(a + 0x68);
+        if (!info || !comps) return false;
+        const uint8_t atype = info[1];
+        if (atype == kActorTypeGimmick || atype == 0) return false;
+        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+        auto* inter_comp = *reinterpret_cast<uint8_t* const*>(comps + 0x98);
+        if (!status_comp || !inter_comp) return false;
+        const uint16_t cidx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        if (cidx == kInvalidIndex16) return false;
+        uint32_t npc_id = 0;
+        const auto* status_sub = *reinterpret_cast<const uint8_t* const*>(status_comp + 0x28);
+        if (status_sub) {
+            npc_id = *reinterpret_cast<const uint32_t*>(status_sub + 0x28);
+        }
+        const uint32_t dyn_cnt = *reinterpret_cast<const uint32_t*>(inter_comp + 0x88);
+        out.actor = a;
+        out.inter_comp = inter_comp;
+        out.actor_key = akey;
+        out.char_idx = cidx;
+        out.npc_id = npc_id;
+        out.dyn_count = dyn_cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = LiveNpcProbe{};
+        return false;
+    }
+}
+
+void seh_release_actor_read_lock(void* lock_holder) noexcept {
+    __try {
+        if (!lock_holder) {
+            return;
+        }
+        auto* vt = *reinterpret_cast<uintptr_t* const*>(lock_holder);
+        if (!vt) {
+            return;
+        }
+        using FnUnlock = void(__fastcall*)(void*, uint8_t);
+        auto fn_unlock = reinterpret_cast<FnUnlock>(vt[0x20 / sizeof(uintptr_t)]);
+        if (fn_unlock) {
+            fn_unlock(lock_holder, 1u);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool seh_invoke_living_together_locked(uintptr_t fn_addr, const void* misc_comp,
+    uint16_t self_char_idx, uint32_t npc_id, bool& out_found, uint8_t& out_marital_state) noexcept {
+    out_found = false;
+    out_marital_state = 0;
+    __try {
+        auto fn_lookup = reinterpret_cast<FnGetLivingTogetherEntry>(fn_addr);
+        const uint8_t* entry = fn_lookup(misc_comp, self_char_idx, &npc_id);
+        if (entry) {
+            out_found = true;
+            out_marital_state = entry[0x0E];
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_found = false;
+        out_marital_state = 0;
+        return false;
+    }
+}
+
+bool seh_query_marital_state(const ResolvedSpouseSymbols& syms, const uint8_t* self_player,
+    const uint8_t* self_comps, uint16_t self_char_idx, uint32_t npc_id,
+    bool& out_found, uint8_t& out_marital_state) noexcept {
+    out_found = false;
+    out_marital_state = 0;
+    if (!self_player || !self_comps || self_char_idx == kInvalidIndex16 || npc_id == 0) return false;
+    if (!syms.fn_actor_read_lock || !syms.fn_get_living_together_entry) return false;
+
+    const uint8_t* misc_comp = nullptr;
+    void* lock_holder = nullptr;
+    bool locked = false;
+    __try {
+        misc_comp = *reinterpret_cast<const uint8_t* const*>(self_comps + 0x168);
+        if (!misc_comp) return false;
+        void* actor_lock = *reinterpret_cast<void* const*>(self_player + 0x08);
+        if (!actor_lock) return false;
+
+        // Pre-validate lock vtable read-lock (+0x18) and unlock (+0x20) slots before mutating lock state.
+        const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+        if (!lock_vt || !is_in_range(lock_vt[3], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+            return false;
+        }
+
+        auto fn_lock = reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock);
+        fn_lock(&lock_holder, actor_lock);
+        locked = (lock_holder != nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!locked) {
+        return false;
+    }
+
+    const bool ok = seh_invoke_living_together_locked(
+        syms.fn_get_living_together_entry, misc_comp, self_char_idx, npc_id, out_found, out_marital_state);
+    seh_release_actor_read_lock(lock_holder);
+    return ok;
+}
+
+// Appends a valid 0x38-byte DynamicInteractionData entry to comp_98 + 0x80 using the engine's native array grow.
+// Layout verified in CommonInteractionActorComponent::getInteractions (0x024306DB..0x02430719):
+//   +0x00: empty_pa_string_sentinel, +0x08: 0, +0x10: uint16_t interaction_key,
+//   +0x18: empty_pa_string_sentinel, +0x20: 0, +0x28: 0xFFFFFFFF, +0x2C: 2, +0x2E: 0xFFFF, +0x30: 0.
+// Returns: 0 = not applicable (count == 0), 1 = appended, 2 = already present, 4 = fault/invalid.
+uint8_t seh_ensure_dynamic_interaction(const ResolvedSpouseSymbols& syms, uint8_t* inter_comp,
+    uint16_t job_key, const ResolvedJobInteractions& job_keys, uint32_t& out_new_count) noexcept {
+    out_new_count = 0;
+    if (!inter_comp || job_key == kInvalidIndex16 || !syms.fn_dyn_interaction_grow || !syms.g_empty_pa_string_sentinel) {
+        return 4;
+    }
+    __try {
+        uint8_t* arr_vec = inter_comp + 0x80;
+        uint8_t* data_ptr = *reinterpret_cast<uint8_t**>(arr_vec + 0x00);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(arr_vec + 0x08);
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(arr_vec + 0x0C);
+        out_new_count = cnt;
+        if (cnt == 0) {
+            return 0; // Tier 3 CharacterInfo + 0x200 handles actors without dynamic overrides.
+        }
+        if (!data_ptr || cnt >= kMaxSaneCharInteractions) {
+            return 4;
+        }
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint16_t k = *reinterpret_cast<const uint16_t*>(data_ptr + static_cast<size_t>(i) * kDynamicInteractionStride + 0x10);
+            if (is_job_interaction_key(k, job_keys)) {
+                return 2;
+            }
+        }
+
+        if (cnt >= cap) {
+            auto fn_grow = reinterpret_cast<FnDynInteractionGrow>(syms.fn_dyn_interaction_grow);
+            fn_grow(arr_vec, cnt + 1u);
+            data_ptr = *reinterpret_cast<uint8_t**>(arr_vec + 0x00);
+            const uint32_t new_cap = *reinterpret_cast<const uint32_t*>(arr_vec + 0x0C);
+            if (!data_ptr || new_cap <= cnt) {
+                return 4;
+            }
+        }
+
+        uint8_t* slot = data_ptr + static_cast<size_t>(cnt) * kDynamicInteractionStride;
+        std::memset(slot, 0, kDynamicInteractionStride);
+        *reinterpret_cast<uintptr_t*>(slot + 0x00) = syms.g_empty_pa_string_sentinel;
+        *reinterpret_cast<uint64_t*>(slot + 0x08) = 0;
+        *reinterpret_cast<uint16_t*>(slot + 0x10) = job_key;
+        *reinterpret_cast<uintptr_t*>(slot + 0x18) = syms.g_empty_pa_string_sentinel;
+        *reinterpret_cast<uint64_t*>(slot + 0x20) = 0;
+        *reinterpret_cast<uint32_t*>(slot + 0x28) = 0xFFFFFFFFu;
+        slot[0x2C] = 2u;
+        *reinterpret_cast<uint16_t*>(slot + 0x2E) = kInvalidIndex16;
+        slot[0x30] = 0u;
+        MemoryBarrier();
+        *reinterpret_cast<uint32_t*>(arr_vec + 0x08) = cnt + 1u;
+        out_new_count = cnt + 1u;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 4;
+    }
+}
+
+struct ActorWriteLockGuard {
+    void* lock_ptr = nullptr;
+    uint8_t priority_flag = 0;
+    uint8_t pad[7] = {};
+};
+
+void seh_release_actor_write_lock(const ResolvedSpouseSymbols& syms, ActorWriteLockGuard& guard) noexcept {
+    __try {
+        if (!guard.lock_ptr || !syms.fn_actor_write_unlock) {
+            return;
+        }
+        reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&guard);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Acquires the target actor's exclusive write lock before mutating comp_98 + 0x80 and always releases it even on SEH fault.
+uint8_t seh_ensure_dynamic_interaction_locked(const ResolvedSpouseSymbols& syms, const uint8_t* target_actor,
+    uint8_t* inter_comp, uint16_t job_key, const ResolvedJobInteractions& job_keys, uint32_t& out_new_count) noexcept {
+    out_new_count = 0;
+    if (!target_actor || !inter_comp || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return 4;
+    }
+
+    ActorWriteLockGuard guard{};
+    bool locked = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(target_actor + 0x08);
+        if (!actor_lock) {
+            return 4;
+        }
+        // Pre-validate lock vtable slots +0x18 (lock), +0x20 (unlock), +0x30 (waiter), +0x40 (wake) before mutating lock state.
+        const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+        if (!lock_vt ||
+            !is_in_range(lock_vt[3], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[4], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[6], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+            return 4;
+        }
+        reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&guard, actor_lock, 1u);
+        locked = (guard.lock_ptr != nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 4;
+    }
+    if (!locked) {
+        return 4;
+    }
+
+    const uint8_t status = seh_ensure_dynamic_interaction(syms, inter_comp, job_key, job_keys, out_new_count);
+    seh_release_actor_write_lock(syms, guard);
+    return status;
+}
+
+void seh_release_actor_ref(const ResolvedSpouseSymbols& syms, uint8_t* actor_ref) noexcept {
+    __try {
+        *reinterpret_cast<uintptr_t*>(actor_ref) = syms.actor_ref_dtor_vt;
+        reinterpret_cast<FnActorRefRelease>(syms.fn_actor_ref_release)(actor_ref);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void seh_execute_server_dynamic_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.actor_key = cmd.target_actor_key;
+    fb.job_key = cmd.job_key;
+    fb.status = 3;
+
+    alignas(16) uint8_t actor_ref[0x28] = {};
+    bool ref_acquired = false;
+
+    __try {
+        if (server_self_player) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0) {
+                void** sam_slot = *syms.g_server_actor_mgr;
+                if (sam_slot && *sam_slot) {
+                    void* sam_inner = *sam_slot;
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(sam_inner, actor_ref, cmd.target_actor_key);
+                    ref_acquired = true;
+
+                    if (actor_ref[0x10] != 0) {
+                        auto* target_actor = *reinterpret_cast<uint8_t**>(actor_ref + 0x08);
+                        if (target_actor) {
+                            const auto* info = *reinterpret_cast<const uint8_t* const*>(target_actor + 0x88);
+                            const auto* comps = *reinterpret_cast<const uint8_t* const*>(target_actor + 0x68);
+                            const auto* status_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
+                            auto* inter_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x98) : nullptr;
+                            const bool type_ok = (info && info[1] != 0 && info[1] != kActorTypeGimmick);
+                            const bool char_ok = (status_comp &&
+                                *reinterpret_cast<const uint16_t*>(status_comp + 0x30) == cmd.expected_char_idx);
+                            if (type_ok && char_ok && inter_comp) {
+                                ResolvedJobInteractions jk{};
+                                jk.shop_360_idx = cmd.shop_360_idx;
+                                jk.shop_120_idx = cmd.shop_120_idx;
+                                jk.func_talk_360_idx = cmd.func_talk_360_idx;
+
+                                uint32_t new_cnt = 0;
+                                fb.status = seh_ensure_dynamic_interaction_locked(
+                                    syms, target_actor, inter_comp, cmd.job_key, jk, new_cnt);
+                                fb.new_count = new_cnt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, actor_ref);
+    }
+    push_server_feedback(fb);
+}
+
+// Server worker shard handler callback (replaces slot +0x10 on cloned 0x080E Troc handler vtable).
+// Reads misaligned ctx ([rbp - 0x19]) via std::memcpy, returns out_err in rax, never allocates heap memory or throws.
+uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out_err, const void* ctx) noexcept {
+    if (out_err) {
+        *out_err = 0;
+    }
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        !g_server_syms_ready.load(std::memory_order_acquire) || !ctx) {
+        return out_err;
+    }
+
+    const void* server_self_player = nullptr;
+    NaxServerSpouseWireToken tok{};
+    bool parsed = false;
+    __try {
+        const auto* c = reinterpret_cast<const uint8_t*>(ctx);
+        uint16_t payload_sz = 0;
+        const uint8_t* payload_buf = nullptr;
+        std::memcpy(&server_self_player, c + 0x00, sizeof(server_self_player));
+        std::memcpy(&payload_sz, c + 0x10, sizeof(payload_sz));
+        std::memcpy(&payload_buf, c + 0x18, sizeof(payload_buf));
+        if (server_self_player && payload_buf && payload_sz == sizeof(NaxServerSpouseWireToken)) {
+            std::memcpy(&tok, payload_buf, sizeof(tok));
+            parsed = (tok.opcode == kOpcodePickUpItemOnceTimer && tok.tag == 0xFCu && tok.magic == 0x4A53584Eu);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        parsed = false;
+    }
+
+    if (!parsed || tok.slot_idx >= kServerCmdSlotCount) {
+        return out_err;
+    }
+
+    auto& slot = g_server_cmd_slots[tok.slot_idx];
+    if (slot.ready_seq.load(std::memory_order_acquire) != tok.seq) {
+        return out_err;
+    }
+    const NaxServerSpouseCmd cmd = slot.data;
+    slot.dispatched_ms.store(0, std::memory_order_relaxed);
+    slot.ready_seq.store(0, std::memory_order_release);
+
+    if (cmd.seq == tok.seq && cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
+        seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
+    }
+    return out_err;
+}
+
+bool seh_init_cloned_server_handler(const ResolvedSpouseSymbols& syms) noexcept {
+    __try {
+        if (!syms.can_dispatch_server_dynamic_guard()) return false;
+        auto fn_get_mgr = reinterpret_cast<FnGetTrocHandlerMgr>(syms.fn_get_troc_handler_mgr);
+        auto fn_find = reinterpret_cast<FnFindTrocHandler>(syms.fn_find_troc_handler);
+        void* mgr = fn_get_mgr();
+        const uint32_t table_ver = *syms.g_troc_handler_table_ver;
+        void* orig_handler = fn_find(mgr, kOpcodePickUpItemOnceTimer, table_ver);
+        if (!orig_handler) return false;
+
+        const auto* orig_vt = *reinterpret_cast<const uintptr_t* const*>(orig_handler);
+        const uintptr_t orig_vt_va = reinterpret_cast<uintptr_t>(orig_vt);
+        if (!orig_vt || orig_vt_va < sizeof(uintptr_t) ||
+            !is_in_module(orig_vt_va - sizeof(uintptr_t), syms.module_base, syms.image_size) ||
+            !is_in_module(orig_vt_va + kServerHandlerVtableSlots * sizeof(uintptr_t) - 1, syms.module_base, syms.image_size) ||
+            !is_in_range(orig_vt[2], syms.code_base, syms.code_size)) {
+            return false;
+        }
+
+        // Preserve MSVC RTTI CompleteObjectLocator at vtable[-1] in storage slot [0].
+        g_spouse_handler_vtable_storage[0] = orig_vt[-1];
+        std::memcpy(g_spouse_handler_vtable_storage + 1, orig_vt, kServerHandlerVtableSlots * sizeof(uintptr_t));
+        g_spouse_handler_vtable_storage[1 + 2] = reinterpret_cast<uintptr_t>(&nax_server_spouse_callback);
+
+        std::memcpy(g_spouse_handler_storage, orig_handler, kMaxServerHandlerSize);
+        const uintptr_t custom_vt_va = reinterpret_cast<uintptr_t>(g_spouse_handler_vtable_storage + 1);
+        std::memcpy(g_spouse_handler_storage, &custom_vt_va, sizeof(custom_vt_va));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Posts an exact 13-byte (0x0D) ServerTimerTask matching Crimson Desert's verified 0x080E layout.
+bool seh_post_server_token(const ResolvedSpouseSymbols& syms, uint32_t self_actor_key,
+    uint32_t self_session_id, const NaxServerSpouseWireToken& token) noexcept {
+    __try {
+        if (!syms.can_dispatch_server_dynamic_guard() || self_actor_key == 0 || self_session_id == 0) {
+            return false;
+        }
+        if (!has_valid_engine_tls()) return false;
+        void* server_net = *syms.g_server_net;
+        if (!server_net) return false;
+
+        auto fn_alloc = reinterpret_cast<FnAllocServerTimerTask>(syms.fn_alloc_server_timer_task);
+        auto fn_post = reinterpret_cast<FnPostServerTimerPacket>(syms.fn_post_server_timer_packet);
+        void* task = fn_alloc(nullptr, static_cast<uint32_t>(sizeof(token)));
+        if (!task) return false;
+
+        auto* t = reinterpret_cast<uint8_t*>(task);
+        void* payload_buf = *reinterpret_cast<void**>(t + 0x70);
+        if (!payload_buf) return false;
+
+        void* custom_handler = g_spouse_handler_storage;
+        *reinterpret_cast<uint32_t*>(t + 0x30) = 1;
+        *reinterpret_cast<uint32_t*>(t + 0x40) = 0;
+        *reinterpret_cast<uint64_t*>(t + 0x48) = 0;
+        *reinterpret_cast<uint32_t*>(t + 0x50) = self_actor_key;
+        *reinterpret_cast<uint32_t*>(t + 0x54) = 0;
+        *reinterpret_cast<uint32_t*>(t + 0x58) = self_session_id;
+        *reinterpret_cast<void**>(t + 0x60) = custom_handler;
+        *reinterpret_cast<uint16_t*>(t + 0x68) = static_cast<uint16_t>(sizeof(token));
+        t[0x78] = 1;
+
+        std::memcpy(payload_buf, &token, sizeof(token));
+
+        // Force-queue (arg4 = 1) onto the player's server worker shard.
+        fn_post(server_net, task, custom_handler, 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace
+
+bool SpouseJobsBridge::initialize(uintptr_t module_base) {
+    syms_ = ResolvedSpouseSymbols{};
+    syms_.module_base = module_base;
+    g_server_syms_ready.store(false, std::memory_order_release);
+
+    nax::SectionSpan code_sec{};
+    if (!nax::find_loaded_pe_primary_code_section(module_base, code_sec)) {
+        nax::Logger::instance().error("Failed to locate primary executable code section of CrimsonDesert.exe.");
+        return false;
+    }
+    syms_.image_size = code_sec.image_size;
+    syms_.code_base = code_sec.base_va;
+    syms_.code_size = code_sec.size;
+
+    const auto* code_bytes = code_sec.data;
+    const uintptr_t code_va = code_sec.base_va;
+    const uint32_t image_size = code_sec.image_size;
+
+    auto find_unique_pat = [&](const char* label, const char* pat_str, size_t& out_off) -> bool {
+        const auto parsed = nax::parse_aob(pat_str);
+        if (!parsed.valid() || !nax::find_aob_unique_readable(code_bytes, code_sec.size, parsed, out_off)) {
+            nax::Logger::instance().warn("AOB failed: %s.", label);
+            return false;
+        }
+        return true;
+    };
+
+    static constexpr uint8_t kMovRaxRip[3] = {0x48, 0x8B, 0x05};
+    static constexpr uint8_t kMovRcxRip[3] = {0x48, 0x8B, 0x0D};
+    static constexpr uint8_t kMovR8dRip[3] = {0x44, 0x8B, 0x05};
+    static constexpr uint8_t kLeaRaxRip[3] = {0x48, 0x8D, 0x05};
+    static constexpr uint8_t kLeaRsiRip[3] = {0x48, 0x8D, 0x35};
+    static constexpr uint8_t kCallOp[1] = {0xE8};
+
+    size_t hit = 0;
+
+    // 1. g_game_client (verified unique AOB).
+    if (find_unique_pat("g_game_client",
+            "48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 01 48 8D 4D 80 48 89 4C 24 70 C7 44 24 78 00 00 00 00",
+            hit)) {
+        uintptr_t target = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kMovRaxRip, 3, 3, 7, target) &&
+            is_in_module(target, module_base, image_size)) {
+            syms_.g_game_client = reinterpret_cast<void**>(target);
+        }
+    }
+
+    // 2. g_client_net (optional online/session gate).
+    if (find_unique_pat("g_client_net", "B9 B6 0B 00 00 66 89 4D 90 88 45 92", hit) &&
+        hit + 0x1B <= code_sec.size) {
+        uintptr_t target = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x14, code_va + hit + 0x14, kMovRcxRip, 3, 3, 7, target) &&
+            is_in_module(target, module_base, image_size)) {
+            syms_.g_client_net = reinterpret_cast<void**>(target);
+        }
+    }
+
+    // 3. g_char_info_mgr (CharacterInfoManager).
+    if (find_unique_pat("g_char_info_mgr",
+            "8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 41 70 66 89 85 D0 01 00 00 B9 FF FF 00 00",
+            hit)) {
+        uintptr_t target = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x02, code_va + hit + 0x02, kMovRcxRip, 3, 3, 7, target) &&
+            is_in_module(target, module_base, image_size)) {
+            syms_.g_char_info_mgr = reinterpret_cast<void**>(target);
+        }
+    }
+
+    // 4. g_interaction_info_mgr (InteractionInfoManager).
+    if (find_unique_pat("g_interaction_info_mgr",
+            "41 0F B7 54 24 10 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 03",
+            hit)) {
+        uintptr_t target = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x06, code_va + hit + 0x06, kMovRcxRip, 3, 3, 7, target) &&
+            is_in_module(target, module_base, image_size)) {
+            syms_.g_interaction_info_mgr = reinterpret_cast<void**>(target);
+        }
+    }
+
+    // 5. g_npc_info_mgr and g_store_info_mgr (ServerStore NpcInfo -> StoreInfo chain).
+    if (find_unique_pat("npc_and_store_mgr",
+            "0F B7 B1 A2 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
+            "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 12 81 FA FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??",
+            hit)) {
+        uintptr_t npc_target = 0;
+        uintptr_t store_target = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x0F, code_va + hit + 0x0F, kMovRcxRip, 3, 3, 7, npc_target) &&
+            is_in_module(npc_target, module_base, image_size)) {
+            syms_.g_npc_info_mgr = reinterpret_cast<void**>(npc_target);
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x37, code_va + hit + 0x37, kMovRcxRip, 3, 3, 7, store_target) &&
+            is_in_module(store_target, module_base, image_size)) {
+            syms_.g_store_info_mgr = reinterpret_cast<void**>(store_target);
+        }
+    }
+
+    // 6. fn_actor_read_lock, fn_actor_write_lock, and fn_actor_write_unlock.
+    if (find_unique_pat("fn_actor_read_lock",
+            "49 8B 45 68 48 8B 98 C8 00 00 00 48 85 DB 74 ?? 49 8B 55 08 48 8D 8D ?? ?? 00 00 E8 ?? ?? ?? ?? "
+            "90 4C 89 7C 24 58 44 89 7C 24 60 4C 8D 44 24 58 33 D2 48 8B CB E8",
+            hit)) {
+        uintptr_t fn_lock = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x1B, code_va + hit + 0x1B, kCallOp, 1, 1, 5, fn_lock) &&
+            is_in_range(fn_lock, code_va, code_sec.size)) {
+            syms_.fn_actor_read_lock = fn_lock;
+        }
+    }
+
+    if (find_unique_pat("fn_actor_write_lock",
+            "48 89 5C 24 08 57 48 83 EC 20 48 89 11 48 8B DA 44 88 41 08 48 8B F9 41 80 F8 01 75 32 B9 01 00 00 00 F0 0F C1 4A 08",
+            hit)) {
+        syms_.fn_actor_write_lock = code_va + hit;
+    }
+
+    if (find_unique_pat("fn_actor_write_unlock",
+            "48 89 5C 24 10 57 48 83 EC 20 48 8B 39 0F B6 59 08 48 8B 07 33 D2 48 8B CF FF 50 20 80 FB 01 75 2E B8 FF FF FF FF F0 0F C1 47 08",
+            hit)) {
+        syms_.fn_actor_write_unlock = code_va + hit;
+    }
+
+    // 7. fn_get_living_together_entry (ConditionData_CheckMaritalState).
+    if (find_unique_pat("fn_get_living_together_entry",
+            "4C 8D 45 48 0F B7 17 49 8B CC E8 ?? ?? ?? ?? 48 85 C0 74 ?? 0F B6 40 0E",
+            hit)) {
+        uintptr_t fn_lt = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x0A, code_va + hit + 0x0A, kCallOp, 1, 1, 5, fn_lt) &&
+            is_in_range(fn_lt, code_va, code_sec.size)) {
+            syms_.fn_get_living_together_entry = fn_lt;
+        }
+    }
+
+    // 8. fn_dyn_interaction_grow and g_empty_pa_string_sentinel (CommonInteractionActorComponent::getInteractions).
+    if (find_unique_pat("fn_dyn_interaction_grow",
+            "8B 91 88 00 00 00 85 D2 74 ?? 41 39 51 0C 73 ?? 49 8B C9 E8 ?? ?? ?? ?? 48 8B 9E 80 00 00 00 8B 86 88 00 00",
+            hit)) {
+        uintptr_t fn_grow = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x13, code_va + hit + 0x13, kCallOp, 1, 1, 5, fn_grow) &&
+            is_in_range(fn_grow, code_va, code_sec.size)) {
+            syms_.fn_dyn_interaction_grow = fn_grow;
+        }
+    }
+
+    if (find_unique_pat("g_empty_pa_string_sentinel",
+            "48 8D 35 ?? ?? ?? ?? 48 89 75 D7 4C 89 65 DF 66 44 89 75 E7 4C 89 65 EF 48 89 75 EF B8 02 00 00 00",
+            hit)) {
+        uintptr_t sentinel = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kLeaRsiRip, 3, 3, 7, sentinel) &&
+            is_in_module(sentinel, module_base, image_size)) {
+            syms_.g_empty_pa_string_sentinel = sentinel;
+        }
+    }
+
+    // 9. Optional server worker shard symbols for mirroring Tier 1 dynamic interactions on server actors.
+    if (find_unique_pat("server_actor_mgr",
+            "44 8B 45 80 48 8D 55 D8 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8 ?? ?? ?? ?? 90 80 7D E8 00",
+            hit) && hit + 0x105 <= code_sec.size) {
+        uintptr_t sam = 0, fn_find = 0, vt = 0, fn_rel = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x08, code_va + hit + 0x08, kMovRcxRip, 3, 3, 7, sam) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x12, code_va + hit + 0x12, kCallOp, 1, 1, 5, fn_find) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0xEA, code_va + hit + 0xEA, kLeaRaxRip, 3, 3, 7, vt) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0xF9, code_va + hit + 0xF9, kCallOp, 1, 1, 5, fn_rel) &&
+            is_in_module(sam, module_base, image_size) &&
+            is_in_range(fn_find, code_va, code_sec.size) &&
+            is_in_module(vt, module_base, image_size) &&
+            is_in_range(fn_rel, code_va, code_sec.size)) {
+            syms_.g_server_actor_mgr = reinterpret_cast<void***>(sam);
+            syms_.fn_find_actor_by_key = fn_find;
+            syms_.actor_ref_dtor_vt = vt;
+            syms_.fn_actor_ref_release = fn_rel;
+        }
+    }
+
+    if (find_unique_pat("server_timer_0x80e",
+            "41 BC 0E 08 00 00 66 44 89 65 AF C6 45 B1 FF 44 88 7D B2 48 8B 43 08 8B 48 60 89 4D B3 66 C7 45 B7 01 01 C6 45 B9 00",
+            hit) && hit + 0x64 <= code_sec.size) {
+        uintptr_t fn_get_mgr = 0, table_ver = 0, fn_find_h = 0, srv_net = 0, fn_alloc = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x30, code_va + hit + 0x30, kCallOp, 1, 1, 5, fn_get_mgr) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x38, code_va + hit + 0x38, kMovR8dRip, 3, 3, 7, table_ver) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x3F, code_va + hit + 0x3F, kCallOp, 1, 1, 5, fn_find_h) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x47, code_va + hit + 0x47, kMovRaxRip, 3, 3, 7, srv_net) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x5B, code_va + hit + 0x5B, kCallOp, 1, 1, 5, fn_alloc) &&
+            is_in_range(fn_get_mgr, code_va, code_sec.size) &&
+            is_in_module(table_ver, module_base, image_size) &&
+            is_in_range(fn_find_h, code_va, code_sec.size) &&
+            is_in_module(srv_net, module_base, image_size) &&
+            is_in_range(fn_alloc, code_va, code_sec.size)) {
+            syms_.fn_get_troc_handler_mgr = fn_get_mgr;
+            syms_.g_troc_handler_table_ver = reinterpret_cast<uint32_t*>(table_ver);
+            syms_.fn_find_troc_handler = fn_find_h;
+            syms_.g_server_net = reinterpret_cast<void**>(srv_net);
+            syms_.fn_alloc_server_timer_task = fn_alloc;
+        }
+    }
+
+    if (find_unique_pat("fn_post_server_timer_packet",
+            "48 89 5C 24 08 48 89 74 24 20 57 48 83 EC 20 48 8B 7A 38 65 48 8B 04 25 58 00 00 00 48 8B 30 45 8B 50 1C",
+            hit)) {
+        syms_.fn_post_server_timer_packet = code_va + hit;
+    }
+
+    nax::Logger::instance().info(
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d (section='%s' rva=0x%X size=0x%zX)",
+        syms_.can_patch_char_tables() ? 1 : 0,
+        syms_.can_run_live_dynamic_guard() ? 1 : 0,
+        syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
+        code_sec.name,
+        code_sec.rva,
+        code_sec.size);
+
+    if (!syms_.can_patch_char_tables()) {
+        nax::Logger::instance().error("Required static info managers did not resolve; Nax-SpouseJobs staying idle.");
+        return false;
+    }
+
+    g_server_syms = syms_;
+    g_server_syms_ready.store(syms_.can_dispatch_server_dynamic_guard(), std::memory_order_release);
+    return true;
+}
+
+void SpouseJobsBridge::notify_shutdown() noexcept {
+    g_server_shutdown.store(true, std::memory_order_release);
+    for (auto& slot : g_server_cmd_slots) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+}
+
+void SpouseJobsBridge::reset_world_session_state() noexcept {
+    for (auto& slot : g_server_cmd_slots) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+    server_dispatch_cooldown_ms_.clear();
+    client_appended_actors_.clear();
+    server_mirrored_actors_.clear();
+}
+
+bool SpouseJobsBridge::ensure_tick_vtable_hook(SimulationTickFn hook_fn, std::atomic<SimulationTickFn>& out_orig_fn) {
+    TickObjProbe probe{};
+    bool already_hooked = false;
+    if (!seh_probe_tick_obj(syms_, hooked_tick_obj_, hooked_vtable_ptr_, hook_fn, probe, already_hooked)) {
+        return false;
+    }
+    if (already_hooked) {
+        return true;
+    }
+
+    auto storage = std::make_unique<uintptr_t[]>(probe.slot_count + 4 + kMaxVtableChainEntries);
+    const SimulationTickFn prev_orig = out_orig_fn.load(std::memory_order_acquire);
+    out_orig_fn.store(reinterpret_cast<SimulationTickFn>(probe.orig_fn_va), std::memory_order_release);
+
+    if (!seh_copy_and_cas_vtable(probe, storage.get(), reinterpret_cast<uintptr_t>(hook_fn))) {
+        out_orig_fn.store(prev_orig, std::memory_order_release);
+        return false;
+    }
+
+    hooked_tick_obj_ = probe.tick_obj;
+    hooked_vtable_ptr_ = storage.get() + 1;
+    retired_vtables_.push_back(std::move(storage));
+
+    nax::Logger::instance().info(
+        "Installed SpouseJobs simulation tick hook on tick_obj=0x%llX (slots=%zu, chained=%d).",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hooked_tick_obj_)),
+        probe.slot_count,
+        probe.chained_from_other_asi ? 1 : 0);
+    return true;
+}
+
+bool SpouseJobsBridge::update_world_readiness(uint64_t now_ms, bool& out_world_ready,
+    bool& out_is_loading, bool& out_left_world_cleanly) noexcept {
+    out_is_loading = false;
+    out_left_world_cleanly = false;
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready) {
+        out_is_loading = ps.is_loading;
+        if (world_ready_since_ms_ != 0) {
+            reset_world_session_state();
+        }
+        if (was_in_world_ && !ps.is_loading) {
+            was_in_world_ = false;
+            out_left_world_cleanly = true;
+        }
+        world_ready_since_ms_ = 0;
+        out_world_ready = false;
+        return false;
+    }
+    was_in_world_ = true;
+    if (world_ready_since_ms_ == 0 || now_ms < world_ready_since_ms_) {
+        world_ready_since_ms_ = now_ms;
+    }
+    out_world_ready = ((now_ms - world_ready_since_ms_) >= kPostLoadSettleMs);
+    return true;
+}
+
+bool SpouseJobsBridge::build_static_catalog_once() {
+    if (catalog_built_) {
+        return true;
+    }
+
+    InfoMgrView ii_view{};
+    InfoMgrView char_view{};
+    InfoMgrView npc_view{};
+    InfoMgrView store_view{};
+    if (!seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view) ||
+        !seh_get_info_mgr_view(syms_.g_char_info_mgr, char_view) ||
+        !seh_get_info_mgr_view(syms_.g_npc_info_mgr, npc_view) ||
+        !seh_get_info_mgr_view(syms_.g_store_info_mgr, store_view)) {
+        return false;
+    }
+
+    // Require static manager counts to stay unchanged across two throttled polls so partially populated startup tables are never latched.
+    if (stable_ii_count_ != ii_view.count ||
+        stable_char_count_ != char_view.count ||
+        stable_npc_count_ != npc_view.count ||
+        stable_store_count_ != store_view.count) {
+        stable_ii_count_ = ii_view.count;
+        stable_char_count_ = char_view.count;
+        stable_npc_count_ = npc_view.count;
+        stable_store_count_ = store_view.count;
+        return false;
+    }
+
+    // Resolve native job InteractionInfo indices by internal name so game updates never break indices.
+    job_keys_ = ResolvedJobInteractions{};
+    const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
+    for (uint32_t i = 0; i < ii_limit; ++i) {
+        uint32_t ikey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* ip = nullptr;
+        if (!seh_read_info_entry(ii_view, i, ikey, nm_obj, ip)) continue;
+        const std::string nm = read_pa_str(nm_obj);
+        if (nm == "Npc_Shop_360") {
+            job_keys_.shop_360_idx = static_cast<uint16_t>(i);
+        } else if (nm == "Npc_Shop_120") {
+            job_keys_.shop_120_idx = static_cast<uint16_t>(i);
+        } else if (nm == "Npc_FuncNpcTalk_360") {
+            job_keys_.func_talk_360_idx = static_cast<uint16_t>(i);
+        }
+    }
+
+    if (!job_keys_.has_any()) {
+        if (!logged_missing_job_keys_) {
+            logged_missing_job_keys_ = true;
+            nax::Logger::instance().error("Failed to resolve Npc_Shop_360 / Npc_Shop_120 / Npc_FuncNpcTalk_360 from InteractionInfoManager.");
+        }
+        return false;
+    }
+
+    // Build StoreInfo names lookup.
+    std::unordered_map<uint16_t, std::string> store_names;
+    const uint32_t st_limit = std::min<uint32_t>(store_view.count, 0xFFFEu);
+    store_names.reserve(st_limit);
+    for (uint32_t i = 0; i < st_limit; ++i) {
+        uint32_t skey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* sp = nullptr;
+        if (seh_read_info_entry(store_view, i, skey, nm_obj, sp)) {
+            store_names[static_cast<uint16_t>(i)] = read_pa_str(nm_obj);
+        }
+    }
+
+    // Build NpcInfo job metadata lookup.
+    struct NpcMeta {
+        uint16_t store_idx = kInvalidIndex16;
+        uint64_t func_mask = 0;
+        std::string name;
+    };
+    std::unordered_map<uint16_t, NpcMeta> npc_meta;
+    const uint32_t npc_limit = std::min<uint32_t>(npc_view.count, 0xFFFEu);
+    npc_meta.reserve(npc_limit);
+    for (uint32_t i = 0; i < npc_limit; ++i) {
+        uint32_t nkey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* np = nullptr;
+        if (!seh_read_info_entry(npc_view, i, nkey, nm_obj, np)) continue;
+        NpcMeta m{};
+        if (seh_read_npc_job_fields(np, m.store_idx, m.func_mask)) {
+            m.name = read_pa_str(nm_obj);
+            npc_meta[static_cast<uint16_t>(i)] = std::move(m);
+        }
+    }
+
+    // Scan CharacterInfoManager for all marriageable NPCs carrying an NpcInfo job or store.
+    catalog_.clear();
+    catalog_by_char_idx_.clear();
+    patched_entries_.clear();
+
+    const uint32_t char_limit = std::min<uint32_t>(char_view.count, 0xFFFEu);
+    size_t witch_count = 0;
+    for (uint32_t i = 0; i < char_limit; ++i) {
+        uint32_t ckey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* cp = nullptr;
+        if (!seh_read_info_entry(char_view, i, ckey, nm_obj, cp)) continue;
+
+        bool is_m = false;
+        uint16_t npc_idx = kInvalidIndex16;
+        if (!seh_read_char_job_fields(cp, is_m, npc_idx)) continue;
+        if (!is_m || npc_idx == kInvalidIndex16) continue;
+
+        const auto nit = npc_meta.find(npc_idx);
+        if (nit == npc_meta.end()) continue;
+        if (nit->second.store_idx == kInvalidIndex16 && nit->second.func_mask == 0) continue;
+
+        uint16_t* orig_ptr = nullptr;
+        uint32_t orig_cnt = 0;
+        uint32_t orig_cap = 0;
+        if (!seh_read_char_interaction_array(cp, orig_ptr, orig_cnt, orig_cap)) {
+            continue;
+        }
+
+        CharacterJobRecord rec{};
+        rec.char_idx = static_cast<uint16_t>(i);
+        rec.char_key = ckey;
+        rec.is_marriageable = true;
+        rec.npc_idx = npc_idx;
+        rec.store_idx = nit->second.store_idx;
+        rec.npc_func_mask = nit->second.func_mask;
+        rec.char_name = read_pa_str(nm_obj);
+        rec.npc_name = nit->second.name;
+        if (rec.store_idx != kInvalidIndex16) {
+            const auto sit = store_names.find(rec.store_idx);
+            if (sit != store_names.end()) {
+                rec.store_name = sit->second;
+            }
+        }
+        rec.is_witch_store = is_witch_store_character(rec.char_name, rec.store_name);
+        if (rec.is_witch_store) {
+            ++witch_count;
+        }
+
+        PatchedCharTableEntry entry{};
+        entry.char_idx = rec.char_idx;
+        entry.char_info_ptr = cp;
+        entry.orig_ptr = orig_ptr;
+        entry.orig_count = orig_cnt;
+        entry.orig_cap = orig_cap;
+        patched_entries_.emplace(rec.char_idx, entry);
+
+        catalog_by_char_idx_[rec.char_idx] = catalog_.size();
+        catalog_.push_back(std::move(rec));
+    }
+
+    catalog_built_ = true;
+    nax::Logger::instance().info(
+        "Catalog built: %zu marriageable job NPCs (%zu Witch stores). Job interactions: Npc_Shop_360=%u Npc_Shop_120=%u Npc_FuncNpcTalk_360=%u",
+        catalog_.size(),
+        witch_count,
+        static_cast<unsigned>(job_keys_.shop_360_idx),
+        static_cast<unsigned>(job_keys_.shop_120_idx),
+        static_cast<unsigned>(job_keys_.func_talk_360_idx));
+    return true;
+}
+
+bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, bool allow_pointer_restore, ReconcileSummary& out_summary) {
+    out_summary = ReconcileSummary{};
+    if (!build_static_catalog_once()) {
+        return false;
+    }
+
+    out_summary.total_marriageable_job_npcs = catalog_.size();
+    for (const auto& rec : catalog_) {
+        if (rec.is_witch_store) {
+            ++out_summary.witch_store_npcs;
+        }
+        auto it = patched_entries_.find(rec.char_idx);
+        if (it == patched_entries_.end()) continue;
+        auto& entry = it->second;
+
+        const bool want_patch = should_preserve_character_job(rec, cfg);
+        if (!want_patch) {
+            if (entry.is_patched) {
+                const bool ok = allow_pointer_restore
+                    ? seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)
+                    : seh_shrink_char_interaction_count_live(entry.char_info_ptr, entry.orig_count);
+                if (ok) {
+                    entry.is_patched = false;
+                    entry.injected_key = kInvalidIndex16;
+                    ++out_summary.restored_count;
+                }
+            } else if (allow_pointer_restore && entry.uses_foreign_buffer) {
+                // Quiesced outside world: restore exact engine pointer and capacity before menu or clean shutdown.
+                if (seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
+                    entry.uses_foreign_buffer = false;
+                }
+            }
+            continue;
+        }
+
+        const uint16_t job_key = select_job_interaction_key(rec, job_keys_);
+        if (job_key == kInvalidIndex16) {
+            continue;
+        }
+
+        if (entry.is_patched && entry.injected_key == job_key) {
+            ++out_summary.patched_count;
+            continue;
+        }
+
+        // Snapshot original interactions safely.
+        uint16_t orig_copy[kMaxSaneCharInteractions] = {};
+        if (entry.orig_count > 0 && !seh_copy_char_interactions(entry.orig_ptr, entry.orig_count, orig_copy)) {
+            ++out_summary.skipped_capacity_count;
+            continue;
+        }
+
+        if (array_contains_job_interaction(entry.orig_count > 0 ? orig_copy : nullptr, entry.orig_count, job_keys_)) {
+            ++out_summary.already_had_job_count;
+            continue;
+        }
+
+        std::vector<uint16_t> augmented;
+        if (!build_augmented_interaction_array(
+                entry.orig_count > 0 ? orig_copy : nullptr,
+                entry.orig_count,
+                job_key,
+                job_keys_,
+                augmented)) {
+            ++out_summary.skipped_capacity_count;
+            continue;
+        }
+
+        const uint32_t new_cnt = static_cast<uint32_t>(augmented.size());
+
+        // Prefer writing in-place into existing engine capacity (zero foreign pointer).
+        if (entry.orig_ptr != nullptr && entry.orig_cap >= new_cnt && !entry.uses_foreign_buffer) {
+            if (seh_append_char_interaction_inplace(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, job_key)) {
+                entry.active_ptr = entry.orig_ptr;
+                entry.active_count = new_cnt;
+                entry.active_cap = entry.orig_cap;
+                entry.injected_key = job_key;
+                entry.is_patched = true;
+                ++out_summary.patched_count;
+            }
+            continue;
+        }
+
+        // If our previously retained buffer is still installed on char_info + 0x200, just publish count in-place without pointer swap.
+        if (entry.active_ptr != nullptr && entry.active_cap >= new_cnt && entry.uses_foreign_buffer) {
+            if (seh_append_char_interaction_inplace(entry.char_info_ptr, entry.active_ptr, entry.orig_count, job_key)) {
+                entry.active_count = new_cnt;
+                entry.injected_key = job_key;
+                entry.is_patched = true;
+                ++out_summary.patched_count;
+            }
+            continue;
+        }
+
+        // Reuse existing retained buffer if we restored orig_ptr while quiesced, or allocate once and retain for process lifetime.
+        uint16_t* raw_ptr = entry.active_ptr;
+        uint32_t raw_cap = entry.active_cap;
+        if (!raw_ptr || raw_cap < new_cnt) {
+            auto owned = std::make_unique<uint16_t[]>(augmented.size());
+            std::memcpy(owned.get(), augmented.data(), augmented.size() * sizeof(uint16_t));
+            raw_ptr = owned.get();
+            raw_cap = new_cnt;
+            retired_interaction_buffers_.push_back(std::move(owned));
+        } else {
+            std::memcpy(raw_ptr, augmented.data(), augmented.size() * sizeof(uint16_t));
+        }
+
+        if (seh_apply_char_interaction_array(entry.char_info_ptr, raw_ptr, new_cnt, raw_cap)) {
+            entry.active_ptr = raw_ptr;
+            entry.active_count = new_cnt;
+            entry.active_cap = raw_cap;
+            entry.injected_key = job_key;
+            entry.uses_foreign_buffer = true;
+            entry.is_patched = true;
+            ++out_summary.patched_count;
+        }
+    }
+
+    nax::Logger::instance().info(
+        "Reconciled CharacterInfo fallback interactions (Enabled=%d Witches=%d AllJobs=%d quiesced=%d): patched=%zu alreadyHadJob=%zu skippedCap=%zu restored=%zu total=%zu",
+        cfg.enabled ? 1 : 0,
+        cfg.preserve_witches ? 1 : 0,
+        cfg.preserve_all_job_npcs ? 1 : 0,
+        allow_pointer_restore ? 1 : 0,
+        out_summary.patched_count,
+        out_summary.already_had_job_count,
+        out_summary.skipped_capacity_count,
+        out_summary.restored_count,
+        out_summary.total_marriageable_job_npcs);
+    return true;
+}
+
+void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
+    size_t restored = 0;
+    for (auto& kv : patched_entries_) {
+        auto& entry = kv.second;
+        if (entry.is_patched || entry.uses_foreign_buffer) {
+            if (seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
+                entry.is_patched = false;
+                entry.uses_foreign_buffer = false;
+                entry.injected_key = kInvalidIndex16;
+                ++restored;
+            }
+        }
+    }
+    if (restored > 0) {
+        nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo interaction tables to original engine pointers.", restored);
+    }
+}
+
+bool SpouseJobsBridge::init_server_handler_once() noexcept {
+    if (g_spouse_handler_ready.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (!syms_.can_dispatch_server_dynamic_guard()) {
+        return false;
+    }
+    if (seh_init_cloned_server_handler(syms_)) {
+        g_spouse_handler_ready.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+bool SpouseJobsBridge::dispatch_server_dynamic_append(uint32_t self_actor_key, uint32_t self_session_id,
+    uint32_t target_actor_key, uint16_t expected_char_idx, uint16_t job_key, uint64_t now_ms) {
+    if (self_actor_key == 0 || self_session_id == 0 || target_actor_key == 0 ||
+        expected_char_idx == kInvalidIndex16 || job_key == kInvalidIndex16) {
+        return false;
+    }
+    const auto cit = server_dispatch_cooldown_ms_.find(target_actor_key);
+    if (cit != server_dispatch_cooldown_ms_.end() && now_ms >= cit->second &&
+        (now_ms - cit->second) < kServerDynamicCooldownMs) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        const bool expired = (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= kServerCmdSlotTimeoutMs);
+        if (!expired) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.target_actor_key = target_actor_key;
+    cmd.expected_char_idx = expected_char_idx;
+    cmd.job_key = job_key;
+    cmd.shop_360_idx = job_keys_.shop_360_idx;
+    cmd.shop_120_idx = job_keys_.shop_120_idx;
+    cmd.func_talk_360_idx = job_keys_.func_talk_360_idx;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+
+    if (!seh_post_server_token(syms_, self_actor_key, self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    server_dispatch_cooldown_ms_[target_actor_key] = now_ms;
+    return true;
+}
+
+void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.live_dynamic_guard || !catalog_built_ || !syms_.can_run_live_dynamic_guard()) {
+        return;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return;
+    }
+
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    if (!seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < actor_cnt; ++i) {
+        LiveNpcProbe npc{};
+        if (!seh_probe_loaded_npc(actors, i, ps.self_actor_key, npc)) {
+            continue;
+        }
+        if (npc.dyn_count == 0 || npc.npc_id == 0) {
+            continue; // Tier 3 CharacterInfo + 0x200 already covers dyn_count == 0.
+        }
+        const auto cit = catalog_by_char_idx_.find(npc.char_idx);
+        if (cit == catalog_by_char_idx_.end()) {
+            continue;
+        }
+        const auto& rec = catalog_[cit->second];
+        if (!should_preserve_character_job(rec, cfg)) {
+            continue;
+        }
+
+        bool found_lt = false;
+        uint8_t marital_state = 0;
+        if (!seh_query_marital_state(syms_, ps.self_player, ps.self_comps, ps.self_char_idx, npc.npc_id,
+                found_lt, marital_state)) {
+            continue;
+        }
+        if (!found_lt || !is_marital_state_married(marital_state)) {
+            continue;
+        }
+
+        const uint16_t job_key = select_job_interaction_key(rec, job_keys_);
+        if (job_key == kInvalidIndex16) {
+            continue;
+        }
+
+        uint32_t new_cnt = 0;
+        const uint8_t st = seh_ensure_dynamic_interaction_locked(
+            syms_, npc.actor, npc.inter_comp, job_key, job_keys_, new_cnt);
+        if (st == 1) {
+            client_appended_actors_.insert(npc.actor_key);
+            const bool mirrored = dispatch_server_dynamic_append(
+                ps.self_actor_key, ps.self_session_id, npc.actor_key, npc.char_idx, job_key, now_ms);
+            nax::Logger::instance().info(
+                "LiveDynamicGuard: appended job interaction %u onto married spouse '%s' (actor=0x%X npcId=%u clientDynCount=%u serverDispatched=%d).",
+                static_cast<unsigned>(job_key),
+                rec.char_name.c_str(),
+                npc.actor_key,
+                npc.npc_id,
+                new_cnt,
+                mirrored ? 1 : 0);
+        } else if (st == 2 &&
+                   client_appended_actors_.count(npc.actor_key) != 0 &&
+                   server_mirrored_actors_.count(npc.actor_key) == 0) {
+            // Retry server mirroring after any transient dispatch or actor-lookup failure.
+            dispatch_server_dynamic_append(
+                ps.self_actor_key, ps.self_session_id, npc.actor_key, npc.char_idx, job_key, now_ms);
+        }
+    }
+}
+
+void SpouseJobsBridge::drain_server_feedback() noexcept {
+    auto& ring = feedback_ring();
+    for (;;) {
+        const uint32_t r = ring.read_idx.load(std::memory_order_relaxed);
+        const uint32_t w = ring.write_idx.load(std::memory_order_acquire);
+        if (r == w) break;
+        const auto fb = ring.items[r & (kFeedbackRingCap - 1u)];
+        ring.read_idx.store(r + 1u, std::memory_order_release);
+        if (fb.status == 1 || fb.status == 2) {
+            try {
+                server_mirrored_actors_.insert(fb.actor_key);
+            } catch (...) {
+            }
+            if (fb.status == 1) {
+                nax::Logger::instance().info(
+                    "ServerShard: appended job interaction %u onto married spouse actor=0x%X (serverDynCount=%u).",
+                    static_cast<unsigned>(fb.job_key), fb.actor_key, fb.new_count);
+            }
+        } else if (fb.status == 4) {
+            nax::Logger::instance().warn(
+                "ServerShard: failed to mirror dynamic interaction %u onto actor=0x%X (will retry).",
+                static_cast<unsigned>(fb.job_key), fb.actor_key);
+        }
+    }
+}
+
+void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
+    size_t active_patches = 0;
+    size_t witch_patches = 0;
+    for (const auto& rec : catalog_) {
+        const auto it = patched_entries_.find(rec.char_idx);
+        if (it != patched_entries_.end() && it->second.is_patched) {
+            ++active_patches;
+            if (rec.is_witch_store) {
+                ++witch_patches;
+            }
+        }
+    }
+    nax::Logger::instance().info(
+        "=== SpouseJobs Diagnostics === Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d | Catalog=%zu Patched=%zu (Witches=%zu)",
+        cfg.enabled ? 1 : 0,
+        cfg.preserve_witches ? 1 : 0,
+        cfg.preserve_all_job_npcs ? 1 : 0,
+        cfg.live_dynamic_guard ? 1 : 0,
+        catalog_.size(),
+        active_patches,
+        witch_patches);
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready) {
+        nax::Logger::instance().info("World not ready; skipping live actor dump.");
+        nax::Logger::instance().flush();
+        return;
+    }
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    if (!seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+        nax::Logger::instance().flush();
+        return;
+    }
+
+    size_t married_seen = 0;
+    for (uint32_t i = 0; i < actor_cnt; ++i) {
+        LiveNpcProbe npc{};
+        if (!seh_probe_loaded_npc(actors, i, ps.self_actor_key, npc)) continue;
+        bool found_lt = false;
+        uint8_t mst = 0;
+        if (npc.npc_id != 0 &&
+            seh_query_marital_state(syms_, ps.self_player, ps.self_comps, ps.self_char_idx, npc.npc_id, found_lt, mst) &&
+            found_lt) {
+            ++married_seen;
+            const auto cit = catalog_by_char_idx_.find(npc.char_idx);
+            const char* cname = (cit != catalog_by_char_idx_.end()) ? catalog_[cit->second].char_name.c_str() : "<non-job>";
+            const char* sname = (cit != catalog_by_char_idx_.end()) ? catalog_[cit->second].store_name.c_str() : "";
+            nax::Logger::instance().info(
+                "  LivingTogether NPC: actor=0x%X charIdx=%u name='%s' store='%s' npcId=%u maritalState=%u dynCount=%u",
+                npc.actor_key, static_cast<unsigned>(npc.char_idx), cname, sname, npc.npc_id,
+                static_cast<unsigned>(mst), npc.dyn_count);
+        }
+    }
+    nax::Logger::instance().info("Total loaded LivingTogether NPCs seen: %zu", married_seen);
+    nax::Logger::instance().flush();
+}
+
+} // namespace nax::sj

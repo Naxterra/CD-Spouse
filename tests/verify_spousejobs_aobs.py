@@ -1,0 +1,265 @@
+"""Offline verification of every Nax-SpouseJobs AOB signature, zero-code-patch invariant, static CRT, and DLL load/unload safety."""
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def load_pe_code_and_sections(exe_path: str):
+    with open(exe_path, "rb") as f:
+        data = f.read()
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    base_of_code = struct.unpack_from("<I", data, pe_off + 24 + 20)[0]
+    sec_off = pe_off + 24 + opt_size
+    secs = []
+    best = None
+    exact = None
+    for i in range(num_sec):
+        o = sec_off + i * 40
+        name = data[o : o + 8].rstrip(b"\x00").decode("ascii", "ignore")
+        vsize, vaddr, rsize, rptr, _, _, _, _, chars = struct.unpack_from("<IIIIIIHHI", data, o + 8)
+        secs.append((name, vaddr, vsize, rptr, rsize, chars))
+        if base_of_code and vaddr == base_of_code and (chars & 0xE0000000) == 0x60000000:
+            exact = (vaddr, data[rptr : rptr + rsize])
+        elif (chars & 0xE0000020) == 0x60000020:
+            if best is None or rsize > best[1]:
+                best = (vaddr, rsize, rptr)
+    if exact is not None:
+        return exact[0], exact[1], secs
+    if best is not None:
+        return best[0], data[best[2] : best[2] + best[1]], secs
+    raise RuntimeError("Primary executable code section not found")
+
+
+def find_unique(code: bytes, cva: int, pat: str) -> int:
+    parts = [re.escape(bytes([int(x, 16)])) if x != "??" else b"." for x in pat.split()]
+    hits = [m.start() for m in re.finditer(b"".join(parts), code, re.DOTALL)]
+    if len(hits) != 1:
+        raise AssertionError(f"Expected 1 hit for '{pat}', got {len(hits)}")
+    return hits[0]
+
+
+def rip_rel(code: bytes, cva: int, off: int, disp_off: int, ins_len: int) -> int:
+    disp = struct.unpack_from("<i", code, off + disp_off)[0]
+    return cva + off + ins_len + disp
+
+
+def load_pe_import_dlls(dll_path: str):
+    with open(dll_path, "rb") as f:
+        data = f.read()
+    assert data[:2] == b"MZ"
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe : pe + 4] == b"PE\x00\x00"
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    opts = struct.unpack_from("<H", data, pe + 20)[0]
+    seco = pe + 24 + opts
+    secs = []
+    for i in range(nsec):
+        o = seco + i * 40
+        vs, va, rs, rp = struct.unpack_from("<IIII", data, o + 8)
+        secs.append((va, vs, rp, rs))
+
+    def r2o(rva):
+        for va, vs, rp, rs in secs:
+            if va <= rva < va + max(vs, rs) and (rva - va) < rs:
+                return rp + (rva - va)
+        return None
+
+    imp_rva, imp_size = struct.unpack_from("<II", data, pe + 24 + 120)
+    if imp_rva == 0 or imp_size == 0:
+        return []
+    io = r2o(imp_rva)
+    dlls = []
+    while True:
+        orig_first, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, io)
+        if orig_first == 0 and name_rva == 0 and first_thunk == 0:
+            break
+        no = r2o(name_rva)
+        dlls.append(data[no : data.index(b"\x00", no)].decode("ascii").lower())
+        io += 20
+    return dlls
+
+
+def run_all(exe_path: str) -> int:
+    cva, code, secs = load_pe_code_and_sections(exe_path)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    dist_dir = os.path.join(repo_root, "dist")
+    passed = 0
+    failed = 0
+
+    def assert_in_module(rva: int, label: str):
+        for name, va, vs, _, rs, _ in secs:
+            if va <= rva < va + max(vs, rs):
+                return
+        raise AssertionError(f"{label} at 0x{rva:X} is outside all PE sections")
+
+    def assert_writable(rva: int, label: str):
+        for name, va, vs, _, rs, chars in secs:
+            if va <= rva < va + max(vs, rs):
+                assert (chars & 0x80000000) != 0, f"{label} at 0x{rva:X} is in non-writable section {name}"
+                return
+        raise AssertionError(f"{label} at 0x{rva:X} is outside all PE sections")
+
+    def assert_in_code(rva: int, label: str):
+        assert cva <= rva < cva + len(code), f"{label} at 0x{rva:X} is outside primary code section"
+
+    def check(name: str, fn):
+        nonlocal passed, failed
+        try:
+            fn()
+            passed += 1
+            print(f"[PASS] tests/verify_spousejobs_aobs.py::{name}")
+        except Exception as exc:
+            failed += 1
+            print(f"[FAIL] tests/verify_spousejobs_aobs.py::{name} -> {exc}")
+
+    def test_static_info_manager_aobs_resolve_uniquely():
+        o_gc = find_unique(code, cva, "48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 01 48 8D 4D 80 48 89 4C 24 70 C7 44 24 78 00 00 00 00")
+        assert_writable(rip_rel(code, cva, o_gc, 3, 7), "g_game_client")
+
+        o_cn = find_unique(code, cva, "B9 B6 0B 00 00 66 89 4D 90 88 45 92")
+        assert_writable(rip_rel(code, cva, o_cn + 0x14, 3, 7), "g_client_net")
+
+        o_chr = find_unique(code, cva, "8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 41 70 66 89 85 D0 01 00 00 B9 FF FF 00 00")
+        assert_writable(rip_rel(code, cva, o_chr + 0x02, 3, 7), "g_char_info_mgr")
+
+        o_ii = find_unique(code, cva, "41 0F B7 54 24 10 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 03")
+        assert_writable(rip_rel(code, cva, o_ii + 0x06, 3, 7), "g_interaction_info_mgr")
+
+        o_ns = find_unique(
+            code, cva,
+            "0F B7 B1 A2 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
+            "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 12 81 FA FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
+        )
+        assert code[o_ns + 0x0F : o_ns + 0x12] == bytes.fromhex("48 8B 0D")
+        assert code[o_ns + 0x37 : o_ns + 0x3A] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_ns + 0x0F, 3, 7), "g_npc_info_mgr")
+        assert_writable(rip_rel(code, cva, o_ns + 0x37, 3, 7), "g_store_info_mgr")
+
+    def test_living_together_and_dynamic_interaction_aobs_resolve_uniquely():
+        o_lock = find_unique(
+            code, cva,
+            "49 8B 45 68 48 8B 98 C8 00 00 00 48 85 DB 74 ?? 49 8B 55 08 48 8D 8D ?? ?? 00 00 E8 ?? ?? ?? ?? "
+            "90 4C 89 7C 24 58 44 89 7C 24 60 4C 8D 44 24 58 33 D2 48 8B CB E8"
+        )
+        assert code[o_lock + 0x1B] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_lock + 0x1B, 1, 5), "fn_actor_read_lock")
+
+        o_wlock = find_unique(
+            code, cva,
+            "48 89 5C 24 08 57 48 83 EC 20 48 89 11 48 8B DA 44 88 41 08 48 8B F9 41 80 F8 01 75 32 B9 01 00 00 00 F0 0F C1 4A 08"
+        )
+        assert_in_code(cva + o_wlock, "fn_actor_write_lock")
+
+        o_wunlock = find_unique(
+            code, cva,
+            "48 89 5C 24 10 57 48 83 EC 20 48 8B 39 0F B6 59 08 48 8B 07 33 D2 48 8B CF FF 50 20 80 FB 01 75 2E B8 FF FF FF FF F0 0F C1 47 08"
+        )
+        assert_in_code(cva + o_wunlock, "fn_actor_write_unlock")
+
+        o_lt = find_unique(code, cva, "4C 8D 45 48 0F B7 17 49 8B CC E8 ?? ?? ?? ?? 48 85 C0 74 ?? 0F B6 40 0E")
+        assert code[o_lt + 0x0A] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_lt + 0x0A, 1, 5), "fn_get_living_together_entry")
+
+        o_grow = find_unique(code, cva, "8B 91 88 00 00 00 85 D2 74 ?? 41 39 51 0C 73 ?? 49 8B C9 E8 ?? ?? ?? ?? 48 8B 9E 80 00 00 00 8B 86 88 00 00")
+        assert code[o_grow + 0x13] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_grow + 0x13, 1, 5), "fn_dyn_interaction_grow")
+
+        o_empty = find_unique(code, cva, "48 8D 35 ?? ?? ?? ?? 48 89 75 D7 4C 89 65 DF 66 44 89 75 E7 4C 89 65 EF 48 89 75 EF B8 02 00 00 00")
+        assert code[o_empty : o_empty + 3] == bytes.fromhex("48 8D 35")
+        assert_in_module(rip_rel(code, cva, o_empty, 3, 7), "g_empty_pa_string_sentinel")
+
+    def test_server_mirror_dispatch_aobs_resolve_uniquely():
+        o_sam = find_unique(code, cva, "44 8B 45 80 48 8D 55 D8 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8 ?? ?? ?? ?? 90 80 7D E8 00")
+        assert code[o_sam + 0x08 : o_sam + 0x0B] == bytes.fromhex("48 8B 0D")
+        assert code[o_sam + 0x12] == 0xE8
+        assert code[o_sam + 0xEA : o_sam + 0xED] == bytes.fromhex("48 8D 05")
+        assert code[o_sam + 0xF9] == 0xE8
+        assert_writable(rip_rel(code, cva, o_sam + 0x08, 3, 7), "g_server_actor_mgr")
+        assert_in_code(rip_rel(code, cva, o_sam + 0x12, 1, 5), "fn_find_actor_by_key")
+        assert_in_module(rip_rel(code, cva, o_sam + 0xEA, 3, 7), "actor_ref_dtor_vt")
+        assert_in_code(rip_rel(code, cva, o_sam + 0xF9, 1, 5), "fn_actor_ref_release")
+
+        o_80e = find_unique(code, cva, "41 BC 0E 08 00 00 66 44 89 65 AF C6 45 B1 FF 44 88 7D B2 48 8B 43 08 8B 48 60 89 4D B3 66 C7 45 B7 01 01 C6 45 B9 00")
+        assert code[o_80e + 0x30] == 0xE8
+        assert code[o_80e + 0x38 : o_80e + 0x3B] == bytes.fromhex("44 8B 05")
+        assert code[o_80e + 0x3F] == 0xE8
+        assert code[o_80e + 0x47 : o_80e + 0x4A] == bytes.fromhex("48 8B 05")
+        assert code[o_80e + 0x5B] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_80e + 0x30, 1, 5), "fn_get_troc_handler_mgr")
+        assert_in_module(rip_rel(code, cva, o_80e + 0x38, 3, 7), "g_troc_handler_table_ver")
+        assert_in_code(rip_rel(code, cva, o_80e + 0x3F, 1, 5), "fn_find_troc_handler")
+        assert_writable(rip_rel(code, cva, o_80e + 0x47, 3, 7), "g_server_net")
+        assert_in_code(rip_rel(code, cva, o_80e + 0x5B, 1, 5), "fn_alloc_server_timer_task")
+
+        o_post = find_unique(code, cva, "48 89 5C 24 08 48 89 74 24 20 57 48 83 EC 20 48 8B 7A 38 65 48 8B 04 25 58 00 00 00 48 8B 30 45 8B 50 1C")
+        assert_in_code(cva + o_post, "fn_post_server_timer_packet")
+
+    def test_spousejobs_source_contains_zero_code_patching_apis():
+        forbidden = (
+            "VirtualProtect",
+            "VirtualProtectEx",
+            "NtProtectVirtualMemory",
+            "WriteProcessMemory",
+            "MH_CreateHook",
+            "DetourAttach",
+        )
+        src_dir = os.path.join(repo_root, "src", "spousejobs")
+        for root, _, files in os.walk(src_dir):
+            for fn in files:
+                if fn.endswith((".cpp", ".h")):
+                    with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as sf:
+                        txt = sf.read()
+                    for tok in forbidden:
+                        assert tok not in txt, f"Forbidden API '{tok}' found in {fn}"
+
+    def test_spousejobs_asi_static_crt_and_safe_load_unload():
+        asi_path = os.path.join(dist_dir, "NaxSpouseJobs.asi")
+        assert os.path.exists(asi_path), f"Built ASI not found: {asi_path}"
+        imports = load_pe_import_dlls(asi_path)
+        for bad_prefix in ("msvcp", "vcruntime", "ucrtbase"):
+            offenders = [d for d in imports if d.startswith(bad_prefix)]
+            assert not offenders, f"Dynamic CRT dependency {offenders} found in NaxSpouseJobs.asi"
+
+        with tempfile.TemporaryDirectory(prefix="nax_sj_probe_") as td:
+            isolated = os.path.join(td, "NaxSpouseJobs.asi")
+            shutil.copy2(asi_path, isolated)
+            probe = (
+                "import ctypes, time; "
+                "k32 = ctypes.windll.kernel32; "
+                "k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]; "
+                "k32.LoadLibraryW.restype = ctypes.c_void_p; "
+                "k32.FreeLibrary.argtypes = [ctypes.c_void_p]; "
+                "k32.FreeLibrary.restype = ctypes.c_int; "
+                f"h = k32.LoadLibraryW(r'{isolated}'); "
+                "assert h, 'LoadLibraryW failed'; "
+                "t0 = time.monotonic(); "
+                "assert k32.FreeLibrary(h) != 0; "
+                "elapsed = time.monotonic() - t0; "
+                "assert elapsed < 0.5, f'FreeLibrary stalled for {elapsed:.3f}s'; "
+                "print(f'OK {elapsed:.4f}s')"
+            )
+            res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+            assert res.returncode == 0, f"ASI probe failed (rc={res.returncode}): {res.stdout} {res.stderr}"
+
+    check("static_info_manager_aobs_resolve_uniquely", test_static_info_manager_aobs_resolve_uniquely)
+    check("living_together_and_dynamic_interaction_aobs_resolve_uniquely", test_living_together_and_dynamic_interaction_aobs_resolve_uniquely)
+    check("server_mirror_dispatch_aobs_resolve_uniquely", test_server_mirror_dispatch_aobs_resolve_uniquely)
+    check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
+    check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
+
+    print(f"\nNax-SpouseJobs offline binary checks: {passed} passed, {failed} failed.")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: verify_spousejobs_aobs.py <path-to-CrimsonDesert.exe>")
+        sys.exit(2)
+    sys.exit(run_all(sys.argv[1]))
