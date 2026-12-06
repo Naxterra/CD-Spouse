@@ -46,6 +46,12 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_alloc_server_timer_task = 0;
     uintptr_t fn_post_server_timer_packet = 0;
 
+    // Optional romance / summon / affection-buff symbols (zero code patches).
+    void** g_skill_info_mgr = nullptr;
+    uintptr_t fn_get_active_living_together_entry = 0;
+    uintptr_t fn_spawn_or_unspawn_living_together_npc = 0;
+    uintptr_t fn_apply_self_skill = 0;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -77,6 +83,19 @@ struct ResolvedSpouseSymbols {
                g_server_net != nullptr &&
                fn_alloc_server_timer_task != 0 &&
                fn_post_server_timer_packet != 0;
+    }
+
+    bool can_summon_spouse() const noexcept {
+        return can_dispatch_server_dynamic_guard() &&
+               fn_get_active_living_together_entry != 0 &&
+               fn_spawn_or_unspawn_living_together_npc != 0;
+    }
+
+    bool can_apply_affection_buff() const noexcept {
+        return can_dispatch_server_dynamic_guard() &&
+               g_skill_info_mgr != nullptr &&
+               fn_get_active_living_together_entry != 0 &&
+               fn_apply_self_skill != 0;
     }
 };
 
@@ -120,6 +139,12 @@ public:
     void run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint64_t now_ms);
     void drain_server_feedback() noexcept;
 
+    // Reconciles romance interaction list, affection buff skill index, and zero-code-patch DoStepReq vtable hook.
+    void sync_romance_settings(const SpouseJobsConfig& cfg);
+
+    // Dispatches a server-shard command to summon the player's married spouse to the player's location.
+    bool request_summon_spouse(uint64_t now_ms);
+
     // Diagnostic status log for nearby married spouses and patched job counts.
     void dump_diagnostics(const SpouseJobsConfig& cfg);
 
@@ -128,8 +153,10 @@ public:
 private:
     bool build_static_catalog_once();
     bool init_server_handler_once() noexcept;
+    bool ensure_do_step_vtable_hook_once() noexcept;
     bool dispatch_server_dynamic_append(uint32_t self_actor_key, uint32_t self_session_id,
-        uint32_t target_actor_key, uint16_t expected_char_idx, uint16_t job_key, uint64_t now_ms);
+        uint32_t target_actor_key, uint16_t expected_char_idx,
+        const uint16_t* inject_keys, size_t inject_count, bool allow_seed_from_char_info, uint64_t now_ms);
     void reset_world_session_state() noexcept;
 
     ResolvedSpouseSymbols syms_{};
@@ -155,6 +182,13 @@ private:
     std::unordered_map<uint32_t, uint64_t> server_dispatch_cooldown_ms_;
     std::unordered_set<uint32_t> client_appended_actors_;
     std::unordered_set<uint32_t> server_mirrored_actors_;
+    std::unordered_map<uint32_t, uint64_t> actor_injected_sig_;
+
+    std::vector<RomanceInteractionEntry> vanilla_romance_interactions_;
+    std::vector<RomanceInteractionEntry> active_romance_interactions_;
+    uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
+    std::string affection_buff_skill_name_;
+    uint64_t last_summon_ms_ = 0;
 };
 
 } // namespace nax::sj

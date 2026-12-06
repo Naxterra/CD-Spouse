@@ -1,5 +1,6 @@
 #include "sj_model.h"
 
+#include <algorithm>
 #include <cctype>
 
 namespace nax::sj {
@@ -125,6 +126,207 @@ bool build_augmented_interaction_array(
 
 bool is_marital_state_married(uint8_t state) noexcept {
     return state == kMaritalStateMarried;
+}
+
+namespace {
+
+bool is_word_boundary_before(const std::string& s, size_t idx) noexcept {
+    if (idx == 0) return true;
+    const unsigned char prev = static_cast<unsigned char>(s[idx - 1]);
+    const unsigned char cur = static_cast<unsigned char>(s[idx]);
+    if (!std::isalnum(prev)) return true;
+    // CamelCase boundary: lowercase/digit followed by uppercase.
+    if ((std::islower(prev) || std::isdigit(prev)) && std::isupper(cur)) return true;
+    return false;
+}
+
+bool is_word_boundary_after(const std::string& s, size_t end_idx) noexcept {
+    if (end_idx >= s.size()) return true;
+    const unsigned char prev = static_cast<unsigned char>(s[end_idx - 1]);
+    const unsigned char next = static_cast<unsigned char>(s[end_idx]);
+    if (!std::isalnum(next)) return true;
+    // CamelCase boundary: lowercase followed by uppercase, or letter followed by digit.
+    if (std::islower(prev) && std::isupper(next)) return true;
+    if (std::isalpha(prev) && std::isdigit(next)) return true;
+    return false;
+}
+
+bool contains_word_ci(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || *needle == '\0') {
+        return false;
+    }
+    const size_t nlen = std::char_traits<char>::length(needle);
+    if (haystack.size() < nlen) {
+        return false;
+    }
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        if (!is_word_boundary_before(haystack, i) || !is_word_boundary_after(haystack, i + nlen)) {
+            continue;
+        }
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool is_vanilla_romance_interaction_name(const std::string& name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+
+    // Strictly exclude quest, cutscene, failure, divorce, debug, shop, combat, and non-spouse world gimmicks.
+    // Match on word boundaries so short tokens like "cat" or "dog" never exclude unrelated words like "location".
+    static constexpr const char* kExcludes[] = {
+        "quest", "fail", "cancel", "end", "stop", "decrease", "divorce", "breakup", "debug", "test",
+        "cutscene", "sequencer", "shop", "store", "steal", "loot", "pickup", "kill", "attack", "battle",
+        "combat", "monster", "boss", "wyvern", "horse", "mount", "vehicle", "dog", "cat", "animal",
+        "box", "barrel", "rock", "stone", "crate", "door", "chest", "gimmick", "propose",
+        "wedding", "marry", "affinity_start",
+    };
+    for (const char* ex : kExcludes) {
+        if (contains_word_ci(name, ex)) {
+            return false;
+        }
+    }
+
+    // Direct romance action keywords matched on word boundaries (so "hug" never matches "huge", "thug", "shrug").
+    static constexpr const char* kDirectRomance[] = {
+        "hug", "kiss", "embrace", "holdhand", "hold_hand", "cuddle", "caress",
+    };
+    for (const char* kw : kDirectRomance) {
+        if (contains_word_ci(name, kw)) {
+            return true;
+        }
+    }
+
+    // Context-qualified spouse affection actions (require a concrete positive action alongside spouse context).
+    const bool has_spouse_ctx =
+        contains_word_ci(name, "livingtogether") ||
+        contains_word_ci(name, "living_together") ||
+        contains_word_ci(name, "spouse") ||
+        contains_word_ci(name, "affection") ||
+        contains_word_ci(name, "couple") ||
+        contains_word_ci(name, "lover") ||
+        contains_word_ci(name, "marital");
+    if (!has_spouse_ctx) {
+        return false;
+    }
+
+    static constexpr const char* kContextActions[] = {
+        "pet", "pat", "lift", "scenery", "watchscenery", "watch_scenery",
+        "sit", "sittogether", "sit_together", "lean", "greet", "stroke", "touch",
+    };
+    for (const char* kw : kContextActions) {
+        if (contains_word_ci(name, kw)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> parse_extra_interactions_csv(const std::string& csv) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        const size_t end = (comma == std::string::npos) ? csv.size() : comma;
+        size_t s = pos;
+        size_t e = end;
+        while (s < e && std::isspace(static_cast<unsigned char>(csv[s]))) ++s;
+        while (e > s && std::isspace(static_cast<unsigned char>(csv[e - 1]))) --e;
+        if (e > s) {
+            out.emplace_back(csv.substr(s, e - s));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+bool matches_extra_interaction_token(
+    const std::string& token,
+    uint32_t interaction_key,
+    const std::string& interaction_name) noexcept {
+    if (token.empty()) {
+        return false;
+    }
+    bool all_digits = true;
+    uint64_t num = 0;
+    for (char c : token) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            all_digits = false;
+            break;
+        }
+        num = num * 10u + static_cast<uint64_t>(c - '0');
+        if (num > 0xFFFFFFFFull) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits && static_cast<uint32_t>(num) == interaction_key) {
+        return true;
+    }
+    if (token.size() != interaction_name.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < token.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(token[i])) !=
+            std::tolower(static_cast<unsigned char>(interaction_name[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool merge_interaction_keys(
+    const uint16_t* existing,
+    uint32_t existing_count,
+    const uint16_t* desired,
+    size_t desired_count,
+    std::vector<uint16_t>& out_merged) {
+    out_merged.clear();
+    if (existing_count > kMaxSaneCharInteractions) {
+        return false;
+    }
+    if (existing_count > 0 && !existing) {
+        return false;
+    }
+    out_merged.reserve(std::min<size_t>(kMaxSaneCharInteractions, static_cast<size_t>(existing_count) + desired_count));
+    for (uint32_t i = 0; i < existing_count; ++i) {
+        out_merged.push_back(existing[i]);
+    }
+    bool added = false;
+    if (desired && desired_count > 0) {
+        for (size_t i = 0; i < desired_count; ++i) {
+            const uint16_t k = desired[i];
+            if (k == kInvalidIndex16) continue;
+            bool dup = false;
+            for (uint16_t ex : out_merged) {
+                if (ex == k) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (out_merged.size() >= kMaxSaneCharInteractions) {
+                break;
+            }
+            out_merged.push_back(k);
+            added = true;
+        }
+    }
+    return added;
 }
 
 } // namespace nax::sj

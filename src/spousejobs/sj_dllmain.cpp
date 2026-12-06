@@ -31,6 +31,7 @@ bool g_in_tick = false;
 bool g_tables_reconciled = false;
 bool g_prev_toggle_down = false;
 bool g_prev_dump_down = false;
+bool g_prev_summon_down = false;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -84,6 +85,7 @@ bool is_current_process_foreground() noexcept {
 void sync_hotkeys() noexcept {
     g_prev_toggle_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle);
     g_prev_dump_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_dump);
+    g_prev_summon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_summon);
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -110,11 +112,15 @@ bool maybe_hot_reload_config(uint64_t now_ms) {
     g_cfg = reloaded;
     sync_hotkeys();
     nax::Logger::instance().info(
-        "Hot-reloaded NaxSpouseJobs.ini: Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d",
+        "Hot-reloaded NaxSpouseJobs.ini: Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d Romance=%d AffectionBuff=%d BuffSkill=%u SummonKey=%s",
         g_cfg.enabled ? 1 : 0,
         g_cfg.preserve_witches ? 1 : 0,
         g_cfg.preserve_all_job_npcs ? 1 : 0,
-        g_cfg.live_dynamic_guard ? 1 : 0);
+        g_cfg.live_dynamic_guard ? 1 : 0,
+        g_cfg.enable_romance_interactions ? 1 : 0,
+        g_cfg.enable_affection_buff ? 1 : 0,
+        g_cfg.affection_buff_skill_key,
+        nax::sj::hotkey_name(g_cfg.hotkey_summon).c_str());
     return true;
 }
 
@@ -146,6 +152,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     g_bridge.drain_server_feedback();
 
     // 3. Process optional hotkeys while foreground (exact modifier match per bound chord).
+    bool summon_pressed = false;
     if (is_current_process_foreground()) {
         if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
             g_cfg.enabled = !g_cfg.enabled;
@@ -162,6 +169,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             if (g_cfg.audio_feedback) {
                 nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
             }
+        }
+        if (consume_rising_edge(g_cfg.hotkey_summon, g_prev_summon_down)) {
+            summon_pressed = true;
         }
     } else {
         sync_hotkeys();
@@ -187,14 +197,20 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             g_last_catalog_attempt_ms = now_ms;
             nax::sj::ReconcileSummary summary{};
             if (g_bridge.reconcile_character_tables(g_cfg, !in_world, summary)) {
+                g_bridge.sync_romance_settings(g_cfg);
                 g_tables_reconciled = true;
             }
         }
     }
 
-    // 6. Run periodic Tier 1 live guard only while world is settled (past loading screens).
+    // 6. Run periodic Tier 1 live guard and Summon Spouse hotkey only while world is settled (past loading screens).
     if (!world_ready || active == 0) {
         return;
+    }
+    if (summon_pressed && g_cfg.enabled) {
+        if (g_bridge.request_summon_spouse(now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
     }
     if (g_last_guard_ms == 0 || (now_ms - g_last_guard_ms) >= 1000u) {
         g_last_guard_ms = now_ms;
@@ -217,7 +233,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.0.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.1.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -225,13 +241,17 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         get_file_mtime(g_ini_path, g_ini_mtime);
     }
     nax::Logger::instance().info(
-        "Config ready: Enabled=%d PreserveWitches=%d PreserveAllJobNpcs=%d LiveDynamicGuard=%d ToggleKey=%s DumpKey=%s",
+        "Config ready: Enabled=%d PreserveWitches=%d PreserveAllJobNpcs=%d LiveDynamicGuard=%d Romance=%d AffectionBuff=%d BuffSkill=%u ToggleKey=%s DumpKey=%s SummonKey=%s",
         g_cfg.enabled ? 1 : 0,
         g_cfg.preserve_witches ? 1 : 0,
         g_cfg.preserve_all_job_npcs ? 1 : 0,
         g_cfg.live_dynamic_guard ? 1 : 0,
+        g_cfg.enable_romance_interactions ? 1 : 0,
+        g_cfg.enable_affection_buff ? 1 : 0,
+        g_cfg.affection_buff_skill_key,
         nax::sj::hotkey_name(g_cfg.hotkey_toggle).c_str(),
-        nax::sj::hotkey_name(g_cfg.hotkey_dump).c_str());
+        nax::sj::hotkey_name(g_cfg.hotkey_dump).c_str(),
+        nax::sj::hotkey_name(g_cfg.hotkey_summon).c_str());
 
     // Grace delay so DRM startup and sibling ASI plugins settle cleanly.
     for (int i = 0; i < 25 && !g_stop_requested.load(std::memory_order_acquire); ++i) {

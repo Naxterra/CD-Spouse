@@ -62,6 +62,35 @@ bool build_augmented_interaction_array(
     const ResolvedJobInteractions& job_keys,
     std::vector<uint16_t>& out_keys);
 
+struct RomanceInteractionEntry {
+    uint16_t index = kInvalidIndex16;
+    uint32_t key = 0;
+    std::string name;
+};
+
+constexpr size_t kMaxRomanceKeysPerCmd = 16u;
+
 bool is_marital_state_married(uint8_t state) noexcept;
+
+// Recognizes vanilla spouse affection/romance InteractionInfo names while excluding quest, cutscene, divorce,
+// debug, shop, monster, and non-spouse gimmick interactions.
+bool is_vanilla_romance_interaction_name(const std::string& name) noexcept;
+
+// Parses comma-separated InteractionInfo names or numeric keys from ExtraSpouseInteractions.
+std::vector<std::string> parse_extra_interactions_csv(const std::string& csv);
+
+bool matches_extra_interaction_token(
+    const std::string& token,
+    uint32_t interaction_key,
+    const std::string& interaction_name) noexcept;
+
+// Merges desired interaction indices onto existing indices in order, deduplicating and bounding by kMaxSaneCharInteractions.
+// Returns true if at least one new key was appended.
+bool merge_interaction_keys(
+    const uint16_t* existing,
+    uint32_t existing_count,
+    const uint16_t* desired,
+    size_t desired_count,
+    std::vector<uint16_t>& out_merged);
 
 } // namespace nax::sj

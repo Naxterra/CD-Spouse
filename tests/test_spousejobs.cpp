@@ -65,8 +65,14 @@ TEST_CASE(default_config_enables_witch_and_job_preservation_with_no_hotkeys) {
     REQUIRE(cfg.preserve_all_job_npcs);
     REQUIRE(cfg.live_dynamic_guard);
     REQUIRE(cfg.audio_feedback);
+    REQUIRE(cfg.enable_romance_interactions);
+    REQUIRE(cfg.enable_affection_buff);
+    REQUIRE(cfg.affection_buff_skill_key == 10030u);
+    REQUIRE(cfg.affection_buff_cooldown_seconds == 5u);
+    REQUIRE(cfg.extra_spouse_interactions.empty());
     REQUIRE(cfg.hotkey_toggle == 0u);
     REQUIRE(cfg.hotkey_dump == 0u);
+    REQUIRE(cfg.hotkey_summon == 0u);
 }
 
 TEST_CASE(parse_config_handles_utf8_bom_comments_and_roundtrip) {
@@ -280,6 +286,94 @@ TEST_CASE(is_marital_state_married_matches_only_state_two) {
     REQUIRE(nax::sj::is_marital_state_married(nax::sj::kMaritalStateMarried));
     REQUIRE(!nax::sj::is_marital_state_married(nax::sj::kMaritalStateDivorced));
     REQUIRE(!nax::sj::is_marital_state_married(255u));
+}
+
+TEST_CASE(romance_config_roundtrip_clamping_and_summon_hotkey_dedup) {
+    const std::string raw =
+        "[Romance]\n"
+        "EnableRomanceInteractions=0\n"
+        "EnableAffectionBuff=1\n"
+        "AffectionBuffSkillKey=10030\n"
+        "AffectionBuffCooldownSeconds=0\n"
+        "ExtraSpouseInteractions=Npc_Kiss_360, 1000412\n"
+        "[Hotkeys]\n"
+        "ToggleEnabled=Ctrl+F8\n"
+        "DumpSpouseStatus=Ctrl+F9\n"
+        "SummonSpouse=Ctrl+F8\n";
+    const auto cfg = nax::sj::parse_config_text(raw);
+    REQUIRE(!cfg.enable_romance_interactions);
+    REQUIRE(cfg.enable_affection_buff);
+    REQUIRE(cfg.affection_buff_skill_key == 10030u);
+    REQUIRE(cfg.affection_buff_cooldown_seconds == 1u); // clamped up from 0
+    REQUIRE(cfg.extra_spouse_interactions == "Npc_Kiss_360, 1000412");
+    REQUIRE(cfg.hotkey_toggle == (static_cast<uint32_t>(VK_F8) | 0x00010000u));
+    REQUIRE(cfg.hotkey_dump == (static_cast<uint32_t>(VK_F9) | 0x00010000u));
+    REQUIRE(cfg.hotkey_summon == 0u); // duplicate with ToggleEnabled rejected
+
+    auto cfg2 = cfg;
+    cfg2.hotkey_summon = nax::sj::parse_hotkey_value("Alt+H", 0);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg2));
+    REQUIRE(rt.enable_romance_interactions == cfg2.enable_romance_interactions);
+    REQUIRE(rt.enable_affection_buff == cfg2.enable_affection_buff);
+    REQUIRE(rt.affection_buff_skill_key == cfg2.affection_buff_skill_key);
+    REQUIRE(rt.affection_buff_cooldown_seconds == cfg2.affection_buff_cooldown_seconds);
+    REQUIRE(rt.extra_spouse_interactions == cfg2.extra_spouse_interactions);
+    REQUIRE(rt.hotkey_summon == cfg2.hotkey_summon);
+}
+
+TEST_CASE(is_vanilla_romance_interaction_name_matches_affection_and_rejects_gimmicks) {
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("Npc_Hug_360"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("LivingTogether_Kiss"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("Spouse_Embrace_360"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("LivingTogether_Pet"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("Spouse_Lift_Up"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("Affection_WatchScenery"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("LivingTogether_SitTogether"));
+
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name(""));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Pet_Dog_01"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Lift_Box_Gimmick"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Npc_Shop_360"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Affinity_Start_Success"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("LivingTogether_Divorce"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Quest_Hug_Cutscene"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Debug_Kiss_Test"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Huge_Boulder_Push"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Thug_Shrug_Talk"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Affection_Cancel"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Affection_Decrease"));
+    REQUIRE(nax::sj::is_vanilla_romance_interaction_name("LivingTogether_Location_Hug"));
+
+    // Negative and leading-zero values must not wrap around or parse as octal.
+    const auto bad_nums = nax::sj::parse_config_text(
+        "[Romance]\n"
+        "AffectionBuffSkillKey=-1\n"
+        "AffectionBuffCooldownSeconds=010\n");
+    REQUIRE(bad_nums.affection_buff_skill_key == 10030u);
+    REQUIRE(bad_nums.affection_buff_cooldown_seconds == 10u);
+}
+
+TEST_CASE(extra_interactions_csv_and_merge_keys_dedup_and_bound) {
+    const auto tokens = nax::sj::parse_extra_interactions_csv(" Npc_Kiss_360 , , 1000412 ,Spouse_Hug ");
+    REQUIRE(tokens.size() == 3u);
+    REQUIRE(tokens[0] == "Npc_Kiss_360");
+    REQUIRE(tokens[1] == "1000412");
+    REQUIRE(tokens[2] == "Spouse_Hug");
+
+    REQUIRE(nax::sj::matches_extra_interaction_token("npc_kiss_360", 999u, "Npc_Kiss_360"));
+    REQUIRE(nax::sj::matches_extra_interaction_token("1000412", 1000412u, "Anything"));
+    REQUIRE(!nax::sj::matches_extra_interaction_token("1000412", 1000413u, "Other"));
+
+    const uint16_t existing[] = {10, 20, 30};
+    const uint16_t desired[] = {20, 40, 40, 50};
+    std::vector<uint16_t> merged;
+    REQUIRE(nax::sj::merge_interaction_keys(existing, 3, desired, 4, merged));
+    REQUIRE(merged.size() == 5u);
+    REQUIRE(merged[0] == 10u && merged[1] == 20u && merged[2] == 30u && merged[3] == 40u && merged[4] == 50u);
+
+    // No new keys -> returns false.
+    const uint16_t dup_only[] = {10, 30};
+    REQUIRE(!nax::sj::merge_interaction_keys(existing, 3, dup_only, 2, merged));
 }
 
 } // namespace

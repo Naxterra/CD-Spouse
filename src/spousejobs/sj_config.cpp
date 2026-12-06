@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -48,6 +49,20 @@ bool parse_bool(const std::string& val, bool fallback) noexcept {
         return false;
     }
     return fallback;
+}
+
+uint32_t parse_u32(const std::string& val, uint32_t fallback) noexcept {
+    const std::string v = trim(val);
+    if (v.empty() || !std::isdigit(static_cast<unsigned char>(v.front()))) {
+        return fallback;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(v.c_str(), &end, 10);
+    if (errno == ERANGE || end == v.c_str() || (end && *end != '\0') || parsed > 0xFFFFFFFFull) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(parsed);
 }
 
 bool write_file_atomic(const std::wstring& path, const std::string& content) {
@@ -113,14 +128,29 @@ SpouseJobsConfig default_config() noexcept {
 }
 
 SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
+    if (cfg.affection_buff_skill_key > 9999999u) {
+        cfg.affection_buff_skill_key = 10030u;
+    }
+    if (cfg.affection_buff_cooldown_seconds < 1u) {
+        cfg.affection_buff_cooldown_seconds = 1u;
+    } else if (cfg.affection_buff_cooldown_seconds > 600u) {
+        cfg.affection_buff_cooldown_seconds = 600u;
+    }
     if (!is_supported_hotkey(cfg.hotkey_toggle)) {
         cfg.hotkey_toggle = 0;
     }
     if (!is_supported_hotkey(cfg.hotkey_dump)) {
         cfg.hotkey_dump = 0;
     }
+    if (!is_supported_hotkey(cfg.hotkey_summon)) {
+        cfg.hotkey_summon = 0;
+    }
     if (cfg.hotkey_toggle != 0 && cfg.hotkey_toggle == cfg.hotkey_dump) {
         cfg.hotkey_dump = 0;
+    }
+    if (cfg.hotkey_summon != 0 &&
+        (cfg.hotkey_summon == cfg.hotkey_toggle || cfg.hotkey_summon == cfg.hotkey_dump)) {
+        cfg.hotkey_summon = 0;
     }
     return cfg;
 }
@@ -159,9 +189,21 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "preservealljobnpcs") cfg.preserve_all_job_npcs = parse_bool(val, cfg.preserve_all_job_npcs);
             else if (key == "livedynamicguard") cfg.live_dynamic_guard = parse_bool(val, cfg.live_dynamic_guard);
             else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
+            else if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
+            else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
+            else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
+            else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
+        } else if (section == "romance") {
+            if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
+            else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
+            else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
+            else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
         } else if (section == "hotkeys") {
             if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
+            else if (key == "summonspouse") cfg.hotkey_summon = parse_hotkey_value(val, cfg.hotkey_summon);
         }
     }
 
@@ -179,10 +221,21 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "PreserveAllJobNpcs=" << (cfg.preserve_all_job_npcs ? 1 : 0) << "\n";
     out << "LiveDynamicGuard=" << (cfg.live_dynamic_guard ? 1 : 0) << "\n";
     out << "AudioFeedback=" << (cfg.audio_feedback ? 1 : 0) << "\n\n";
+    out << "[Romance]\n";
+    out << "; Expose vanilla spouse affection interactions (hug, kiss if present, pet, lift, scenery, sit together) on married spouses.\n";
+    out << "EnableRomanceInteractions=" << (cfg.enable_romance_interactions ? 1 : 0) << "\n";
+    out << "; Apply a timed stamina/recovery buff when showing affection to your married spouse.\n";
+    out << "EnableAffectionBuff=" << (cfg.enable_affection_buff ? 1 : 0) << "\n";
+    out << "; Vanilla SkillInfo key used for the affection buff (default 10030; 0 disables).\n";
+    out << "AffectionBuffSkillKey=" << cfg.affection_buff_skill_key << "\n";
+    out << "AffectionBuffCooldownSeconds=" << cfg.affection_buff_cooldown_seconds << "\n";
+    out << "; Optional comma-separated InteractionInfo names or numeric keys to add to married spouses.\n";
+    out << "ExtraSpouseInteractions=" << cfg.extra_spouse_interactions << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
     out << "DumpSpouseStatus=" << hotkey_name(cfg.hotkey_dump) << "\n";
+    out << "SummonSpouse=" << hotkey_name(cfg.hotkey_summon) << "\n";
     return out.str();
 }
 

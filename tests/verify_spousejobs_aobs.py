@@ -201,6 +201,24 @@ def run_all(exe_path: str) -> int:
         o_post = find_unique(code, cva, "48 89 5C 24 08 48 89 74 24 20 57 48 83 EC 20 48 8B 7A 38 65 48 8B 04 25 58 00 00 00 48 8B 30 45 8B 50 1C")
         assert_in_code(cva + o_post, "fn_post_server_timer_packet")
 
+    def test_romance_summon_and_affection_buff_aobs_resolve_uniquely():
+        o_spawn = find_unique(
+            code, cva,
+            "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 45 0F B6 F8 48 8B F2 4C 8B F1"
+        )
+        assert_in_code(cva + o_spawn, "fn_spawn_or_unspawn_living_together_npc")
+        assert code[o_spawn + 0x57] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_spawn + 0x57, 1, 5), "fn_get_active_living_together_entry")
+
+        o_skill = find_unique(
+            code, cva,
+            "66 44 89 65 7F 49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8"
+        )
+        assert code[o_skill + 0x25] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_skill + 0x25, 1, 5), "fn_apply_self_skill")
+        assert code[o_skill + 0x30 : o_skill + 0x33] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_skill + 0x30, 3, 7), "g_skill_info_mgr")
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -251,6 +269,7 @@ def run_all(exe_path: str) -> int:
     check("static_info_manager_aobs_resolve_uniquely", test_static_info_manager_aobs_resolve_uniquely)
     check("living_together_and_dynamic_interaction_aobs_resolve_uniquely", test_living_together_and_dynamic_interaction_aobs_resolve_uniquely)
     check("server_mirror_dispatch_aobs_resolve_uniquely", test_server_mirror_dispatch_aobs_resolve_uniquely)
+    check("romance_summon_and_affection_buff_aobs_resolve_uniquely", test_romance_summon_and_affection_buff_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

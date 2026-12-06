@@ -11,8 +11,14 @@ struct SpouseJobsConfig {
     bool preserve_all_job_npcs = true;
     bool live_dynamic_guard = true;
     bool audio_feedback = true;
+    bool enable_romance_interactions = true;
+    bool enable_affection_buff = true;
+    uint32_t affection_buff_skill_key = 10030u;
+    uint32_t affection_buff_cooldown_seconds = 5u;
+    std::string extra_spouse_interactions;
     uint32_t hotkey_toggle = 0; // None by default (no collision with sibling plugins)
     uint32_t hotkey_dump = 0;   // None by default
+    uint32_t hotkey_summon = 0; // None by default (no collision with sibling plugins)
 };
 
 enum class ConfigLoadStatus {
