@@ -2634,14 +2634,12 @@ bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_d
         const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
         if (!gc) return false;
 
-        const auto* client_net = syms.g_client_net ? reinterpret_cast<const uint8_t*>(*syms.g_client_net) : nullptr;
-        uint32_t self_key = 0;
-        if (client_net) {
-            const auto* sp = *reinterpret_cast<const uint8_t* const*>(client_net + 0x10);
-            if (sp) {
-                self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
-            }
-        }
+        const auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(gc + 0x30);
+        if (!actor_mgr) return false;
+        const auto* sp = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50);
+        if (!sp) return false;
+        const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+        if (self_key == 0) return false;
 
         const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
         if (!prox_holder) return false;
@@ -2664,7 +2662,7 @@ bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_d
             const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
             if (!(dist_sq >= 0.0f)) continue;
             if (dist_sq > max_dist_sq) break;
-            if (!actor) continue;
+            if (!actor || actor == sp) continue;
 
             const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
             if (akey == 0 || akey == self_key) continue;
@@ -2672,7 +2670,7 @@ bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_d
             const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
             if (!info || !comps) continue;
             const uint8_t atype = info[1];
-            if (atype == kActorTypeGimmick || atype == 0) continue;
+            if (atype == kActorTypeGimmick || atype == 0 || atype == 1) continue; // Skip gimmicks and player actors.
 
             const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
             if (!status_comp) continue;
