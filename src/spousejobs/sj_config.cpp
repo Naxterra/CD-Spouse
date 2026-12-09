@@ -190,12 +190,14 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "livedynamicguard") cfg.live_dynamic_guard = parse_bool(val, cfg.live_dynamic_guard);
             else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
             else if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
         } else if (section == "romance") {
             if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
@@ -224,6 +226,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "[Romance]\n";
     out << "; Expose vanilla spouse affection interactions (hug, kiss if present, pet, lift, scenery, sit together) on married spouses.\n";
     out << "EnableRomanceInteractions=" << (cfg.enable_romance_interactions ? 1 : 0) << "\n";
+    out << "; Dynamically replace singular gender-neutral NPC chat prompts (such as 'Get to know them') with 'her'/'him' matching the nearby NPC's gender.\n";
+    out << "FixNpcPronouns=" << (cfg.fix_npc_pronouns ? 1 : 0) << "\n";
     out << "; Apply a timed stamina/recovery buff when showing affection to your married spouse.\n";
     out << "EnableAffectionBuff=" << (cfg.enable_affection_buff ? 1 : 0) << "\n";
     out << "; Vanilla SkillInfo key used for the affection buff (default 10030; 0 disables).\n";

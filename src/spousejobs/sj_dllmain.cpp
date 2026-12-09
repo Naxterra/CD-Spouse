@@ -112,12 +112,13 @@ bool maybe_hot_reload_config(uint64_t now_ms) {
     g_cfg = reloaded;
     sync_hotkeys();
     nax::Logger::instance().info(
-        "Hot-reloaded NaxSpouseJobs.ini: Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d Romance=%d AffectionBuff=%d BuffSkill=%u SummonKey=%s",
+        "Hot-reloaded NaxSpouseJobs.ini: Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d Romance=%d FixPronouns=%d AffectionBuff=%d BuffSkill=%u SummonKey=%s",
         g_cfg.enabled ? 1 : 0,
         g_cfg.preserve_witches ? 1 : 0,
         g_cfg.preserve_all_job_npcs ? 1 : 0,
         g_cfg.live_dynamic_guard ? 1 : 0,
         g_cfg.enable_romance_interactions ? 1 : 0,
+        g_cfg.fix_npc_pronouns ? 1 : 0,
         g_cfg.enable_affection_buff ? 1 : 0,
         g_cfg.affection_buff_skill_key,
         nax::sj::hotkey_name(g_cfg.hotkey_summon).c_str());
@@ -212,6 +213,11 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
         }
     }
+    static uint64_t g_last_pronoun_ms = 0;
+    if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
+        g_last_pronoun_ms = now_ms;
+        g_bridge.update_npc_pronouns(g_cfg, now_ms);
+    }
     if (g_last_guard_ms == 0 || (now_ms - g_last_guard_ms) >= 1000u) {
         g_last_guard_ms = now_ms;
         g_bridge.run_live_dynamic_guard(g_cfg, now_ms);
@@ -233,7 +239,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.1.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.2.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);

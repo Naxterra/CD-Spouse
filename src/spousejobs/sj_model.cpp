@@ -329,4 +329,153 @@ bool merge_interaction_keys(
     return added;
 }
 
+bool try_build_gendered_prompt_variants(
+    std::string_view orig,
+    std::string& out_male,
+    std::string& out_female) {
+    out_male.clear();
+    out_female.clear();
+    if (orig.size() < 6u || orig.size() > 72u) {
+        return false;
+    }
+    for (char c : orig) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return false;
+        }
+    }
+
+    std::string lower;
+    lower.reserve(orig.size());
+    for (char c : orig) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+
+    static constexpr std::string_view kSingularSocialPhrases[] = {
+        "get to know them",
+        "get closer to them",
+        "bond with them",
+        "ask them",
+        "tell them",
+        "compliment them",
+        "compliment their",
+        "flirt with them",
+        "give them",
+        "gift them",
+        "chat with them",
+        "talk to them",
+        "talk with them",
+        "speak to them",
+        "speak with them",
+        "greet them",
+        "hug them",
+        "kiss them",
+        "pet them",
+        "lift them",
+        "hold them",
+        "sit with them",
+        "propose to them",
+        "marry them",
+        "divorce them",
+        "call them",
+        "invite them",
+        "spend time with them",
+        "confess to them",
+        "apologize to them",
+        "thank them",
+        "praise them",
+        "praise their",
+        "comfort them",
+        "tease them",
+        "dance with them",
+        "walk with them",
+        "watch the scenery with them",
+        "learn about them",
+        "learn about their",
+        "ask about their",
+        "hear them out",
+        "woo them",
+        "court them",
+    };
+
+    bool matched_phrase = false;
+    for (const auto phrase : kSingularSocialPhrases) {
+        const size_t pos = lower.find(phrase);
+        if (pos != std::string::npos) {
+            const bool left_ok = (pos == 0) || !std::isalpha(static_cast<unsigned char>(lower[pos - 1]));
+            const size_t end = pos + phrase.size();
+            const bool right_ok = (end == lower.size()) || !std::isalpha(static_cast<unsigned char>(lower[end]));
+            if (left_ok && right_ok) {
+                matched_phrase = true;
+                break;
+            }
+        }
+    }
+    if (!matched_phrase) {
+        return false;
+    }
+
+    auto is_word_char = [](char c) noexcept {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '\'';
+    };
+
+    auto apply_case = [](std::string_view src, std::string_view repl) {
+        std::string res(repl);
+        if (!src.empty() && std::isupper(static_cast<unsigned char>(src[0]))) {
+            bool all_upper = true;
+            for (char c : src) {
+                if (std::isalpha(static_cast<unsigned char>(c)) && !std::isupper(static_cast<unsigned char>(c))) {
+                    all_upper = false;
+                    break;
+                }
+            }
+            if (all_upper && src.size() > 1) {
+                for (char& c : res) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            } else if (!res.empty()) {
+                res[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(res[0])));
+            }
+        }
+        return res;
+    };
+
+    auto rewrite = [&](bool female) {
+        std::string out;
+        out.reserve(orig.size());
+        size_t i = 0;
+        while (i < orig.size()) {
+            if (!is_word_char(orig[i])) {
+                out.push_back(orig[i++]);
+                continue;
+            }
+            size_t j = i;
+            while (j < orig.size() && is_word_char(orig[j])) ++j;
+            const std::string_view tok_orig = orig.substr(i, j - i);
+            const std::string_view tok_low = std::string_view(lower).substr(i, j - i);
+            std::string_view repl;
+            if (tok_low == "them") repl = female ? "her" : "him";
+            else if (tok_low == "their") repl = female ? "her" : "his";
+            else if (tok_low == "themselves") repl = female ? "herself" : "himself";
+            else if (tok_low == "they're") repl = female ? "she's" : "he's";
+            else if (tok_low == "they") repl = female ? "she" : "he";
+
+            if (!repl.empty()) {
+                out += apply_case(tok_orig, repl);
+            } else {
+                out.append(tok_orig.data(), tok_orig.size());
+            }
+            i = j;
+        }
+        return out;
+    };
+
+    out_male = rewrite(false);
+    out_female = rewrite(true);
+    if (out_male.size() > orig.size() || out_female.size() > orig.size() ||
+        (out_male == orig && out_female == orig)) {
+        out_male.clear();
+        out_female.clear();
+        return false;
+    }
+    return true;
+}
+
 } // namespace nax::sj

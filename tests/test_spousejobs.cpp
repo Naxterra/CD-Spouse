@@ -376,6 +376,35 @@ TEST_CASE(extra_interactions_csv_and_merge_keys_dedup_and_bound) {
     REQUIRE(!nax::sj::merge_interaction_keys(existing, 3, dup_only, 2, merged));
 }
 
+TEST_CASE(npc_pronoun_rewriter_handles_male_female_preserves_length_and_skips_plural_combat) {
+    std::string m, f;
+    REQUIRE(nax::sj::try_build_gendered_prompt_variants("Get to know them", m, f));
+    REQUIRE(m == "Get to know him");
+    REQUIRE(f == "Get to know her");
+    REQUIRE(m.size() <= std::string("Get to know them").size());
+    REQUIRE(f.size() <= std::string("Get to know them").size());
+
+    REQUIRE(nax::sj::try_build_gendered_prompt_variants("Ask about their past", m, f));
+    REQUIRE(m == "Ask about his past");
+    REQUIRE(f == "Ask about her past");
+
+    REQUIRE(nax::sj::try_build_gendered_prompt_variants("Spend time with them", m, f));
+    REQUIRE(m == "Spend time with him");
+    REQUIRE(f == "Spend time with her");
+
+    // Plural/combat/quest strings must NEVER be rewritten.
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Defeat them all", m, f));
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Gather them before sunset", m, f));
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Workshop", m, f));
+
+    // Config round-trip for FixNpcPronouns.
+    auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.fix_npc_pronouns);
+    cfg.fix_npc_pronouns = false;
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(!rt.fix_npc_pronouns);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

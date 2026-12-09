@@ -48,6 +48,7 @@ struct ResolvedSpouseSymbols {
 
     // Optional romance / summon / affection-buff symbols (zero code patches).
     void** g_skill_info_mgr = nullptr;
+    void** g_l10n_mgr = nullptr;
     uintptr_t fn_get_active_living_together_entry = 0;
     uintptr_t fn_spawn_or_unspawn_living_together_npc = 0;
     uintptr_t fn_apply_self_skill = 0;
@@ -145,6 +146,11 @@ public:
     // Dispatches a server-shard command to summon the player's married spouse to the player's location.
     bool request_summon_spouse(uint64_t now_ms);
 
+    // Dynamically updates singular gender-neutral NPC chat prompts in g_l10n_mgr's heap string pool
+    // to match the closest living NPC's gender (CharacterInfo + 0x53: 1=Male, 2=Female), restoring originals on disable/exit.
+    void update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    void restore_npc_pronouns() noexcept;
+
     // Diagnostic status log for nearby married spouses and patched job counts.
     void dump_diagnostics(const SpouseJobsConfig& cfg);
 
@@ -152,6 +158,8 @@ public:
 
 private:
     bool build_static_catalog_once();
+    bool build_pronoun_slots_once();
+    void apply_npc_pronoun_gender(NpcGender target_gender) noexcept;
     bool init_server_handler_once() noexcept;
     bool ensure_do_step_vtable_hook_once() noexcept;
     bool dispatch_server_dynamic_append(uint32_t self_actor_key, uint32_t self_session_id,
@@ -189,6 +197,18 @@ private:
     uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
     std::string affection_buff_skill_name_;
     uint64_t last_summon_ms_ = 0;
+
+    struct GenderedPromptSlot {
+        uint32_t offset = 0;
+        std::string orig;
+        std::string male;
+        std::string female;
+    };
+    char* l10n_pool_buf_ = nullptr;
+    uint32_t l10n_pool_size_ = 0;
+    bool pronoun_slots_attempted_ = false;
+    NpcGender active_prompt_gender_ = NpcGender::Unknown;
+    std::vector<GenderedPromptSlot> pronoun_slots_;
 };
 
 } // namespace nax::sj

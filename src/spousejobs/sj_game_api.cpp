@@ -1641,6 +1641,17 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 12. Optional LocalizationManager (g_l10n_mgr, 0x730A0E8) for dynamic NPC pronoun fixes.
+    if (find_unique_pat("g_l10n_mgr",
+            "8B 41 18 48 8B 0D ?? ?? ?? ?? 3B 41 60 72 08 48 8D 05 ?? ?? ?? ?? C3",
+            hit) && hit + 10 <= code_sec.size) {
+        uintptr_t l10n_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 3, code_va + hit + 3, kMovRcxRip, 3, 3, 7, l10n_mgr) &&
+            is_in_module(l10n_mgr, module_base, image_size)) {
+            syms_.g_l10n_mgr = reinterpret_cast<void**>(l10n_mgr);
+        }
+    }
+
     nax::Logger::instance().info(
         "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
@@ -1665,6 +1676,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 void SpouseJobsBridge::notify_shutdown() noexcept {
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
+    restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
@@ -1673,6 +1685,7 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 }
 
 void SpouseJobsBridge::reset_world_session_state() noexcept {
+    restore_npc_pronouns();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
         slot.ready_seq.store(0, std::memory_order_release);
@@ -2556,6 +2569,231 @@ void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
     }
     nax::Logger::instance().info("Total loaded LivingTogether NPCs seen: %zu", married_seen);
     nax::Logger::instance().flush();
+}
+
+namespace {
+
+bool seh_get_writable_l10n_pool(void** g_l10n_mgr, char*& out_buf, uint32_t& out_size) noexcept {
+    out_buf = nullptr;
+    out_size = 0;
+    __try {
+        if (!g_l10n_mgr) return false;
+        const auto* mgr = reinterpret_cast<const uint8_t*>(*g_l10n_mgr);
+        if (!mgr) return false;
+        char* buf = *reinterpret_cast<char* const*>(mgr + 0x58);
+        const uint32_t sz = *reinterpret_cast<const uint32_t*>(mgr + 0x60);
+        if (!buf || sz == 0 || sz > 64u * 1024u * 1024u) return false;
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(buf, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        const DWORD prot = mbi.Protect & 0xFFu;
+        if (prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE) {
+            return false;
+        }
+        const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const uintptr_t buf_addr = reinterpret_cast<uintptr_t>(buf);
+        if (region_end <= buf_addr || (region_end - buf_addr) < static_cast<uintptr_t>(sz)) {
+            return false;
+        }
+        out_buf = buf;
+        out_size = sz;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf = nullptr;
+        out_size = 0;
+        return false;
+    }
+}
+
+bool seh_write_l10n_slot(char* pool_buf, uint32_t pool_size, uint32_t offset,
+    size_t orig_len, const char* text, size_t text_len) noexcept {
+    if (!pool_buf || !text || text_len > orig_len) return false;
+    if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(orig_len) + 1ull > static_cast<uint64_t>(pool_size)) {
+        return false;
+    }
+    __try {
+        char* dst = pool_buf + offset;
+        if (text_len > 0) {
+            std::memcpy(dst, text, text_len);
+        }
+        // Pad remaining bytes up to and including the original null terminator with '\0'.
+        std::memset(dst + text_len, 0, (orig_len - text_len) + 1u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_dist_sq,
+    NpcGender& out_gender, uint16_t& out_char_idx) noexcept {
+    out_gender = NpcGender::Unknown;
+    out_char_idx = kInvalidIndex16;
+    __try {
+        if (!syms.g_game_client || !syms.g_char_info_mgr) return false;
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+
+        const auto* client_net = syms.g_client_net ? reinterpret_cast<const uint8_t*>(*syms.g_client_net) : nullptr;
+        uint32_t self_key = 0;
+        if (client_net) {
+            const auto* sp = *reinterpret_cast<const uint8_t* const*>(client_net + 0x10);
+            if (sp) {
+                self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+            }
+        }
+
+        const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
+        if (!prox_holder) return false;
+        const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
+        if (!prox_list || prox_list[0x2F8] == 0) return false;
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + 0x2E8);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + 0x2F0);
+        if (!entries || count == 0 || count > 16384u) return false;
+
+        const auto* char_mgr = reinterpret_cast<const uint8_t*>(*syms.g_char_info_mgr);
+        if (!char_mgr) return false;
+        const auto* char_arr = *reinterpret_cast<const uint8_t* const*>(char_mgr + 0x18);
+        const uint32_t char_cnt = *reinterpret_cast<const uint32_t*>(char_mgr + 0x20);
+        if (!char_arr || char_cnt == 0 || char_cnt > 65535u) return false;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* pe = entries + static_cast<size_t>(i) * 0x28u;
+            const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x00);
+            const float dist_sq = *reinterpret_cast<const float*>(pe + 0x08);
+            if (dist_sq < 0.0f) continue;
+            if (dist_sq > max_dist_sq) break;
+            if (!actor) continue;
+
+            const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
+            if (akey == 0 || akey == self_key) continue;
+            const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+            if (!info || !comps) continue;
+            const uint8_t atype = info[1];
+            if (atype == kActorTypeGimmick || atype == 0) continue;
+
+            const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+            if (!status_comp) continue;
+            if (status_comp[0x293] != 0) continue; // Skip dead actors.
+            const uint16_t cidx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+            if (cidx >= char_cnt) continue;
+
+            const auto* ci = *reinterpret_cast<const uint8_t* const*>(
+                char_arr + static_cast<size_t>(cidx) * 0x30u + 0x20u);
+            if (!ci) continue;
+            // Verified in ConditionData_CheckGender (0x257B6E0) and eGender registrar (0x1C0D6C..0x1C0DA0):
+            // CharacterInfo + 0x53: 0=Unknown, 1=Male, 2=Female.
+            const uint8_t g = ci[0x53];
+            if (g == 1u || g == 2u) {
+                out_gender = static_cast<NpcGender>(g);
+                out_char_idx = cidx;
+                return true;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_gender = NpcGender::Unknown;
+        out_char_idx = kInvalidIndex16;
+        return false;
+    }
+}
+
+} // namespace
+
+bool SpouseJobsBridge::build_pronoun_slots_once() {
+    if (pronoun_slots_attempted_) {
+        return !pronoun_slots_.empty();
+    }
+    if (!syms_.g_l10n_mgr) {
+        pronoun_slots_attempted_ = true;
+        return false;
+    }
+    char* buf = nullptr;
+    uint32_t sz = 0;
+    if (!seh_get_writable_l10n_pool(syms_.g_l10n_mgr, buf, sz)) {
+        return false;
+    }
+
+    pronoun_slots_attempted_ = true;
+    l10n_pool_buf_ = buf;
+    l10n_pool_size_ = sz;
+    pronoun_slots_.clear();
+
+    // Walk null-terminated UTF-8 strings in the writable heap localization pool once.
+    uint32_t pos = 0;
+    while (pos < sz) {
+        const uint32_t start = pos;
+        while (pos < sz && buf[pos] != '\0') {
+            ++pos;
+        }
+        const uint32_t len = pos - start;
+        if (pos < sz && len >= 6u && len <= 72u) {
+            std::string_view sv(buf + start, len);
+            std::string male_str;
+            std::string female_str;
+            if (try_build_gendered_prompt_variants(sv, male_str, female_str)) {
+                GenderedPromptSlot slot{};
+                slot.offset = start;
+                slot.orig.assign(sv.data(), sv.size());
+                slot.male = std::move(male_str);
+                slot.female = std::move(female_str);
+                pronoun_slots_.push_back(std::move(slot));
+            }
+        }
+        ++pos;
+    }
+
+    nax::Logger::instance().info(
+        "Indexed %zu singular NPC chat prompt(s) in g_l10n_mgr heap pool (size=%u bytes) for dynamic he/she pronoun fix.",
+        pronoun_slots_.size(), sz);
+    for (size_t i = 0; i < pronoun_slots_.size() && i < 12u; ++i) {
+        const auto& s = pronoun_slots_[i];
+        nax::Logger::instance().info(
+            "  Pronoun prompt[%zu]: '%s' -> M:'%s' / F:'%s'",
+            i, s.orig.c_str(), s.male.c_str(), s.female.c_str());
+    }
+    return !pronoun_slots_.empty();
+}
+
+void SpouseJobsBridge::apply_npc_pronoun_gender(NpcGender target_gender) noexcept {
+    if (target_gender == active_prompt_gender_ || !l10n_pool_buf_ || pronoun_slots_.empty()) {
+        return;
+    }
+    for (const auto& s : pronoun_slots_) {
+        const std::string* src = &s.orig;
+        if (target_gender == NpcGender::Male) src = &s.male;
+        else if (target_gender == NpcGender::Female) src = &s.female;
+        seh_write_l10n_slot(l10n_pool_buf_, l10n_pool_size_, s.offset, s.orig.size(), src->c_str(), src->size());
+    }
+    active_prompt_gender_ = target_gender;
+}
+
+void SpouseJobsBridge::restore_npc_pronouns() noexcept {
+    apply_npc_pronoun_gender(NpcGender::Unknown);
+}
+
+void SpouseJobsBridge::update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t /*now_ms*/) {
+    if (!cfg.enabled || !cfg.fix_npc_pronouns) {
+        restore_npc_pronouns();
+        return;
+    }
+    if (!build_pronoun_slots_once()) {
+        return;
+    }
+    NpcGender desired = NpcGender::Unknown;
+    uint16_t char_idx = kInvalidIndex16;
+    // Match closest living NPC within 6.0 meters (600 cm in BlackSpace world units).
+    if (!seh_probe_closest_npc_gender(syms_, 600.0f * 600.0f, desired, char_idx)) {
+        return;
+    }
+    if (desired != active_prompt_gender_) {
+        apply_npc_pronoun_gender(desired);
+        const char* glabel = (desired == NpcGender::Female) ? "Female (her/she)" :
+                             (desired == NpcGender::Male) ? "Male (him/he)" : "Neutral (restored)";
+        nax::Logger::instance().info("Dynamic NPC pronouns switched to %s (charIdx=%u, %zu prompts).",
+            glabel, static_cast<unsigned>(char_idx), pronoun_slots_.size());
+    }
 }
 
 } // namespace nax::sj

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nax::sj {
@@ -92,5 +93,20 @@ bool merge_interaction_keys(
     const uint16_t* desired,
     size_t desired_count,
     std::vector<uint16_t>& out_merged);
+
+// Verified from CharacterInfo + 0x53 (ConditionData_CheckGender at 0x257B6E0) and eGender registrar (0x1C0D6C..0x1C0DA0).
+enum class NpcGender : uint8_t {
+    Unknown = 0u,
+    Male = 1u,
+    Female = 2u,
+};
+
+// Rewrites short singular-NPC interaction prompts (for example "Get to know them") into male ("him"/"he"/"his")
+// and female ("her"/"she"/"her") variants strictly bounded to orig.size() bytes so in-place pool writes never overflow.
+// Returns false for non-matching strings, plural/combat strings, or overly long prose.
+bool try_build_gendered_prompt_variants(
+    std::string_view orig,
+    std::string& out_male,
+    std::string& out_female);
 
 } // namespace nax::sj

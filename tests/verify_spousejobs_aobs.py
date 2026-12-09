@@ -219,6 +219,13 @@ def run_all(exe_path: str) -> int:
         assert code[o_skill + 0x30 : o_skill + 0x33] == bytes.fromhex("48 8B 0D")
         assert_writable(rip_rel(code, cva, o_skill + 0x30, 3, 7), "g_skill_info_mgr")
 
+        o_l10n = find_unique(
+            code, cva,
+            "8B 41 18 48 8B 0D ?? ?? ?? ?? 3B 41 60 72 08 48 8D 05 ?? ?? ?? ?? C3"
+        )
+        assert code[o_l10n + 3 : o_l10n + 6] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_l10n + 3, 3, 7), "g_l10n_mgr")
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
