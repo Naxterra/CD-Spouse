@@ -191,7 +191,7 @@ bool is_vanilla_romance_interaction_name(const std::string& name) noexcept {
         "quest", "fail", "cancel", "end", "stop", "decrease", "divorce", "breakup", "debug", "test",
         "cutscene", "sequencer", "shop", "store", "steal", "loot", "pickup", "kill", "attack", "battle",
         "combat", "monster", "boss", "wyvern", "horse", "mount", "vehicle", "dog", "cat", "animal",
-        "box", "barrel", "rock", "stone", "crate", "door", "chest", "gimmick", "propose",
+        "child", "box", "barrel", "rock", "stone", "crate", "door", "chest", "gimmick", "propose",
         "wedding", "marry", "affinity_start",
     };
     for (const char* ex : kExcludes) {
@@ -335,11 +335,13 @@ bool try_build_gendered_prompt_variants(
     std::string& out_female) {
     out_male.clear();
     out_female.clear();
-    if (orig.size() < 6u || orig.size() > 72u) {
+    // UI interaction button labels are short and never carry dialogue punctuation (! ? . , ; : ").
+    if (orig.size() < 6u || orig.size() > 40u) {
         return false;
     }
     for (char c : orig) {
-        if (c == '\r' || c == '\n' || c == '\0') {
+        if (c == '\r' || c == '\n' || c == '\0' ||
+            c == '!' || c == '?' || c == '.' || c == ',' || c == ';' || c == ':' || c == '"') {
             return false;
         }
     }
@@ -397,14 +399,15 @@ bool try_build_gendered_prompt_variants(
         "court them",
     };
 
+    // Match only when the UI button label starts with one of the curated singular-NPC action phrases
+    // so mid-sentence story dialogue or combat lines are never altered.
     bool matched_phrase = false;
     for (const auto phrase : kSingularSocialPhrases) {
-        const size_t pos = lower.find(phrase);
-        if (pos != std::string::npos) {
-            const bool left_ok = (pos == 0) || !std::isalpha(static_cast<unsigned char>(lower[pos - 1]));
-            const size_t end = pos + phrase.size();
+        if (lower.size() >= phrase.size() &&
+            std::string_view(lower).substr(0, phrase.size()) == phrase) {
+            const size_t end = phrase.size();
             const bool right_ok = (end == lower.size()) || !std::isalpha(static_cast<unsigned char>(lower[end]));
-            if (left_ok && right_ok) {
+            if (right_ok) {
                 matched_phrase = true;
                 break;
             }

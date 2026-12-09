@@ -342,6 +342,7 @@ TEST_CASE(is_vanilla_romance_interaction_name_matches_affection_and_rejects_gimm
     REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Thug_Shrug_Talk"));
     REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Affection_Cancel"));
     REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Affection_Decrease"));
+    REQUIRE(!nax::sj::is_vanilla_romance_interaction_name("Child_Caress"));
     REQUIRE(nax::sj::is_vanilla_romance_interaction_name("LivingTogether_Location_Hug"));
 
     // Negative and leading-zero values must not wrap around or parse as octal.
@@ -392,9 +393,12 @@ TEST_CASE(npc_pronoun_rewriter_handles_male_female_preserves_length_and_skips_pl
     REQUIRE(m == "Spend time with him");
     REQUIRE(f == "Spend time with her");
 
-    // Plural/combat/quest strings must NEVER be rewritten.
+    // Plural/combat/quest/dialogue strings must NEVER be rewritten.
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Defeat them all", m, f));
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Gather them before sunset", m, f));
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Guard the countess! Hold them back!", m, f));
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Give them a real hit!", m, f));
+    REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Hold them.", m, f));
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Workshop", m, f));
 
     // Config round-trip for FixNpcPronouns.

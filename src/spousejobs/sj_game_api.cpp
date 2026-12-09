@@ -2659,9 +2659,10 @@ bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_d
 
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t* pe = entries + static_cast<size_t>(i) * 0x28u;
-            const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x00);
-            const float dist_sq = *reinterpret_cast<const float*>(pe + 0x08);
-            if (dist_sq < 0.0f) continue;
+            // Verified in ClientField proximity list: actor ptr at +0x08, dist_sq at +0x20.
+            const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
+            const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
+            if (!(dist_sq >= 0.0f)) continue;
             if (dist_sq > max_dist_sq) break;
             if (!actor) continue;
 
