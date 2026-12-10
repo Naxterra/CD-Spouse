@@ -401,12 +401,26 @@ TEST_CASE(npc_pronoun_rewriter_handles_male_female_preserves_length_and_skips_pl
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Hold them.", m, f));
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Workshop", m, f));
 
-    // Config round-trip for FixNpcPronouns.
+    // Config round-trip for FixNpcPronouns, AutoFollowOnSummon, and ToggleSpouseFollow.
     auto cfg = nax::sj::default_config();
     REQUIRE(cfg.fix_npc_pronouns);
+    REQUIRE(cfg.auto_follow_on_summon);
+    REQUIRE(cfg.hotkey_toggle_follow == 0u);
     cfg.fix_npc_pronouns = false;
+    cfg.auto_follow_on_summon = false;
+    cfg.hotkey_toggle_follow = nax::sj::parse_hotkey_value("Alt+J", 0);
     const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
     REQUIRE(!rt.fix_npc_pronouns);
+    REQUIRE(!rt.auto_follow_on_summon);
+    REQUIRE(rt.hotkey_toggle_follow == cfg.hotkey_toggle_follow);
+
+    // Duplicate ToggleSpouseFollow colliding with SummonSpouse is cleared.
+    auto dup = nax::sj::default_config();
+    dup.hotkey_summon = nax::sj::parse_hotkey_value("Alt+H", 0);
+    dup.hotkey_toggle_follow = dup.hotkey_summon;
+    const auto clamped = nax::sj::clamp_config(dup);
+    REQUIRE(clamped.hotkey_summon == dup.hotkey_summon);
+    REQUIRE(clamped.hotkey_toggle_follow == 0u);
 }
 
 } // namespace

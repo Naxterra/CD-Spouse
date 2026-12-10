@@ -145,12 +145,21 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (!is_supported_hotkey(cfg.hotkey_summon)) {
         cfg.hotkey_summon = 0;
     }
+    if (!is_supported_hotkey(cfg.hotkey_toggle_follow)) {
+        cfg.hotkey_toggle_follow = 0;
+    }
     if (cfg.hotkey_toggle != 0 && cfg.hotkey_toggle == cfg.hotkey_dump) {
         cfg.hotkey_dump = 0;
     }
     if (cfg.hotkey_summon != 0 &&
         (cfg.hotkey_summon == cfg.hotkey_toggle || cfg.hotkey_summon == cfg.hotkey_dump)) {
         cfg.hotkey_summon = 0;
+    }
+    if (cfg.hotkey_toggle_follow != 0 &&
+        (cfg.hotkey_toggle_follow == cfg.hotkey_toggle ||
+         cfg.hotkey_toggle_follow == cfg.hotkey_dump ||
+         cfg.hotkey_toggle_follow == cfg.hotkey_summon)) {
+        cfg.hotkey_toggle_follow = 0;
     }
     return cfg;
 }
@@ -191,13 +200,15 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
             else if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
             else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
+            else if (key == "autofollowonsummon") cfg.auto_follow_on_summon = parse_bool(val, cfg.auto_follow_on_summon);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
-        } else if (section == "romance") {
+        } else if (section == "romance" || section == "companion") {
             if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
             else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
+            else if (key == "autofollowonsummon") cfg.auto_follow_on_summon = parse_bool(val, cfg.auto_follow_on_summon);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
@@ -206,6 +217,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
             else if (key == "summonspouse") cfg.hotkey_summon = parse_hotkey_value(val, cfg.hotkey_summon);
+            else if (key == "togglespousefollow") cfg.hotkey_toggle_follow = parse_hotkey_value(val, cfg.hotkey_toggle_follow);
         }
     }
 
@@ -228,6 +240,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableRomanceInteractions=" << (cfg.enable_romance_interactions ? 1 : 0) << "\n";
     out << "; Dynamically replace singular gender-neutral NPC chat prompts (such as 'Get to know them') with 'her'/'him' matching the nearby NPC's gender.\n";
     out << "FixNpcPronouns=" << (cfg.fix_npc_pronouns ? 1 : 0) << "\n";
+    out << "; Automatically join your summoned married spouse into your native Party (follow + combat assist) when using SummonSpouse.\n";
+    out << "AutoFollowOnSummon=" << (cfg.auto_follow_on_summon ? 1 : 0) << "\n";
     out << "; Apply a timed stamina/recovery buff when showing affection to your married spouse.\n";
     out << "EnableAffectionBuff=" << (cfg.enable_affection_buff ? 1 : 0) << "\n";
     out << "; Vanilla SkillInfo key used for the affection buff (default 10030; 0 disables).\n";
@@ -240,6 +254,7 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
     out << "DumpSpouseStatus=" << hotkey_name(cfg.hotkey_dump) << "\n";
     out << "SummonSpouse=" << hotkey_name(cfg.hotkey_summon) << "\n";
+    out << "ToggleSpouseFollow=" << hotkey_name(cfg.hotkey_toggle_follow) << "\n";
     return out.str();
 }
 

@@ -32,6 +32,7 @@ bool g_tables_reconciled = false;
 bool g_prev_toggle_down = false;
 bool g_prev_dump_down = false;
 bool g_prev_summon_down = false;
+bool g_prev_follow_down = false;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -86,6 +87,7 @@ void sync_hotkeys() noexcept {
     g_prev_toggle_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle);
     g_prev_dump_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_dump);
     g_prev_summon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_summon);
+    g_prev_follow_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_follow);
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -154,6 +156,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
 
     // 3. Process optional hotkeys while foreground (exact modifier match per bound chord).
     bool summon_pressed = false;
+    bool follow_pressed = false;
     if (is_current_process_foreground()) {
         if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
             g_cfg.enabled = !g_cfg.enabled;
@@ -173,6 +176,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         }
         if (consume_rising_edge(g_cfg.hotkey_summon, g_prev_summon_down)) {
             summon_pressed = true;
+        }
+        if (consume_rising_edge(g_cfg.hotkey_toggle_follow, g_prev_follow_down)) {
+            follow_pressed = true;
         }
     } else {
         sync_hotkeys();
@@ -209,8 +215,13 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         return;
     }
     if (summon_pressed && g_cfg.enabled) {
-        if (g_bridge.request_summon_spouse(now_ms) && g_cfg.audio_feedback) {
+        if (g_bridge.request_summon_spouse(g_cfg.auto_follow_on_summon, now_ms) && g_cfg.audio_feedback) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (follow_pressed && g_cfg.enabled) {
+        if (g_bridge.request_toggle_spouse_follow(now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
         }
     }
     static uint64_t g_last_pronoun_ms = 0;
@@ -239,7 +250,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.2.3 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.3.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);

@@ -69,12 +69,15 @@ static_assert(sizeof(NaxServerSpouseWireToken) == 0x0D, "NaxServerSpouseWireToke
 enum class ServerCmdKind : uint8_t {
     MirrorDynamicInteractions = 0,
     SummonSpouse = 1,
+    JoinSpouseParty = 2,
+    LeaveSpouseParty = 3,
 };
 
 enum class FeedbackKind : uint8_t {
     DynamicMirror = 0,
     SummonSpouse = 1,
     AffectionBuff = 2,
+    SpouseParty = 3,
 };
 
 struct NaxServerSpouseCmd {
@@ -82,7 +85,7 @@ struct NaxServerSpouseCmd {
     uint8_t cmd_kind = 0;
     uint8_t seed_from_char_info = 0;
     uint8_t inject_count = 0;
-    uint8_t reserved = 0;
+    uint8_t auto_follow = 0;
     uint32_t target_actor_key = 0;
     uint16_t expected_char_idx = kInvalidIndex16;
     uint16_t self_char_idx = kInvalidIndex16;
@@ -966,6 +969,113 @@ bool seh_query_active_spouse_locked(const ResolvedSpouseSymbols& syms, const uin
     return ok;
 }
 
+// Native ServerPartyActorComponent (comps + 0x108) vtable methods verified in CrimsonDesert.exe:
+//   vtable[+0x148] (0x3047C89): openParty(player_party_comp, uint32_t* out_err, uint32_t max_members, uint32_t flags, uint8_t notify)
+//   vtable[+0x158] (0x264A258, AIFunction_PartyJoin): joinParty(npc_party_comp, uint32_t* out_err, void* leader_player_actor)
+//   vtable[+0x190] (0x2D60D66): leaveParty(npc_party_comp, uint32_t* out_err, uint64_t arg2, uint64_t arg3)
+bool seh_join_or_leave_spouse_party(const ResolvedSpouseSymbols& syms, const uint8_t* sp,
+    uint32_t spouse_actor_key, bool join, uint32_t& out_err) noexcept {
+    out_err = 0xFFFFFFFFu;
+    if (!sp || spouse_actor_key == 0 || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return false;
+    }
+
+    alignas(16) uint8_t actor_ref[0x28] = {};
+    bool ref_acquired = false;
+    bool ok = false;
+
+    __try {
+        void** sam_slot = *syms.g_server_actor_mgr;
+        if (sam_slot && *sam_slot) {
+            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, actor_ref, spouse_actor_key);
+            ref_acquired = true;
+            if (actor_ref[0x10] != 0) {
+                const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(actor_ref + 0x08);
+                const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
+                auto* spouse_party = spouse_comps ? *reinterpret_cast<uint8_t* const*>(spouse_comps + 0x108) : nullptr;
+                const auto* spouse_vt = spouse_party ? *reinterpret_cast<const uintptr_t* const*>(spouse_party) : nullptr;
+
+                if (spouse_party && spouse_vt) {
+                    if (join) {
+                        const auto* player_comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+                        auto* player_party = player_comps ? *reinterpret_cast<uint8_t* const*>(player_comps + 0x108) : nullptr;
+                        const auto* player_vt = player_party ? *reinterpret_cast<const uintptr_t* const*>(player_party) : nullptr;
+                        const uintptr_t fn_open_va = (player_vt != nullptr) ? player_vt[0x148 / sizeof(uintptr_t)] : 0;
+                        const uintptr_t fn_join_va = spouse_vt[0x158 / sizeof(uintptr_t)];
+                        if (player_party && is_in_range(fn_open_va, syms.code_base, syms.code_size) &&
+                            is_in_range(fn_join_va, syms.code_base, syms.code_size)) {
+                            using FnOpenParty = void(__fastcall*)(void*, uint32_t*, uint32_t, uint32_t, uint8_t);
+                            using FnJoinParty = void(__fastcall*)(void*, uint32_t*, void*);
+                            uint32_t open_err = 0;
+                            reinterpret_cast<FnOpenParty>(fn_open_va)(player_party, &open_err, 100u, 0u, 1u);
+                            uint32_t join_err = 0;
+                            reinterpret_cast<FnJoinParty>(fn_join_va)(spouse_party, &join_err, const_cast<uint8_t*>(sp));
+                            out_err = join_err;
+                            ok = true;
+                        }
+                    } else {
+                        const uintptr_t fn_leave_va = spouse_vt[0x190 / sizeof(uintptr_t)];
+                        if (is_in_range(fn_leave_va, syms.code_base, syms.code_size)) {
+                            using FnLeaveParty = void(__fastcall*)(void*, uint32_t*, uint64_t, uint64_t);
+                            uint32_t leave_err = 0;
+                            reinterpret_cast<FnLeaveParty>(fn_leave_va)(spouse_party, &leave_err, 0ull, 0ull);
+                            out_err = leave_err;
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, actor_ref);
+    }
+    return ok;
+}
+
+void seh_execute_server_party_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd, bool join) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseParty);
+    fb.primary_key = join ? 1u : 0u;
+    fb.status = 4;
+
+    __try {
+        if (server_self_player && syms.can_summon_spouse() && cmd.self_char_idx != kInvalidIndex16) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            auto* misc_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x168) : nullptr;
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                bool married = false;
+                uint32_t npc_id = 0;
+                uint32_t spawned_key = 0;
+                if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
+                    if (!married) {
+                        fb.status = 2;
+                    } else if (spawned_key == 0) {
+                        fb.status = 3;
+                    } else {
+                        uint32_t perr = 0;
+                        const bool called = seh_join_or_leave_spouse_party(syms, sp, spawned_key, join, perr);
+                        fb.actor_key = spawned_key;
+                        fb.new_count = npc_id;
+                        fb.detail = perr;
+                        fb.status = called ? 1u : 4u;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    push_server_feedback(fb);
+}
+
 void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
@@ -994,7 +1104,18 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                         }
                         err = 0;
                         fn_spawn(misc_comp, &err, 1u, cmd.self_char_idx, 0u);
-                        fb.actor_key = spawned_key;
+                        uint32_t new_key = spawned_key;
+                        if (err == 0 && cmd.auto_follow != 0) {
+                            bool m2 = false;
+                            uint32_t nid2 = 0;
+                            uint32_t sk2 = 0;
+                            if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, m2, nid2, sk2) && sk2 != 0) {
+                                new_key = sk2;
+                                uint32_t perr = 0;
+                                seh_join_or_leave_spouse_party(syms, sp, sk2, true, perr);
+                            }
+                        }
+                        fb.actor_key = new_key;
                         fb.detail = err;
                         fb.new_count = npc_id;
                         fb.status = (err == 0) ? 1u : 4u;
@@ -1334,6 +1455,10 @@ uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out
     if (cmd.seq == tok.seq) {
         if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::SummonSpouse)) {
             seh_execute_server_summon_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::JoinSpouseParty)) {
+            seh_execute_server_party_cmd(g_server_syms, server_self_player, cmd, true);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::LeaveSpouseParty)) {
+            seh_execute_server_party_cmd(g_server_syms, server_self_player, cmd, false);
         } else if (cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
             seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
         }
@@ -1699,6 +1824,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     server_mirrored_actors_.clear();
     actor_injected_sig_.clear();
     last_summon_ms_ = 0;
+    last_follow_toggle_ms_ = 0;
+    spouse_following_ = false;
     g_last_affection_buff_ms.store(0, std::memory_order_relaxed);
 }
 
@@ -1790,6 +1917,7 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     // Resolve native job and vanilla spouse romance InteractionInfo indices by internal name so game updates never break indices.
     job_keys_ = ResolvedJobInteractions{};
     vanilla_romance_interactions_.clear();
+    std::vector<std::string> audit_interactions;
     const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
     for (uint32_t i = 0; i < ii_limit; ++i) {
         uint32_t ikey = 0;
@@ -1811,6 +1939,25 @@ bool SpouseJobsBridge::build_static_catalog_once() {
             re.key = ikey;
             re.name = nm;
             vanilla_romance_interactions_.push_back(std::move(re));
+        }
+        if (audit_interactions.size() < 60u && !nm.empty()) {
+            std::string low = nm;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("kiss") != std::string::npos || low.find("lip") != std::string::npos ||
+                low.find("hug") != std::string::npos || low.find("spouse") != std::string::npos ||
+                low.find("livingtogether") != std::string::npos || low.find("party") != std::string::npos ||
+                low.find("follow") != std::string::npos || low.find("accompany") != std::string::npos ||
+                low.find("mercenary") != std::string::npos) {
+                audit_interactions.push_back(
+                    "idx=" + std::to_string(i) + " key=" + std::to_string(ikey) + " name='" + nm + "'");
+            }
+        }
+    }
+    if (!audit_interactions.empty()) {
+        nax::Logger::instance().info("Unfiltered InteractionInfo audit (%zu kiss/romance/party/follow entries):",
+            audit_interactions.size());
+        for (const auto& line : audit_interactions) {
+            nax::Logger::instance().info("  Audit: %s", line.c_str());
         }
     }
 
@@ -2221,7 +2368,7 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
     }
 }
 
-bool SpouseJobsBridge::request_summon_spouse(uint64_t now_ms) {
+bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms) {
     if (!syms_.can_summon_spouse()) {
         nax::Logger::instance().warn("SummonSpouse unavailable: required server symbols did not resolve.");
         return false;
@@ -2254,6 +2401,7 @@ bool SpouseJobsBridge::request_summon_spouse(uint64_t now_ms) {
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SummonSpouse);
+    cmd.auto_follow = auto_follow ? 1u : 0u;
     cmd.self_char_idx = ps.self_char_idx;
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
@@ -2269,7 +2417,66 @@ bool SpouseJobsBridge::request_summon_spouse(uint64_t now_ms) {
         return false;
     }
     last_summon_ms_ = now_ms;
-    nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request for player charIdx=%u.",
+    if (auto_follow) {
+        spouse_following_ = true;
+    }
+    nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
+        static_cast<unsigned>(ps.self_char_idx), auto_follow ? 1 : 0);
+    return true;
+}
+
+bool SpouseJobsBridge::request_toggle_spouse_follow(uint64_t now_ms) {
+    if (!syms_.can_summon_spouse()) {
+        nax::Logger::instance().warn("ToggleSpouseFollow unavailable: required server symbols did not resolve.");
+        return false;
+    }
+    if (last_follow_toggle_ms_ != 0 && now_ms >= last_follow_toggle_ms_ && (now_ms - last_follow_toggle_ms_) < 1500u) {
+        return false;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        const bool expired = (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= kServerCmdSlotTimeoutMs);
+        if (!expired) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    const bool want_join = !spouse_following_;
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.cmd_kind = static_cast<uint8_t>(want_join ? ServerCmdKind::JoinSpouseParty : ServerCmdKind::LeaveSpouseParty);
+    cmd.self_char_idx = ps.self_char_idx;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_follow_toggle_ms_ = now_ms;
+    spouse_following_ = want_join;
+    nax::Logger::instance().info("ToggleSpouseFollow: dispatched %s request (charIdx=%u).",
+        want_join ? "JoinSpouseParty (follow + combat)" : "LeaveSpouseParty (dismiss)",
         static_cast<unsigned>(ps.self_char_idx));
     return true;
 }
@@ -2473,6 +2680,24 @@ void SpouseJobsBridge::drain_server_feedback() noexcept {
                 nax::Logger::instance().info("SummonSpouse: no active married spouse found for current character.");
             } else {
                 nax::Logger::instance().warn("SummonSpouse: failed on server shard (err=0x%X).", fb.detail);
+            }
+            continue;
+        }
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseParty)) {
+            const char* action = (fb.primary_key != 0) ? "JoinSpouseParty" : "LeaveSpouseParty";
+            if (fb.status == 1) {
+                nax::Logger::instance().info(
+                    "%s: completed on spouse actor=0x%X (npcId=%u err=0x%X).",
+                    action, fb.actor_key, fb.new_count, fb.detail);
+            } else if (fb.status == 2) {
+                nax::Logger::instance().info("%s: no active married spouse found for current character.", action);
+                spouse_following_ = false;
+            } else if (fb.status == 3) {
+                nax::Logger::instance().info("%s: married spouse is not currently spawned; use SummonSpouse first.", action);
+                spouse_following_ = false;
+            } else {
+                nax::Logger::instance().warn("%s: failed on server shard (err=0x%X).", action, fb.detail);
             }
             continue;
         }

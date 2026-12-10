@@ -143,8 +143,12 @@ public:
     // Reconciles romance interaction list, affection buff skill index, and zero-code-patch DoStepReq vtable hook.
     void sync_romance_settings(const SpouseJobsConfig& cfg);
 
-    // Dispatches a server-shard command to summon the player's married spouse to the player's location.
-    bool request_summon_spouse(uint64_t now_ms);
+    // Dispatches a server-shard command to summon the player's married spouse to the player's location
+    // (and optionally join her into the player's native Party for follow + combat assist).
+    bool request_summon_spouse(bool auto_follow, uint64_t now_ms);
+
+    // Toggles native Party companion mode (follow + combat assist) on the player's spawned married spouse.
+    bool request_toggle_spouse_follow(uint64_t now_ms);
 
     // Dynamically updates singular gender-neutral NPC chat prompts in g_l10n_mgr's heap string pool
     // to match the closest living NPC's gender (CharacterInfo + 0x53: 1=Male, 2=Female), restoring originals on disable/exit.
@@ -197,6 +201,8 @@ private:
     uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
     std::string affection_buff_skill_name_;
     uint64_t last_summon_ms_ = 0;
+    uint64_t last_follow_toggle_ms_ = 0;
+    bool spouse_following_ = false;
 
     struct GenderedPromptSlot {
         uint32_t offset = 0;

@@ -13,13 +13,15 @@ struct SpouseJobsConfig {
     bool audio_feedback = true;
     bool enable_romance_interactions = true;
     bool fix_npc_pronouns = true;
+    bool auto_follow_on_summon = true;
     bool enable_affection_buff = true;
     uint32_t affection_buff_skill_key = 10030u;
     uint32_t affection_buff_cooldown_seconds = 5u;
     std::string extra_spouse_interactions;
-    uint32_t hotkey_toggle = 0; // None by default (no collision with sibling plugins)
-    uint32_t hotkey_dump = 0;   // None by default
-    uint32_t hotkey_summon = 0; // None by default (no collision with sibling plugins)
+    uint32_t hotkey_toggle = 0;        // None by default (no collision with sibling plugins)
+    uint32_t hotkey_dump = 0;          // None by default
+    uint32_t hotkey_summon = 0;        // None by default (no collision with sibling plugins)
+    uint32_t hotkey_toggle_follow = 0; // None by default (toggles native Party Follow & Combat companion mode)
 };
 
 enum class ConfigLoadStatus {
