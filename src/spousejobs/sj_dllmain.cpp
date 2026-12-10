@@ -188,7 +188,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         g_tables_reconciled = false;
     }
 
-    // 5. Reconcile CharacterInfo + 0x200 static job interactions during save loading or while in-world
+    // 5. Reconcile CharacterInfo + 0x208 static job interactions during save loading or while in-world
     // (never re-patching on the title/main menu so clean game exit always tears down original engine pointers).
     if (needs_reconcile && !left_world_cleanly && (is_loading || in_world)) {
         const bool throttle_ok = g_tables_reconciled ||

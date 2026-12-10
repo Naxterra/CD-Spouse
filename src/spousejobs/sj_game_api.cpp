@@ -14,7 +14,11 @@ namespace nax::sj {
 namespace {
 
 constexpr uint16_t kOpcodePickUpItemOnceTimer = 0x080E;
-constexpr uint16_t kOpcodeInteractionDoStepReq = 0x09DE;
+constexpr uint16_t kOpcodeInteractionDoStepReq = 0x0B3D;
+constexpr size_t kCharInfoNpcIdxOffset = 0xA4;
+constexpr size_t kCharInfoInteractionsPtrOffset = 0x208;
+constexpr size_t kCharInfoInteractionsCountOffset = 0x210;
+constexpr size_t kCharInfoInteractionsCapOffset = 0x214;
 constexpr uint8_t kActorTypeGimmick = 7;
 constexpr size_t kInfoEntryStride = 0x30;
 constexpr size_t kDynamicInteractionStride = 0x38;
@@ -123,7 +127,7 @@ alignas(16) uint8_t g_spouse_handler_storage[kMaxServerHandlerSize] = {};
 uintptr_t g_spouse_handler_vtable_storage[kServerHandlerVtableSlots + 1] = {};
 std::atomic<bool> g_spouse_handler_ready{false};
 
-// Zero-code-patch heap vtable wrapper for TrocTrInteractionDoStepReq (0x09DE) to trigger Affection Buff.
+// Zero-code-patch heap vtable wrapper for TrocTrInteractionDoStepReq (0x0B3D) to trigger Affection Buff.
 alignas(16) uintptr_t g_dostep_vtable_storage[kServerHandlerVtableSlots + 1] = {};
 std::atomic<void*> g_dostep_handler_obj{nullptr};
 std::atomic<uintptr_t*> g_dostep_orig_vtable{nullptr};
@@ -142,7 +146,7 @@ ServerFeedbackRing& feedback_ring() {
 
 void push_server_feedback(const ServerSpouseFeedback& item) noexcept {
     auto& ring = feedback_ring();
-    // Non-blocking try-lock protects MPSC producers (0x080E and 0x09DE server workers) without ever stalling a worker thread.
+    // Non-blocking try-lock protects MPSC producers (0x080E and 0x0B3D server workers) without ever stalling a worker thread.
     if (ring.producer_lock.test_and_set(std::memory_order_acquire)) {
         return;
     }
@@ -394,7 +398,7 @@ bool seh_read_char_job_fields(const uint8_t* char_info, bool& out_is_marriageabl
     if (!char_info) return false;
     __try {
         out_is_marriageable = (char_info[0x20] != 0);
-        out_npc_idx = *reinterpret_cast<const uint16_t*>(char_info + 0xA2);
+        out_npc_idx = *reinterpret_cast<const uint16_t*>(char_info + kCharInfoNpcIdxOffset);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -421,9 +425,9 @@ bool seh_read_char_interaction_array(const uint8_t* char_info,
     out_cap = 0;
     if (!char_info) return false;
     __try {
-        out_ptr = *reinterpret_cast<uint16_t* const*>(char_info + 0x200);
-        out_count = *reinterpret_cast<const uint32_t*>(char_info + 0x208);
-        out_cap = *reinterpret_cast<const uint32_t*>(char_info + 0x20C);
+        out_ptr = *reinterpret_cast<uint16_t* const*>(char_info + kCharInfoInteractionsPtrOffset);
+        out_count = *reinterpret_cast<const uint32_t*>(char_info + kCharInfoInteractionsCountOffset);
+        out_cap = *reinterpret_cast<const uint32_t*>(char_info + kCharInfoInteractionsCapOffset);
         if (out_count > kMaxSaneCharInteractions) return false;
         if (out_count > 0 && !out_ptr) return false;
         return true;
@@ -446,15 +450,15 @@ bool seh_copy_char_interactions(const uint16_t* src, uint32_t count, uint16_t* d
     }
 }
 
-// Publishes an augmented interaction buffer onto CharacterInfo + 0x200.
+// Publishes an augmented interaction buffer onto CharacterInfo + 0x208.
 // Writes data pointer and capacity before publishing the larger count so concurrent readers never read past orig_ptr.
 bool seh_apply_char_interaction_array(uint8_t* char_info, uint16_t* new_ptr, uint32_t new_count, uint32_t new_cap) noexcept {
     if (!char_info || !new_ptr || new_count == 0 || new_count > new_cap) return false;
     __try {
-        *reinterpret_cast<uint16_t**>(char_info + 0x200) = new_ptr;
-        *reinterpret_cast<uint32_t*>(char_info + 0x20C) = new_cap;
+        *reinterpret_cast<uint16_t**>(char_info + kCharInfoInteractionsPtrOffset) = new_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCapOffset) = new_cap;
         MemoryBarrier();
-        *reinterpret_cast<uint32_t*>(char_info + 0x208) = new_count;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = new_count;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -467,7 +471,7 @@ bool seh_apply_char_interaction_array(uint8_t* char_info, uint16_t* new_ptr, uin
 bool seh_shrink_char_interaction_count_live(uint8_t* char_info, uint32_t orig_count) noexcept {
     if (!char_info) return false;
     __try {
-        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -481,7 +485,7 @@ bool seh_append_char_interaction_inplace(uint8_t* char_info, uint16_t* buf_ptr, 
     __try {
         buf_ptr[orig_count] = job_key;
         MemoryBarrier();
-        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count + 1u;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count + 1u;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -489,15 +493,15 @@ bool seh_append_char_interaction_inplace(uint8_t* char_info, uint16_t* buf_ptr, 
     }
 }
 
-// Restores the exact original pointer, count, and capacity onto CharacterInfo + 0x200.
+// Restores the exact original pointer, count, and capacity onto CharacterInfo + 0x208.
 // Must only be invoked while quiesced outside the live world (no world actors running getInteractions).
 bool seh_restore_char_interaction_array(uint8_t* char_info, uint16_t* orig_ptr, uint32_t orig_count, uint32_t orig_cap) noexcept {
     if (!char_info) return false;
     __try {
-        *reinterpret_cast<uint32_t*>(char_info + 0x208) = orig_count;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count;
         MemoryBarrier();
-        *reinterpret_cast<uint16_t**>(char_info + 0x200) = orig_ptr;
-        *reinterpret_cast<uint32_t*>(char_info + 0x20C) = orig_cap;
+        *reinterpret_cast<uint16_t**>(char_info + kCharInfoInteractionsPtrOffset) = orig_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCapOffset) = orig_cap;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -719,7 +723,7 @@ bool seh_query_marital_state(const ResolvedSpouseSymbols& syms, const uint8_t* s
     return ok;
 }
 
-// Helper: read CharacterInfo + 0x200 static interaction keys for a given char_idx (used only when seeding an empty
+// Helper: read CharacterInfo + 0x208 static interaction keys for a given char_idx (used only when seeding an empty
 // dynamic array on a confirmed married spouse so vanilla + job interactions are never lost).
 // Returns false on any lookup/read fault so callers fail closed instead of wiping vanilla interactions.
 bool seh_read_char_static_interactions(const ResolvedSpouseSymbols& syms, uint16_t char_idx,
@@ -768,13 +772,13 @@ uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, uint8
         uint32_t cap = *reinterpret_cast<const uint32_t*>(arr_vec + 0x0C);
         out_new_count = cnt;
         if (cnt == 0 && !allow_seed_from_char_info) {
-            return 0; // Tier 3 CharacterInfo + 0x200 handles job-only actors without dynamic overrides.
+            return 0; // Tier 3 CharacterInfo + 0x208 handles job-only actors without dynamic overrides.
         }
         if ((cnt > 0 && !data_ptr) || cnt >= kMaxSaneCharInteractions) {
             return 4;
         }
 
-        // Build the flat list of keys to append (seed from CharacterInfo + 0x200 if starting from cnt == 0).
+        // Build the flat list of keys to append (seed from CharacterInfo + 0x208 if starting from cnt == 0).
         uint16_t to_append[kMaxSaneCharInteractions] = {};
         uint32_t append_cnt = 0;
 
@@ -795,7 +799,7 @@ uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, uint8
             uint16_t static_keys[kMaxSaneCharInteractions] = {};
             uint32_t scnt = 0;
             if (!seh_read_char_static_interactions(syms, char_idx, static_keys, kMaxSaneCharInteractions, scnt)) {
-                return 4; // Fail closed: never override CharacterInfo + 0x200 if we could not read it cleanly.
+                return 4; // Fail closed: never override CharacterInfo + 0x208 if we could not read it cleanly.
             }
             for (uint32_t i = 0; i < scnt && (cnt + append_cnt) < kMaxSaneCharInteractions; ++i) {
                 const uint16_t sk = static_keys[i];
@@ -1194,7 +1198,7 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
     }
 }
 
-// Zero-code-patch vtable wrapper on TrocTrInteractionDoStepReq (0x09DE) singleton in writable .trace.
+// Zero-code-patch vtable wrapper on TrocTrInteractionDoStepReq (0x0B3D) singleton in writable .trace.
 // Calls original handler first; on success for a tracked romance interaction on a married spouse, applies Affection Buff.
 // Never allocates heap memory or throws.
 uint32_t* __fastcall nax_troc_dostep_wrapper(void* handler, uint32_t* out_err, const void* ctx) noexcept {
@@ -1234,7 +1238,7 @@ bool seh_install_dostep_vtable_hook(const ResolvedSpouseSymbols& syms) noexcept 
         void* handler = fn_find(mgr, kOpcodeInteractionDoStepReq, table_ver);
         if (!handler) return false;
 
-        // Verify opcode field at handler + 0x0C matches 0x09DE before touching vtable pointer.
+        // Verify opcode field at handler + 0x0C matches 0x0B3D before touching vtable pointer.
         if (*reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(handler) + 0x0C) != kOpcodeInteractionDoStepReq) {
             return false;
         }
@@ -1461,7 +1465,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     }
 
     // 2. g_client_net (optional online/session gate).
-    if (find_unique_pat("g_client_net", "B9 B6 0B 00 00 66 89 4D 90 88 45 92", hit) &&
+    if (find_unique_pat("g_client_net", "B9 14 0B 00 00 66 89 4D 90 88 45 92", hit) &&
         hit + 0x1B <= code_sec.size) {
         uintptr_t target = 0;
         if (seh_resolve_rip_checked(code_bytes + hit + 0x14, code_va + hit + 0x14, kMovRcxRip, 3, 3, 7, target) &&
@@ -1494,7 +1498,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 
     // 5. g_npc_info_mgr and g_store_info_mgr (ServerStore NpcInfo -> StoreInfo chain).
     if (find_unique_pat("npc_and_store_mgr",
-            "0F B7 B1 A2 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
+            "0F B7 B1 A4 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
             "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 12 81 FA FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??",
             hit)) {
         uintptr_t npc_target = 0;
@@ -1615,11 +1619,11 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 
     // 10. Optional Summon Spouse symbols: fn_spawn_or_unspawn_living_together_npc + fn_get_active_living_together_entry.
     if (find_unique_pat("fn_spawn_or_unspawn_living_together_npc",
-            "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 45 0F B6 F8 48 8B F2 4C 8B F1",
-            hit) && hit + 0x5C <= code_sec.size) {
+            "48 89 5C 24 10 44 88 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 48 8B F2 4C 8B E9",
+            hit) && hit + 0x61 <= code_sec.size) {
         syms_.fn_spawn_or_unspawn_living_together_npc = code_va + hit;
         uintptr_t fn_active_lt = 0;
-        if (seh_resolve_rip_checked(code_bytes + hit + 0x57, code_va + hit + 0x57, kCallOp, 1, 1, 5, fn_active_lt) &&
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x5C, code_va + hit + 0x5C, kCallOp, 1, 1, 5, fn_active_lt) &&
             is_in_range(fn_active_lt, code_va, code_sec.size)) {
             syms_.fn_get_active_living_together_entry = fn_active_lt;
         }
@@ -1627,15 +1631,15 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 
     // 11. Optional Affection Buff symbols: fn_apply_self_skill + g_skill_info_mgr.
     if (find_unique_pat("fn_apply_self_skill",
-            "66 44 89 65 7F 49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8",
-            hit) && hit + 0x37 <= code_sec.size) {
+            "49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8",
+            hit) && hit + 0x31 <= code_sec.size) {
         uintptr_t fn_apply = 0;
         uintptr_t skill_mgr = 0;
-        if (seh_resolve_rip_checked(code_bytes + hit + 0x25, code_va + hit + 0x25, kCallOp, 1, 1, 5, fn_apply) &&
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x20, code_va + hit + 0x20, kCallOp, 1, 1, 5, fn_apply) &&
             is_in_range(fn_apply, code_va, code_sec.size)) {
             syms_.fn_apply_self_skill = fn_apply;
         }
-        if (seh_resolve_rip_checked(code_bytes + hit + 0x30, code_va + hit + 0x30, kMovRcxRip, 3, 3, 7, skill_mgr) &&
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x2A, code_va + hit + 0x2A, kMovRcxRip, 3, 3, 7, skill_mgr) &&
             is_in_module(skill_mgr, module_base, image_size)) {
             syms_.g_skill_info_mgr = reinterpret_cast<void**>(skill_mgr);
         }
@@ -2012,7 +2016,7 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
             continue;
         }
 
-        // If our previously retained buffer is still installed on char_info + 0x200, just publish count in-place without pointer swap.
+        // If our previously retained buffer is still installed on char_info + 0x208, just publish count in-place without pointer swap.
         if (entry.active_ptr != nullptr && entry.active_cap >= new_cnt && entry.uses_foreign_buffer) {
             if (seh_append_char_interaction_inplace(entry.char_info_ptr, entry.active_ptr, entry.orig_count, job_key)) {
                 entry.active_count = new_cnt;
@@ -2102,7 +2106,7 @@ bool SpouseJobsBridge::ensure_do_step_vtable_hook_once() noexcept {
     }
     if (seh_install_dostep_vtable_hook(syms_)) {
         nax::Logger::instance().info(
-            "Installed zero-code-patch TrocTrInteractionDoStepReq (0x09DE) vtable hook for Affection Buff.");
+            "Installed zero-code-patch TrocTrInteractionDoStepReq (0x0B3D) vtable hook for Affection Buff.");
         return true;
     }
     return false;
@@ -2372,7 +2376,7 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             continue;
         }
         if (npc.dyn_count == 0 && !want_romance) {
-            continue; // Tier 3 CharacterInfo + 0x200 already covers job-only actors with dyn_count == 0.
+            continue; // Tier 3 CharacterInfo + 0x208 already covers job-only actors with dyn_count == 0.
         }
 
         bool found_lt = false;

@@ -123,7 +123,7 @@ def run_all(exe_path: str) -> int:
         o_gc = find_unique(code, cva, "48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 01 48 8D 4D 80 48 89 4C 24 70 C7 44 24 78 00 00 00 00")
         assert_writable(rip_rel(code, cva, o_gc, 3, 7), "g_game_client")
 
-        o_cn = find_unique(code, cva, "B9 B6 0B 00 00 66 89 4D 90 88 45 92")
+        o_cn = find_unique(code, cva, "B9 14 0B 00 00 66 89 4D 90 88 45 92")
         assert_writable(rip_rel(code, cva, o_cn + 0x14, 3, 7), "g_client_net")
 
         o_chr = find_unique(code, cva, "8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 41 70 66 89 85 D0 01 00 00 B9 FF FF 00 00")
@@ -134,7 +134,7 @@ def run_all(exe_path: str) -> int:
 
         o_ns = find_unique(
             code, cva,
-            "0F B7 B1 A2 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
+            "0F B7 B1 A4 00 00 00 81 FE FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D6 E8 ?? ?? ?? ?? "
             "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 12 81 FA FF FF 00 00 74 ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
         )
         assert code[o_ns + 0x0F : o_ns + 0x12] == bytes.fromhex("48 8B 0D")
@@ -174,6 +174,8 @@ def run_all(exe_path: str) -> int:
         o_empty = find_unique(code, cva, "48 8D 35 ?? ?? ?? ?? 48 89 75 D7 4C 89 65 DF 66 44 89 75 E7 4C 89 65 EF 48 89 75 EF B8 02 00 00 00")
         assert code[o_empty : o_empty + 3] == bytes.fromhex("48 8D 35")
         assert_in_module(rip_rel(code, cva, o_empty, 3, 7), "g_empty_pa_string_sentinel")
+        assert bytes.fromhex("49 81 C4 08 02 00 00") in code[max(0, o_empty - 0x300) : o_empty], \
+            "CharacterInfo static interaction vector offset (+0x208) not found in getInteractions"
 
     def test_server_mirror_dispatch_aobs_resolve_uniquely():
         o_sam = find_unique(code, cva, "44 8B 45 80 48 8D 55 D8 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8 ?? ?? ?? ?? 90 80 7D E8 00")
@@ -204,20 +206,20 @@ def run_all(exe_path: str) -> int:
     def test_romance_summon_and_affection_buff_aobs_resolve_uniquely():
         o_spawn = find_unique(
             code, cva,
-            "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 45 0F B6 F8 48 8B F2 4C 8B F1"
+            "48 89 5C 24 10 44 88 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 48 8B F2 4C 8B E9"
         )
         assert_in_code(cva + o_spawn, "fn_spawn_or_unspawn_living_together_npc")
-        assert code[o_spawn + 0x57] == 0xE8
-        assert_in_code(rip_rel(code, cva, o_spawn + 0x57, 1, 5), "fn_get_active_living_together_entry")
+        assert code[o_spawn + 0x5C] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_spawn + 0x5C, 1, 5), "fn_get_active_living_together_entry")
 
         o_skill = find_unique(
             code, cva,
-            "66 44 89 65 7F 49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8"
+            "49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8"
         )
-        assert code[o_skill + 0x25] == 0xE8
-        assert_in_code(rip_rel(code, cva, o_skill + 0x25, 1, 5), "fn_apply_self_skill")
-        assert code[o_skill + 0x30 : o_skill + 0x33] == bytes.fromhex("48 8B 0D")
-        assert_writable(rip_rel(code, cva, o_skill + 0x30, 3, 7), "g_skill_info_mgr")
+        assert code[o_skill + 0x20] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_skill + 0x20, 1, 5), "fn_apply_self_skill")
+        assert code[o_skill + 0x2A : o_skill + 0x2D] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_skill + 0x2A, 3, 7), "g_skill_info_mgr")
 
         o_l10n = find_unique(
             code, cva,

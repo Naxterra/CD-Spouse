@@ -131,7 +131,7 @@ public:
     bool ensure_tick_vtable_hook(SimulationTickFn hook_fn, std::atomic<SimulationTickFn>& out_orig_fn);
     bool update_world_readiness(uint64_t now_ms, bool& out_world_ready, bool& out_is_loading, bool& out_left_world_cleanly) noexcept;
 
-    // Scans CharacterInfo/NpcInfo/StoreInfo/InteractionInfo once (when counts stabilize) and reconciles Tier 3 CharacterInfo + 0x200.
+    // Scans CharacterInfo/NpcInfo/StoreInfo/InteractionInfo once (when counts stabilize) and reconciles Tier 3 CharacterInfo + 0x208.
     // allow_pointer_restore must only be true when no world actors are active (outside live world).
     bool reconcile_character_tables(const SpouseJobsConfig& cfg, bool allow_pointer_restore, ReconcileSummary& out_summary);
     void restore_all_character_tables_quiesced() noexcept;
