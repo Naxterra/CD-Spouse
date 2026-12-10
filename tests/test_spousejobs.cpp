@@ -1,3 +1,4 @@
+#include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_model.h"
 
@@ -426,6 +427,122 @@ TEST_CASE(npc_pronoun_rewriter_handles_male_female_preserves_length_and_skips_pl
     REQUIRE(clamped.hotkey_toggle_follow == 0u);
 }
 
+TEST_CASE(banter_config_roundtrip_clamping_and_hotkey_dedup) {
+    const std::string raw =
+        "[Banter]\n"
+        "EnableBanter=1\n"
+        "EnableNativeVoiceBarks=0\n"
+        "EnableCustomBanter=1\n"
+        "BanterCooldownSeconds=1\n"
+        "IdleBanterIntervalSeconds=5\n"
+        "BanterSubtitleDurationSeconds=99\n"
+        "BanterSubtitleOpacity=10\n"
+        "BanterSubtitleBottomOffsetPx=900\n"
+        "[Hotkeys]\n"
+        "SummonSpouse=Alt+H\n"
+        "TriggerSpouseBanter=Alt+H\n";
+    const auto cfg = nax::sj::parse_config_text(raw);
+    REQUIRE(cfg.enable_banter);
+    REQUIRE(!cfg.enable_native_voice_barks);
+    REQUIRE(cfg.enable_custom_banter);
+    REQUIRE(cfg.banter_cooldown_seconds == 3u);
+    REQUIRE(cfg.idle_banter_interval_seconds == 15u);
+    REQUIRE(cfg.banter_subtitle_duration_seconds == 15u);
+    REQUIRE(cfg.banter_subtitle_opacity == 80u);
+    REQUIRE(cfg.banter_subtitle_bottom_offset_px == 400u);
+    REQUIRE(cfg.hotkey_banter == 0u); // duplicate with SummonSpouse rejected
+
+    auto cfg2 = cfg;
+    cfg2.hotkey_banter = nax::sj::parse_hotkey_value("Alt+B", 0);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg2));
+    REQUIRE(rt.enable_banter == cfg2.enable_banter);
+    REQUIRE(rt.enable_native_voice_barks == cfg2.enable_native_voice_barks);
+    REQUIRE(rt.enable_custom_banter == cfg2.enable_custom_banter);
+    REQUIRE(rt.banter_cooldown_seconds == cfg2.banter_cooldown_seconds);
+    REQUIRE(rt.idle_banter_interval_seconds == cfg2.idle_banter_interval_seconds);
+    REQUIRE(rt.banter_subtitle_duration_seconds == cfg2.banter_subtitle_duration_seconds);
+    REQUIRE(rt.banter_subtitle_opacity == cfg2.banter_subtitle_opacity);
+    REQUIRE(rt.banter_subtitle_bottom_offset_px == cfg2.banter_subtitle_bottom_offset_px);
+    REQUIRE(rt.hotkey_banter == cfg2.hotkey_banter);
+}
+
+TEST_CASE(banter_pack_default_parsing_and_priority_lookup) {
+    const auto def_pack = nax::sj::build_default_banter_pack();
+    REQUIRE(def_pack.sections.count("default") == 1u);
+    REQUIRE(def_pack.sections.count("witch") == 1u);
+
+    const std::string custom =
+        "[Default]\n"
+        "Greeting=Default line A | Default line B\n"
+        "[Witch]\n"
+        "Greeting=Witch line\n"
+        "[Character_Klara]\n"
+        "Greeting=Named line\n"
+        "[CharIdx_42]\n"
+        "Greeting=Exact index line\n";
+    nax::sj::BanterScheduler sched;
+    sched.set_pack(nax::sj::parse_banter_ini(custom));
+
+    // CharIdx overrides Character, Witch, and Default.
+    const auto s1 = sched.pick_line(nax::sj::BanterEvent::Greeting, 42, "Klara", true, false, 0);
+    REQUIRE(s1.valid && s1.text == "Exact index line");
+
+    // Character_<Name> overrides Witch and Default.
+    const auto s2 = sched.pick_line(nax::sj::BanterEvent::Greeting, 99, "Klara", true, false, 0);
+    REQUIRE(s2.valid && s2.text == "Named line");
+
+    // Witch overrides Default when is_witch_spouse == true.
+    const auto s3 = sched.pick_line(nax::sj::BanterEvent::Greeting, 99, "Other", true, false, 0);
+    REQUIRE(s3.valid && s3.text == "Witch line");
+
+    // Default fallback when non-witch and no specific section.
+    const auto s4 = sched.pick_line(nax::sj::BanterEvent::Greeting, 99, "Other", false, false, 0);
+    REQUIRE(s4.valid && (s4.text == "Default line A" || s4.text == "Default line B"));
+}
+
+TEST_CASE(banter_scheduler_non_repeating_cooldowns_and_duration_scaling) {
+    const std::string custom =
+        "[Default]\n"
+        "IdleFollow=Line one | Line two\n"
+        "AffectionHug=Hug one | Hug two\n";
+    nax::sj::BanterScheduler sched;
+    sched.set_pack(nax::sj::parse_banter_ini(custom));
+
+    // Non-repeating with identical seed on a 2-line pool alternates cleanly.
+    const auto a = sched.pick_line(nax::sj::BanterEvent::IdleFollow, 1, "", false, true, 0);
+    const auto b = sched.pick_line(nax::sj::BanterEvent::IdleFollow, 1, "", false, true, 0);
+    REQUIRE(a.valid && b.valid && a.text != b.text);
+
+    // Cooldown gating: ambient IdleFollow respects full cooldown (25s), interactive AffectionHug caps at 4s.
+    REQUIRE(sched.can_trigger(nax::sj::BanterEvent::IdleFollow, 10000, 25));
+    sched.mark_triggered(nax::sj::BanterEvent::IdleFollow, 10000);
+    REQUIRE(!sched.can_trigger(nax::sj::BanterEvent::IdleFollow, 20000, 25));
+    REQUIRE(sched.can_trigger(nax::sj::BanterEvent::IdleFollow, 35000, 25));
+    REQUIRE(!sched.can_trigger(nax::sj::BanterEvent::AffectionHug, 12000, 25));
+    REQUIRE(sched.can_trigger(nax::sj::BanterEvent::AffectionHug, 14000, 25));
+
+    // Idle interval gating.
+    REQUIRE(!sched.is_idle_due(50000, 90));
+    REQUIRE(sched.is_idle_due(100000, 90));
+
+    // Duration scaling clamps cleanly and increases for longer lines.
+    const uint32_t short_ms = nax::sj::BanterScheduler::compute_display_duration_ms("Short line.", 6);
+    const uint32_t long_ms = nax::sj::BanterScheduler::compute_display_duration_ms(
+        "This is a much longer situational line that should stay on screen slightly longer so the player can read it comfortably.", 6);
+    REQUIRE(short_ms == 6000u);
+    REQUIRE(long_ms > short_ms && long_ms <= 15000u);
+}
+
+TEST_CASE(banter_native_dialog_type_name_classification) {
+    REQUIRE(nax::sj::classify_native_dialog_type_name("AIDialog_Greeting_Near") == nax::sj::BanterEvent::Greeting);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Spouse_Hug_Voice") == nax::sj::BanterEvent::AffectionHug);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Marriage_Kiss_Reaction") == nax::sj::BanterEvent::AffectionKiss);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Party_Follow_Ack") == nax::sj::BanterEvent::FollowStart);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Npc_Idle_Home") == nax::sj::BanterEvent::IdleHome);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Combat_Alert") == nax::sj::BanterEvent::IdleFollow);
+    REQUIRE(nax::sj::classify_native_dialog_type_name("Misc_Unrelated") == nax::sj::BanterEvent::Count);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -439,6 +556,20 @@ int main(int argc, char** argv) {
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!out.good()) {
             std::fprintf(stderr, "Failed to write output INI path: %s\n", argv[2]);
+            return 2;
+        }
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--write-default-banter-ini") == 0) {
+        std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            std::fprintf(stderr, "Failed to open output banter INI path: %s\n", argv[2]);
+            return 2;
+        }
+        const std::string content = nax::sj::default_banter_ini_text();
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out.good()) {
+            std::fprintf(stderr, "Failed to write output banter INI path: %s\n", argv[2]);
             return 2;
         }
         return 0;

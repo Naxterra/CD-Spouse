@@ -32,6 +32,7 @@ add_library(nax_spousejobs_core STATIC
     src/common/aob_scanner.cpp
     src/common/logger.cpp
     src/common/ui_sound.cpp
+    src/spousejobs/sj_banter.cpp
     src/spousejobs/sj_config.cpp
     src/spousejobs/sj_model.cpp
 )
@@ -40,9 +41,10 @@ target_include_directories(nax_spousejobs_core PUBLIC src/spousejobs src/common)
 # Standalone ASI plugin: NaxSpouseJobs.asi
 add_library(NaxSpouseJobs SHARED
     src/spousejobs/sj_game_api.cpp
+    src/spousejobs/sj_subtitle_overlay.cpp
     src/spousejobs/sj_dllmain.cpp
 )
-target_link_libraries(NaxSpouseJobs PRIVATE nax_spousejobs_core user32)
+target_link_libraries(NaxSpouseJobs PRIVATE nax_spousejobs_core user32 gdi32)
 target_include_directories(NaxSpouseJobs PRIVATE src/spousejobs src/common)
 set_target_properties(NaxSpouseJobs PROPERTIES
     OUTPUT_NAME "NaxSpouseJobs"

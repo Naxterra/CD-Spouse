@@ -228,6 +228,23 @@ def run_all(exe_path: str) -> int:
         assert code[o_l10n + 3 : o_l10n + 6] == bytes.fromhex("48 8B 0D")
         assert_writable(rip_rel(code, cva, o_l10n + 3, 3, 7), "g_l10n_mgr")
 
+    def test_native_banter_dialog_aobs_resolve_uniquely():
+        o_find = find_unique(
+            code, cva,
+            "48 89 5C 24 08 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC F0 00 00 00 41 0F B7 D9 4D 8B F8 48 8B F2 4C 8B E9"
+        )
+        assert_in_code(cva + o_find, "fn_find_ai_dialog_entries")
+        assert code[o_find + 0x33 : o_find + 0x36] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_find + 0x33, 3, 7), "g_ai_dialog_type_mgr")
+
+        o_play = find_unique(
+            code, cva,
+            "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D 68 B9 48 81 EC B0 00 00 00 C5 F8 29 70 C8 C5 F8 29 78 B8 4D 8B E1"
+        )
+        assert_in_code(cva + o_play, "fn_play_ai_dialog")
+        assert code[o_play + 0x124 : o_play + 0x127] == bytes.fromhex("48 8B 05")
+        assert_writable(rip_rel(code, cva, o_play + 0x124, 3, 7), "g_world_mgr")
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -279,6 +296,7 @@ def run_all(exe_path: str) -> int:
     check("living_together_and_dynamic_interaction_aobs_resolve_uniquely", test_living_together_and_dynamic_interaction_aobs_resolve_uniquely)
     check("server_mirror_dispatch_aobs_resolve_uniquely", test_server_mirror_dispatch_aobs_resolve_uniquely)
     check("romance_summon_and_affection_buff_aobs_resolve_uniquely", test_romance_summon_and_affection_buff_aobs_resolve_uniquely)
+    check("native_banter_dialog_aobs_resolve_uniquely", test_native_banter_dialog_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

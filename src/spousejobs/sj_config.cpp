@@ -136,6 +136,31 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     } else if (cfg.affection_buff_cooldown_seconds > 600u) {
         cfg.affection_buff_cooldown_seconds = 600u;
     }
+    if (cfg.banter_cooldown_seconds < 3u) {
+        cfg.banter_cooldown_seconds = 3u;
+    } else if (cfg.banter_cooldown_seconds > 600u) {
+        cfg.banter_cooldown_seconds = 600u;
+    }
+    if (cfg.idle_banter_interval_seconds < 15u) {
+        cfg.idle_banter_interval_seconds = 15u;
+    } else if (cfg.idle_banter_interval_seconds > 1800u) {
+        cfg.idle_banter_interval_seconds = 1800u;
+    }
+    if (cfg.banter_subtitle_duration_seconds < 2u) {
+        cfg.banter_subtitle_duration_seconds = 2u;
+    } else if (cfg.banter_subtitle_duration_seconds > 15u) {
+        cfg.banter_subtitle_duration_seconds = 15u;
+    }
+    if (cfg.banter_subtitle_opacity < 80u) {
+        cfg.banter_subtitle_opacity = 80u;
+    } else if (cfg.banter_subtitle_opacity > 255u) {
+        cfg.banter_subtitle_opacity = 255u;
+    }
+    if (cfg.banter_subtitle_bottom_offset_px < 20u) {
+        cfg.banter_subtitle_bottom_offset_px = 20u;
+    } else if (cfg.banter_subtitle_bottom_offset_px > 400u) {
+        cfg.banter_subtitle_bottom_offset_px = 400u;
+    }
     if (!is_supported_hotkey(cfg.hotkey_toggle)) {
         cfg.hotkey_toggle = 0;
     }
@@ -147,6 +172,9 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     }
     if (!is_supported_hotkey(cfg.hotkey_toggle_follow)) {
         cfg.hotkey_toggle_follow = 0;
+    }
+    if (!is_supported_hotkey(cfg.hotkey_banter)) {
+        cfg.hotkey_banter = 0;
     }
     if (cfg.hotkey_toggle != 0 && cfg.hotkey_toggle == cfg.hotkey_dump) {
         cfg.hotkey_dump = 0;
@@ -160,6 +188,13 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
          cfg.hotkey_toggle_follow == cfg.hotkey_dump ||
          cfg.hotkey_toggle_follow == cfg.hotkey_summon)) {
         cfg.hotkey_toggle_follow = 0;
+    }
+    if (cfg.hotkey_banter != 0 &&
+        (cfg.hotkey_banter == cfg.hotkey_toggle ||
+         cfg.hotkey_banter == cfg.hotkey_dump ||
+         cfg.hotkey_banter == cfg.hotkey_summon ||
+         cfg.hotkey_banter == cfg.hotkey_toggle_follow)) {
+        cfg.hotkey_banter = 0;
     }
     return cfg;
 }
@@ -215,11 +250,21 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
+        } else if (section == "banter") {
+            if (key == "enablebanter") cfg.enable_banter = parse_bool(val, cfg.enable_banter);
+            else if (key == "enablenativevoicebarks") cfg.enable_native_voice_barks = parse_bool(val, cfg.enable_native_voice_barks);
+            else if (key == "enablecustombanter") cfg.enable_custom_banter = parse_bool(val, cfg.enable_custom_banter);
+            else if (key == "bantercooldownseconds") cfg.banter_cooldown_seconds = parse_u32(val, cfg.banter_cooldown_seconds);
+            else if (key == "idlebanterintervalseconds") cfg.idle_banter_interval_seconds = parse_u32(val, cfg.idle_banter_interval_seconds);
+            else if (key == "bantersubtitledurationseconds") cfg.banter_subtitle_duration_seconds = parse_u32(val, cfg.banter_subtitle_duration_seconds);
+            else if (key == "bantersubtitleopacity") cfg.banter_subtitle_opacity = parse_u32(val, cfg.banter_subtitle_opacity);
+            else if (key == "bantersubtitlebottomoffsetpx") cfg.banter_subtitle_bottom_offset_px = parse_u32(val, cfg.banter_subtitle_bottom_offset_px);
         } else if (section == "hotkeys") {
             if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
             else if (key == "summonspouse") cfg.hotkey_summon = parse_hotkey_value(val, cfg.hotkey_summon);
             else if (key == "togglespousefollow") cfg.hotkey_toggle_follow = parse_hotkey_value(val, cfg.hotkey_toggle_follow);
+            else if (key == "triggerspousebanter") cfg.hotkey_banter = parse_hotkey_value(val, cfg.hotkey_banter);
         }
     }
 
@@ -253,12 +298,25 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "AffectionBuffCooldownSeconds=" << cfg.affection_buff_cooldown_seconds << "\n";
     out << "; Optional comma-separated InteractionInfo names or numeric keys to add to married spouses.\n";
     out << "ExtraSpouseInteractions=" << cfg.extra_spouse_interactions << "\n\n";
+    out << "[Banter]\n";
+    out << "; Master toggle for married spouse situational banter (native vanilla voice barks + custom subtitle lines).\n";
+    out << "EnableBanter=" << (cfg.enable_banter ? 1 : 0) << "\n";
+    out << "; Play your spouse's real recorded vanilla voice lines via Crimson Desert's native ClientAIDialogPlayer.\n";
+    out << "EnableNativeVoiceBarks=" << (cfg.enable_native_voice_barks ? 1 : 0) << "\n";
+    out << "; Display customizable Panam-style situational banter lines from NaxSpouseBanter.ini in a dark click-through subtitle bar.\n";
+    out << "EnableCustomBanter=" << (cfg.enable_custom_banter ? 1 : 0) << "\n";
+    out << "BanterCooldownSeconds=" << cfg.banter_cooldown_seconds << "\n";
+    out << "IdleBanterIntervalSeconds=" << cfg.idle_banter_interval_seconds << "\n";
+    out << "BanterSubtitleDurationSeconds=" << cfg.banter_subtitle_duration_seconds << "\n";
+    out << "BanterSubtitleOpacity=" << cfg.banter_subtitle_opacity << "\n";
+    out << "BanterSubtitleBottomOffsetPx=" << cfg.banter_subtitle_bottom_offset_px << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
     out << "DumpSpouseStatus=" << hotkey_name(cfg.hotkey_dump) << "\n";
     out << "SummonSpouse=" << hotkey_name(cfg.hotkey_summon) << "\n";
     out << "ToggleSpouseFollow=" << hotkey_name(cfg.hotkey_toggle_follow) << "\n";
+    out << "TriggerSpouseBanter=" << hotkey_name(cfg.hotkey_banter) << "\n";
     return out.str();
 }
 

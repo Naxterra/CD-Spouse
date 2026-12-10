@@ -91,8 +91,16 @@ foreach ($m in $selectedMods) {
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to generate default $ini."
         }
+        if ($m -eq "spousejobs") {
+            & (Join-Path $buildDir $exe) --write-default-banter-ini (Join-Path $distDir "NaxSpouseBanter.ini")
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to generate default NaxSpouseBanter.ini."
+            }
+        }
     }
 }
+
+$pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
 
 if (-not $SkipTests) {
     foreach ($m in $selectedMods) {
@@ -107,7 +115,7 @@ if (-not $SkipTests) {
     }
 
     Write-Host "--- Running deterministic static and binary invariant checks ($Mod) ---"
-    python (Join-Path $root "tests\verify_invariants.py") --mod $Mod
+    & $pyCmd (Join-Path $root "tests\verify_invariants.py") --mod $Mod
     if ($LASTEXITCODE -ne 0) {
         throw "Deterministic invariant verification failed."
     }
@@ -117,7 +125,7 @@ if (-not $SkipTests) {
             $script = $modDefs[$m].AobScript
             if ($script) {
                 Write-Host "--- Running offline binary AOB and runtime verification ($($modDefs[$m].Label)) ---"
-                python (Join-Path $root $script) (Join-Path $GameBin64 "CrimsonDesert.exe")
+                & $pyCmd (Join-Path $root $script) (Join-Path $GameBin64 "CrimsonDesert.exe")
                 if ($LASTEXITCODE -ne 0) {
                     throw "$($modDefs[$m].Label) offline binary verification failed."
                 }

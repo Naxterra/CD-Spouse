@@ -54,6 +54,36 @@ using FnDynInteractionGrow = void(__fastcall*)(void* dyn_array, uint32_t min_cap
 using FnFindActorByKey = void(__fastcall*)(void* server_actor_mgr, void* actor_ref_out, uint32_t actor_key);
 using FnActorRefRelease = void(__fastcall*)(void* actor_ref);
 
+// Native voiced AI dialog lookup & playback (verified in CrimsonDesert.exe v1.0.0.3999: 0x291EA80 and 0x6416C0).
+struct AiDialogEntryVec {
+    const uint8_t* data;
+    uint32_t count;
+    uint32_t pad;
+};
+struct AiDialogSpeakerInner {
+    void* data;
+    uint32_t count;
+    uint32_t pad;
+};
+struct AiDialogSpeakerOuter {
+    AiDialogSpeakerInner* first;
+    uint64_t second;
+};
+using FnFindAiDialogEntries = const AiDialogEntryVec*(__fastcall*)(
+    void* ai_dialog_mgr,
+    const void* target_actor,
+    const void* speaker_actor,
+    uint16_t ai_dialog_type_idx,
+    uint32_t* out_group_id);
+using FnPlayAiDialog = void(__fastcall*)(
+    void* ai_dialog_player,
+    uint16_t ai_dialog_type_idx,
+    uint32_t group_id,
+    const AiDialogEntryVec* entries_view,
+    const AiDialogSpeakerOuter* speaker_list,
+    const uint32_t* speaker_actor_key,
+    uint8_t source_priority);
+
 // Exact 13-byte (0x0D) wire token matching the cloned 0x080E Troc handler payload contract.
 #pragma pack(push, 1)
 struct NaxServerSpouseWireToken {
@@ -1781,13 +1811,38 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 13. Optional native AI dialog lookup (fn_find_ai_dialog_entries 0x291EA80 + g_ai_dialog_type_mgr 0x70ABDB0).
+    if (find_unique_pat("fn_find_ai_dialog_entries",
+            "48 89 5C 24 08 48 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC F0 00 00 00 41 0F B7 D9 4D 8B F8 48 8B F2 4C 8B E9",
+            hit) && hit + 0x3A <= code_sec.size) {
+        syms_.fn_find_ai_dialog_entries = code_va + hit;
+        uintptr_t type_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x33, code_va + hit + 0x33, kMovRcxRip, 3, 3, 7, type_mgr) &&
+            is_in_module(type_mgr, module_base, image_size)) {
+            syms_.g_ai_dialog_type_mgr = reinterpret_cast<void**>(type_mgr);
+        }
+    }
+
+    // 14. Optional native ClientAIDialogPlayer::play (fn_play_ai_dialog 0x6416C0 + g_world_mgr 0x70A6888).
+    if (find_unique_pat("fn_play_ai_dialog",
+            "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D 68 B9 48 81 EC B0 00 00 00 C5 F8 29 70 C8 C5 F8 29 78 B8 4D 8B E1",
+            hit) && hit + 0x12B <= code_sec.size) {
+        syms_.fn_play_ai_dialog = code_va + hit;
+        uintptr_t world_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x124, code_va + hit + 0x124, kMovRaxRip, 3, 3, 7, world_mgr) &&
+            is_in_module(world_mgr, module_base, image_size)) {
+            syms_.g_world_mgr = reinterpret_cast<void**>(world_mgr);
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
         syms_.can_summon_spouse() ? 1 : 0,
         syms_.can_apply_affection_buff() ? 1 : 0,
+        syms_.can_play_native_voice_barks() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -1805,6 +1860,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 void SpouseJobsBridge::notify_shutdown() noexcept {
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
+    banter_overlay_.request_stop_async();
     restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
     for (auto& slot : g_server_cmd_slots) {
@@ -1814,6 +1870,12 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 }
 
 void SpouseJobsBridge::reset_world_session_state() noexcept {
+    banter_overlay_.clear();
+    banter_scheduler_.reset();
+    native_dialog_pool_ = NativeDialogTypePool{};
+    spouse_was_near_for_greeting_ = false;
+    pending_summon_banter_ = false;
+    pending_summon_banter_after_ms_ = 0;
     restore_npc_pronouns();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
@@ -2676,7 +2738,7 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
     }
 }
 
-void SpouseJobsBridge::drain_server_feedback() noexcept {
+void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
     auto& ring = feedback_ring();
     for (;;) {
         const uint32_t r = ring.read_idx.load(std::memory_order_relaxed);
@@ -2690,6 +2752,9 @@ void SpouseJobsBridge::drain_server_feedback() noexcept {
                 nax::Logger::instance().info(
                     "SummonSpouse: spouse summoned (npcId=%u prevActor=0x%X).",
                     fb.new_count, fb.actor_key);
+                pending_summon_banter_ = true;
+                pending_summon_banter_after_ms_ = now_ms + 900u;
+                spouse_was_near_for_greeting_ = true;
             } else if (fb.status == 2) {
                 nax::Logger::instance().info("SummonSpouse: no active married spouse found for current character.");
             } else {
@@ -2704,6 +2769,14 @@ void SpouseJobsBridge::drain_server_feedback() noexcept {
                 nax::Logger::instance().info(
                     "%s: completed on spouse actor=0x%X (npcId=%u err=0x%X).",
                     action, fb.actor_key, fb.new_count, fb.detail);
+                if (!pending_summon_banter_) {
+                    try {
+                        fire_spouse_banter(
+                            fb.primary_key != 0 ? BanterEvent::FollowStart : BanterEvent::FollowStop,
+                            cfg, now_ms);
+                    } catch (...) {
+                    }
+                }
             } else if (fb.status == 2) {
                 nax::Logger::instance().info("%s: no active married spouse found for current character.", action);
                 spouse_following_ = false;
@@ -2721,6 +2794,21 @@ void SpouseJobsBridge::drain_server_feedback() noexcept {
                 nax::Logger::instance().info(
                     "AffectionBuff: applied skillIdx=%u after interactionKey=%u on spouse actor=0x%X.",
                     static_cast<unsigned>(fb.primary_key), fb.detail, fb.actor_key);
+                BanterEvent aff_ev = BanterEvent::AffectionHug;
+                for (const auto& rint : active_romance_interactions_) {
+                    if (rint.key == fb.detail) {
+                        std::string lname = rint.name;
+                        for (char& c : lname) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (lname.find("kiss") != std::string::npos) {
+                            aff_ev = BanterEvent::AffectionKiss;
+                        }
+                        break;
+                    }
+                }
+                try {
+                    fire_spouse_banter(aff_ev, cfg, now_ms);
+                } catch (...) {
+                }
             } else {
                 nax::Logger::instance().warn(
                     "AffectionBuff: failed to apply skillIdx=%u (err=0x%X) after interactionKey=%u.",
@@ -2760,13 +2848,17 @@ void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
         }
     }
     nax::Logger::instance().info(
-        "=== SpouseJobs Diagnostics === Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d Romance=%d AffectionBuff=%d | Catalog=%zu Patched=%zu (Witches=%zu) RomanceKeys=%zu BuffSkillIdx=%u ('%s')",
+        "=== SpouseJobs Diagnostics === Enabled=%d Witches=%d AllJobs=%d LiveGuard=%d Romance=%d AffectionBuff=%d Banter=%d(Voice=%d Custom=%d NativeTypes=%zu) | Catalog=%zu Patched=%zu (Witches=%zu) RomanceKeys=%zu BuffSkillIdx=%u ('%s')",
         cfg.enabled ? 1 : 0,
         cfg.preserve_witches ? 1 : 0,
         cfg.preserve_all_job_npcs ? 1 : 0,
         cfg.live_dynamic_guard ? 1 : 0,
         cfg.enable_romance_interactions ? 1 : 0,
         cfg.enable_affection_buff ? 1 : 0,
+        cfg.enable_banter ? 1 : 0,
+        cfg.enable_native_voice_barks ? 1 : 0,
+        cfg.enable_custom_banter ? 1 : 0,
+        native_dialog_pool_.all_available.size(),
         catalog_.size(),
         active_patches,
         witch_patches,
@@ -3036,6 +3128,465 @@ void SpouseJobsBridge::update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t
         nax::Logger::instance().info("Dynamic NPC pronouns switched to %s (charIdx=%u, %zu prompts).",
             glabel, static_cast<unsigned>(char_idx), pronoun_slots_.size());
     }
+}
+
+namespace {
+
+struct LiveMarriedSpouseInfo {
+    const void* self_player = nullptr;
+    const void* spouse_actor = nullptr;
+    uint32_t spouse_actor_key = 0;
+    uint16_t spouse_char_idx = kInvalidIndex16;
+    float dist_sq = 0.0f;
+};
+
+bool seh_find_live_married_spouse(
+    const ResolvedSpouseSymbols& syms,
+    float max_dist_sq,
+    LiveMarriedSpouseInfo& out) noexcept {
+    out = LiveMarriedSpouseInfo{};
+    __try {
+        RawPlayerState ps{};
+        if (!seh_read_player_state(syms, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+            return false;
+        }
+        if (!syms.g_game_client) return false;
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+
+        const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
+        if (!prox_holder) return false;
+        const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
+        if (!prox_list || prox_list[0x2F8] == 0) return false;
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + 0x2E8);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + 0x2F0);
+        if (!entries || count == 0 || count > 16384u) return false;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* pe = entries + static_cast<size_t>(i) * 0x28u;
+            const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
+            const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
+            if (!(dist_sq >= 0.0f)) continue;
+            if (dist_sq > max_dist_sq) break;
+            if (!actor || actor == ps.self_player) continue;
+
+            const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
+            if (akey == 0 || akey == ps.self_actor_key) continue;
+            const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+            if (!info || !comps) continue;
+            const uint8_t atype = info[1];
+            if (atype == kActorTypeGimmick || atype == 0 || atype == 1) continue;
+
+            const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+            if (!status_comp || status_comp[0x293] != 0) continue; // Dead.
+            const uint16_t cidx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+            if (cidx == kInvalidIndex16) continue;
+            // Verified in seh_probe_loaded_npc: npc_id lives at status_comp + 0x28 -> +0x28.
+            const auto* status_sub = *reinterpret_cast<const uint8_t* const*>(status_comp + 0x28);
+            if (!status_sub) continue;
+            const uint32_t npc_id = *reinterpret_cast<const uint32_t*>(status_sub + 0x28);
+            if (npc_id == 0) continue;
+
+            bool found_lt = false;
+            uint8_t marital_state = 0;
+            if (!seh_query_marital_state(syms, ps.self_player, ps.self_comps, ps.self_char_idx, npc_id,
+                    found_lt, marital_state)) {
+                continue;
+            }
+            if (!found_lt || !is_marital_state_married(marital_state)) {
+                continue;
+            }
+
+            out.self_player = ps.self_player;
+            out.spouse_actor = actor;
+            out.spouse_actor_key = akey;
+            out.spouse_char_idx = cidx;
+            out.dist_sq = dist_sq;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_ai_dialog_type_count(const ResolvedSpouseSymbols& syms, uint32_t& out_count) noexcept {
+    out_count = 0;
+    __try {
+        if (!syms.g_ai_dialog_type_mgr) return false;
+        const auto* mgr = reinterpret_cast<const uint8_t*>(*syms.g_ai_dialog_type_mgr);
+        if (!mgr) return false;
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(mgr + 0x20);
+        if (cnt == 0 || cnt > 4096u) return false;
+        out_count = cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_ai_dialog_type_name(const ResolvedSpouseSymbols& syms, uint16_t type_idx, char* buf, size_t buf_cap, size_t& out_len) noexcept {
+    out_len = 0;
+    __try {
+        if (!syms.g_ai_dialog_type_mgr || !buf || buf_cap < 2) return false;
+        const auto* mgr = reinterpret_cast<const uint8_t*>(*syms.g_ai_dialog_type_mgr);
+        if (!mgr) return false;
+        const auto* arr = *reinterpret_cast<const uint8_t* const*>(mgr + 0x18);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(mgr + 0x20);
+        if (!arr || type_idx >= cnt) return false;
+        // Verified at 0x8C8E8D..0x8C8EA7: slot = arr + idx * 0x30, slot + 0x08 holds pa::String pointer.
+        const uint8_t* slot = arr + static_cast<size_t>(type_idx) * 0x30u;
+        const auto* str_obj = *reinterpret_cast<const uint8_t* const*>(slot + 0x08);
+        if (!str_obj) return false;
+        return seh_read_pa_string(str_obj, buf, buf_cap, out_len);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_probe_ai_dialog_type_entries(
+    const ResolvedSpouseSymbols& syms,
+    const void* self_player,
+    const void* spouse_actor,
+    uint16_t type_idx,
+    uint32_t& out_entry_count) noexcept {
+    out_entry_count = 0;
+    __try {
+        if (!syms.can_play_native_voice_barks() || !self_player || !spouse_actor) return false;
+        const auto* wm = reinterpret_cast<const uint8_t*>(*syms.g_world_mgr);
+        if (!wm) return false;
+        const auto* world_inner = *reinterpret_cast<const uint8_t* const*>(wm + 0x08);
+        if (!world_inner) return false;
+        void* ai_dialog_mgr = *reinterpret_cast<void* const*>(world_inner + 0x190);
+        if (!ai_dialog_mgr) return false;
+
+        auto fn_find = reinterpret_cast<FnFindAiDialogEntries>(syms.fn_find_ai_dialog_entries);
+        uint32_t group_id = 0;
+        const AiDialogEntryVec* vec = fn_find(ai_dialog_mgr, self_player, spouse_actor, type_idx, &group_id);
+        if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
+            return false;
+        }
+        out_entry_count = vec->count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_play_native_ai_dialog(
+    const ResolvedSpouseSymbols& syms,
+    const void* self_player,
+    const void* spouse_actor,
+    uint32_t spouse_actor_key,
+    uint16_t type_idx,
+    uint32_t cursor) noexcept {
+    __try {
+        if (!syms.can_play_native_voice_barks() || !self_player || !spouse_actor || spouse_actor_key == 0) {
+            return false;
+        }
+        const auto* wm = reinterpret_cast<const uint8_t*>(*syms.g_world_mgr);
+        if (!wm) return false;
+        const auto* world_inner = *reinterpret_cast<const uint8_t* const*>(wm + 0x08);
+        if (!world_inner) return false;
+        void* ai_dialog_mgr = *reinterpret_cast<void* const*>(world_inner + 0x190);
+        if (!ai_dialog_mgr) return false;
+
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+        const auto* gc_sub = *reinterpret_cast<const uint8_t* const*>(gc + 0x20);
+        if (!gc_sub) return false;
+        void* ai_dialog_player = *reinterpret_cast<void* const*>(gc_sub + 0x1228);
+        if (!ai_dialog_player) return false;
+
+        auto fn_find = reinterpret_cast<FnFindAiDialogEntries>(syms.fn_find_ai_dialog_entries);
+        uint32_t group_id = 0;
+        const AiDialogEntryVec* vec = fn_find(ai_dialog_mgr, self_player, spouse_actor, type_idx, &group_id);
+        if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
+            return false;
+        }
+
+        const uint32_t chosen = cursor % vec->count;
+        AiDialogEntryVec single_view{};
+        single_view.data = vec->data + static_cast<size_t>(chosen) * 64u;
+        single_view.count = 1u;
+
+        // Verified at 0x641820..0x641833 & 0x7B5BC5..0x7B5C13: arg5 points to outer->{inner, 0} where inner->{data, 0}.
+        uint64_t dummy_speaker_buf[2] = {};
+        AiDialogSpeakerInner inner{};
+        inner.data = dummy_speaker_buf;
+        inner.count = 0;
+        AiDialogSpeakerOuter outer{};
+        outer.first = &inner;
+        outer.second = 0;
+
+        uint32_t actor_key_copy = spouse_actor_key;
+        auto fn_play = reinterpret_cast<FnPlayAiDialog>(syms.fn_play_ai_dialog);
+        fn_play(ai_dialog_player, type_idx, group_id, &single_view, &outer, &actor_key_copy, 5u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool get_file_mtime_local(const std::wstring& path, FILETIME& out_ft) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    out_ft = fad.ftLastWriteTime;
+    return true;
+}
+
+std::string format_speaker_display_name(const std::string& raw_char_name, bool is_witch_spouse) {
+    if (raw_char_name.empty()) {
+        return is_witch_spouse ? "Witch Spouse" : "Spouse";
+    }
+    // If the engine name is an internal identifier with underscores (e.g. Npc_Hernand_Witch_01),
+    // show a clean readable speaker title instead of raw asset tokens.
+    if (raw_char_name.find('_') != std::string::npos) {
+        return is_witch_spouse ? "Wife (Witch)" : "Wife";
+    }
+    return raw_char_name;
+}
+
+} // namespace
+
+void SpouseJobsBridge::init_banter(const std::wstring& banter_ini_path) {
+    banter_ini_path_ = banter_ini_path;
+    BanterPack pack{};
+    bool created = false;
+    load_or_create_banter_pack(banter_ini_path_, pack, created);
+    get_file_mtime_local(banter_ini_path_, banter_ini_mtime_);
+    banter_scheduler_.set_pack(std::move(pack));
+    banter_overlay_.start();
+    nax::Logger::instance().info(
+        "Banter engine ready (%s NaxSpouseBanter.ini, %zu sections, nativeVoiceBarks=%d).",
+        created ? "created default" : "loaded",
+        banter_scheduler_.pack().sections.size(),
+        syms_.can_play_native_voice_barks() ? 1 : 0);
+}
+
+void SpouseJobsBridge::reload_banter_if_changed(uint64_t now_ms) {
+    if (banter_ini_path_.empty()) {
+        return;
+    }
+    if (last_banter_reload_check_ms_ != 0 && now_ms >= last_banter_reload_check_ms_ &&
+        (now_ms - last_banter_reload_check_ms_) < 1000u) {
+        return;
+    }
+    last_banter_reload_check_ms_ = now_ms;
+
+    FILETIME ft{};
+    if (!get_file_mtime_local(banter_ini_path_, ft)) {
+        return;
+    }
+    if (ft.dwLowDateTime == banter_ini_mtime_.dwLowDateTime &&
+        ft.dwHighDateTime == banter_ini_mtime_.dwHighDateTime) {
+        return;
+    }
+    BanterPack reloaded{};
+    if (reload_banter_pack(banter_ini_path_, reloaded)) {
+        banter_ini_mtime_ = ft;
+        banter_scheduler_.set_pack(std::move(reloaded));
+        nax::Logger::instance().info("Hot-reloaded NaxSpouseBanter.ini (%zu sections).",
+            banter_scheduler_.pack().sections.size());
+    }
+}
+
+void SpouseJobsBridge::clear_banter_overlay() noexcept {
+    banter_overlay_.clear();
+}
+
+void SpouseJobsBridge::shutdown_banter_ui() noexcept {
+    banter_overlay_.shutdown();
+}
+
+void SpouseJobsBridge::probe_spouse_native_dialog_types_once(
+    const void* self_player,
+    const void* spouse_actor,
+    uint16_t spouse_char_idx) {
+    if (!syms_.can_play_native_voice_barks() || spouse_char_idx == kInvalidIndex16) {
+        return;
+    }
+    if (native_dialog_pool_.probed_char_idx == spouse_char_idx) {
+        return;
+    }
+    native_dialog_pool_ = NativeDialogTypePool{};
+    native_dialog_pool_.probed_char_idx = spouse_char_idx;
+
+    uint32_t type_count = 0;
+    if (!seh_read_ai_dialog_type_count(syms_, type_count)) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < type_count; ++i) {
+        uint32_t entry_cnt = 0;
+        if (!seh_probe_ai_dialog_type_entries(syms_, self_player, spouse_actor, static_cast<uint16_t>(i), entry_cnt)) {
+            continue;
+        }
+        native_dialog_pool_.all_available.push_back(static_cast<uint16_t>(i));
+        char name_buf[128] = {};
+        size_t name_len = 0;
+        std::string_view type_name;
+        if (seh_read_ai_dialog_type_name(syms_, static_cast<uint16_t>(i), name_buf, sizeof(name_buf), name_len) && name_len > 0) {
+            type_name = std::string_view(name_buf, name_len);
+            const BanterEvent bucket = classify_native_dialog_type_name(type_name);
+            if (bucket != BanterEvent::Count) {
+                native_dialog_pool_.by_event[static_cast<size_t>(bucket)].push_back(static_cast<uint16_t>(i));
+            }
+        }
+        if (native_dialog_pool_.all_available.size() <= 12u) {
+            nax::Logger::instance().info(
+                "Banter native voice probe: charIdx=%u AIDialogType[%u]='%.*s' (%u recorded lines).",
+                static_cast<unsigned>(spouse_char_idx),
+                i,
+                static_cast<int>(type_name.size()),
+                type_name.empty() ? "<unnamed>" : type_name.data(),
+                entry_cnt);
+        }
+    }
+    nax::Logger::instance().info(
+        "Banter native voice probe complete for charIdx=%u: %zu AIDialogType buckets have recorded voice lines.",
+        static_cast<unsigned>(spouse_char_idx),
+        native_dialog_pool_.all_available.size());
+}
+
+bool SpouseJobsBridge::fire_spouse_banter(
+    BanterEvent ev,
+    const SpouseJobsConfig& cfg,
+    uint64_t now_ms,
+    bool force_ignore_cooldown) {
+    if (!cfg.enabled || !cfg.enable_banter) {
+        return false;
+    }
+    if (!cfg.enable_native_voice_barks && !cfg.enable_custom_banter) {
+        return false;
+    }
+    if (!force_ignore_cooldown && !banter_scheduler_.can_trigger(ev, now_ms, cfg.banter_cooldown_seconds)) {
+        return false;
+    }
+
+    // Require married spouse to be alive and within 22 meters (2200 cm) of the player.
+    LiveMarriedSpouseInfo spouse{};
+    if (!seh_find_live_married_spouse(syms_, 2200.0f * 2200.0f, spouse)) {
+        return false;
+    }
+
+    std::string raw_name;
+    bool is_witch = false;
+    const auto cit = catalog_by_char_idx_.find(spouse.spouse_char_idx);
+    if (cit != catalog_by_char_idx_.end()) {
+        raw_name = catalog_[cit->second].char_name;
+        is_witch = catalog_[cit->second].is_witch_store;
+    }
+
+    const uint64_t seed = now_ms ^ (banter_rng_counter_++ * 0x9E3779B97F4A7C15ull);
+    bool played_voice = false;
+    bool showed_custom = false;
+
+    // 1. Native vanilla voiced bark (real recorded voice lines via ClientAIDialogPlayer::play).
+    if (cfg.enable_native_voice_barks && syms_.can_play_native_voice_barks()) {
+        probe_spouse_native_dialog_types_once(spouse.self_player, spouse.spouse_actor, spouse.spouse_char_idx);
+        const auto& preferred = native_dialog_pool_.by_event[static_cast<size_t>(ev)];
+        const std::vector<uint16_t>& pool = !preferred.empty() ? preferred : native_dialog_pool_.all_available;
+        if (!pool.empty()) {
+            const uint16_t chosen_type = pool[static_cast<size_t>(seed % pool.size())];
+            played_voice = seh_play_native_ai_dialog(
+                syms_,
+                spouse.self_player,
+                spouse.spouse_actor,
+                spouse.spouse_actor_key,
+                chosen_type,
+                native_dialog_pool_.last_entry_cursor++);
+        }
+    }
+
+    // 2. Custom Panam-style situational banter line in click-through dark subtitle bar.
+    if (cfg.enable_custom_banter) {
+        const BanterSelection sel = banter_scheduler_.pick_line(
+            ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed);
+        if (sel.valid) {
+            const uint32_t dur_ms = BanterScheduler::compute_display_duration_ms(
+                sel.text, cfg.banter_subtitle_duration_seconds);
+            const std::string speaker = format_speaker_display_name(raw_name, is_witch);
+            banter_overlay_.show_line(
+                speaker,
+                sel.text,
+                dur_ms,
+                static_cast<uint8_t>(cfg.banter_subtitle_opacity),
+                cfg.banter_subtitle_bottom_offset_px);
+            showed_custom = true;
+        }
+    }
+
+    if (played_voice || showed_custom) {
+        banter_scheduler_.mark_triggered(ev, now_ms);
+        nax::Logger::instance().info(
+            "SpouseBanter [%s]: charIdx=%u witch=%d voice=%d custom=%d.",
+            banter_event_key(ev),
+            static_cast<unsigned>(spouse.spouse_char_idx),
+            is_witch ? 1 : 0,
+            played_voice ? 1 : 0,
+            showed_custom ? 1 : 0);
+        return true;
+    }
+    return false;
+}
+
+void SpouseJobsBridge::update_banter(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_banter) {
+        banter_overlay_.clear();
+        return;
+    }
+    reload_banter_if_changed(now_ms);
+
+    // 1. Fire deferred Summon banter once the summoned spouse actor finishes spawning into the world.
+    if (pending_summon_banter_ && now_ms >= pending_summon_banter_after_ms_) {
+        if (fire_spouse_banter(BanterEvent::Summon, cfg, now_ms, true)) {
+            pending_summon_banter_ = false;
+            return;
+        }
+        if (now_ms >= pending_summon_banter_after_ms_ + 4000u) {
+            pending_summon_banter_ = false;
+        }
+    }
+
+    // 2. Check proximity to married spouse for Greeting (approach) and ambient IdleFollow / IdleHome chatter.
+    LiveMarriedSpouseInfo spouse{};
+    if (!seh_find_live_married_spouse(syms_, 2400.0f * 2400.0f, spouse)) {
+        spouse_was_near_for_greeting_ = false;
+        return;
+    }
+
+    constexpr float kGreetEnterDistSq = 600.0f * 600.0f;    // 6.0 meters
+    constexpr float kGreetResetDistSq = 1800.0f * 1800.0f;  // 18.0 meters
+    constexpr float kIdleFollowDistSq = 1400.0f * 1400.0f;  // 14.0 meters
+    constexpr float kIdleHomeDistSq = 800.0f * 800.0f;      // 8.0 meters
+
+    if (spouse.dist_sq > kGreetResetDistSq) {
+        spouse_was_near_for_greeting_ = false;
+        return;
+    }
+
+    if (!spouse_was_near_for_greeting_ && spouse.dist_sq <= kGreetEnterDistSq) {
+        spouse_was_near_for_greeting_ = true;
+        if (fire_spouse_banter(BanterEvent::Greeting, cfg, now_ms)) {
+            return;
+        }
+    }
+
+    if (banter_scheduler_.is_idle_due(now_ms, cfg.idle_banter_interval_seconds)) {
+        if (spouse_following_ && spouse.dist_sq <= kIdleFollowDistSq) {
+            fire_spouse_banter(BanterEvent::IdleFollow, cfg, now_ms);
+        } else if (!spouse_following_ && spouse.dist_sq <= kIdleHomeDistSq) {
+            fire_spouse_banter(BanterEvent::IdleHome, cfg, now_ms);
+        }
+    }
+}
+
+bool SpouseJobsBridge::trigger_manual_banter(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    return fire_spouse_banter(BanterEvent::ManualBanter, cfg, now_ms, true);
 }
 
 } // namespace nax::sj

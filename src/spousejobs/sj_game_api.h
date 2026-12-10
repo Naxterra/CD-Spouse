@@ -1,7 +1,9 @@
 #pragma once
 
+#include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_model.h"
+#include "sj_subtitle_overlay.h"
 
 #include <atomic>
 #include <cstdint>
@@ -53,6 +55,12 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_spawn_or_unspawn_living_together_npc = 0;
     uintptr_t fn_apply_self_skill = 0;
 
+    // Optional native voiced bark symbols (zero code patches).
+    void** g_ai_dialog_type_mgr = nullptr;
+    void** g_world_mgr = nullptr;
+    uintptr_t fn_find_ai_dialog_entries = 0;
+    uintptr_t fn_play_ai_dialog = 0;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -98,6 +106,14 @@ struct ResolvedSpouseSymbols {
                fn_get_active_living_together_entry != 0 &&
                fn_apply_self_skill != 0;
     }
+
+    bool can_play_native_voice_barks() const noexcept {
+        return g_game_client != nullptr &&
+               g_ai_dialog_type_mgr != nullptr &&
+               g_world_mgr != nullptr &&
+               fn_find_ai_dialog_entries != 0 &&
+               fn_play_ai_dialog != 0;
+    }
 };
 
 struct PatchedCharTableEntry {
@@ -138,7 +154,15 @@ public:
 
     // Periodic Tier 1 live guard for spawned married LivingTogether spouse actors.
     void run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint64_t now_ms);
-    void drain_server_feedback() noexcept;
+    void drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept;
+
+    // Banter subsystem: native vanilla voiced barks + custom Panam-style subtitle lines.
+    void init_banter(const std::wstring& banter_ini_path);
+    void shutdown_banter_ui() noexcept;
+    void reload_banter_if_changed(uint64_t now_ms);
+    void update_banter(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    bool trigger_manual_banter(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    void clear_banter_overlay() noexcept;
 
     // Reconciles romance interaction list, affection buff skill index, and zero-code-patch DoStepReq vtable hook.
     void sync_romance_settings(const SpouseJobsConfig& cfg);
@@ -164,6 +188,8 @@ private:
     bool build_static_catalog_once();
     bool build_pronoun_slots_once();
     void apply_npc_pronoun_gender(NpcGender target_gender) noexcept;
+    void probe_spouse_native_dialog_types_once(const void* self_player, const void* spouse_actor, uint16_t spouse_char_idx);
+    bool fire_spouse_banter(BanterEvent ev, const SpouseJobsConfig& cfg, uint64_t now_ms, bool force_ignore_cooldown = false);
     bool init_server_handler_once() noexcept;
     bool ensure_do_step_vtable_hook_once() noexcept;
     bool dispatch_server_dynamic_append(uint32_t self_actor_key, uint32_t self_session_id,
@@ -216,6 +242,24 @@ private:
     bool pronoun_slots_attempted_ = false;
     NpcGender active_prompt_gender_ = NpcGender::Unknown;
     std::vector<GenderedPromptSlot> pronoun_slots_;
+
+    // Banter state (simulation thread + click-through layered subtitle overlay).
+    struct NativeDialogTypePool {
+        std::vector<uint16_t> by_event[static_cast<size_t>(BanterEvent::Count)];
+        std::vector<uint16_t> all_available;
+        uint16_t probed_char_idx = kInvalidIndex16;
+        uint32_t last_entry_cursor = 0;
+    };
+    std::wstring banter_ini_path_;
+    FILETIME banter_ini_mtime_{};
+    uint64_t last_banter_reload_check_ms_ = 0;
+    BanterScheduler banter_scheduler_{};
+    BanterSubtitleOverlay banter_overlay_{};
+    NativeDialogTypePool native_dialog_pool_{};
+    bool spouse_was_near_for_greeting_ = false;
+    bool pending_summon_banter_ = false;
+    uint64_t pending_summon_banter_after_ms_ = 0;
+    uint64_t banter_rng_counter_ = 1;
 };
 
 } // namespace nax::sj

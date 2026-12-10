@@ -33,6 +33,7 @@ bool g_prev_toggle_down = false;
 bool g_prev_dump_down = false;
 bool g_prev_summon_down = false;
 bool g_prev_follow_down = false;
+bool g_prev_banter_down = false;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -88,6 +89,7 @@ void sync_hotkeys() noexcept {
     g_prev_dump_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_dump);
     g_prev_summon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_summon);
     g_prev_follow_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_follow);
+    g_prev_banter_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_banter);
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -152,11 +154,12 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     }
 
     // 2. Drain any server-shard dynamic guard feedback.
-    g_bridge.drain_server_feedback();
+    g_bridge.drain_server_feedback(g_cfg, now_ms);
 
     // 3. Process optional hotkeys while foreground (exact modifier match per bound chord).
     bool summon_pressed = false;
     bool follow_pressed = false;
+    bool banter_pressed = false;
     if (is_current_process_foreground()) {
         if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
             g_cfg.enabled = !g_cfg.enabled;
@@ -179,6 +182,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         }
         if (consume_rising_edge(g_cfg.hotkey_toggle_follow, g_prev_follow_down)) {
             follow_pressed = true;
+        }
+        if (consume_rising_edge(g_cfg.hotkey_banter, g_prev_banter_down)) {
+            banter_pressed = true;
         }
     } else {
         sync_hotkeys();
@@ -210,8 +216,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         }
     }
 
-    // 6. Run periodic Tier 1 live guard and Summon Spouse hotkey only while world is settled (past loading screens).
+    // 6. Run periodic Tier 1 live guard, Summon/Follow/Banter hotkeys, and ambient banter only while world is settled.
     if (!world_ready || active == 0) {
+        g_bridge.clear_banter_overlay();
         return;
     }
     if (summon_pressed && g_cfg.enabled) {
@@ -224,6 +231,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
         }
     }
+    if (banter_pressed && g_cfg.enabled) {
+        g_bridge.trigger_manual_banter(g_cfg, now_ms);
+    }
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -232,6 +242,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     if (g_last_guard_ms == 0 || (now_ms - g_last_guard_ms) >= 1000u) {
         g_last_guard_ms = now_ms;
         g_bridge.run_live_dynamic_guard(g_cfg, now_ms);
+        g_bridge.update_banter(g_cfg, now_ms);
     }
 }
 
@@ -250,7 +261,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.3.1 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.4.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -275,7 +286,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         Sleep(100);
     }
     if (g_stop_requested.load(std::memory_order_acquire)) {
-        nax::Logger::instance().shutdown();
+        g_bridge.shutdown_banter_ui();
+    nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
         }
@@ -285,7 +297,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const uintptr_t exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_bridge.initialize(exe_base)) {
         nax::Logger::instance().error("Symbol resolution failed; Nax-SpouseJobs remains idle.");
-        nax::Logger::instance().shutdown();
+        g_bridge.shutdown_banter_ui();
+    nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
         }
@@ -299,7 +312,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
             reinterpret_cast<LPCWSTR>(&nax_sj_simulation_tick_hook),
             &pinned_mod)) {
         nax::Logger::instance().error("Failed to pin NaxSpouseJobs.asi before hooking (err=%lu).", GetLastError());
-        nax::Logger::instance().shutdown();
+        g_bridge.shutdown_banter_ui();
+    nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
         }
@@ -307,6 +321,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     }
 
     sync_hotkeys();
+    g_bridge.init_banter(dir + L"\\NaxSpouseBanter.ini");
 
     bool logged_ready = false;
     while (!g_stop_requested.load(std::memory_order_acquire)) {
@@ -324,6 +339,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         }
     }
 
+    g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
     if (thread_ref) {
         FreeLibraryAndExitThread(thread_ref, 0);
