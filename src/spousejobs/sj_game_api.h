@@ -197,6 +197,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> actor_injected_sig_;
 
     std::vector<RomanceInteractionEntry> vanilla_romance_interactions_;
+    std::vector<RomanceInteractionEntry> companion_order_interactions_;
     std::vector<RomanceInteractionEntry> active_romance_interactions_;
     uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
     std::string affection_buff_skill_name_;

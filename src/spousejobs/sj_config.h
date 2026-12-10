@@ -12,6 +12,7 @@ struct SpouseJobsConfig {
     bool live_dynamic_guard = true;
     bool audio_feedback = true;
     bool enable_romance_interactions = true;
+    bool enable_companion_orders = true;
     bool fix_npc_pronouns = true;
     bool auto_follow_on_summon = true;
     bool enable_affection_buff = true;

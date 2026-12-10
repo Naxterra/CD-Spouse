@@ -199,6 +199,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "livedynamicguard") cfg.live_dynamic_guard = parse_bool(val, cfg.live_dynamic_guard);
             else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
             else if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "enablecompanionorders") cfg.enable_companion_orders = parse_bool(val, cfg.enable_companion_orders);
             else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
             else if (key == "autofollowonsummon") cfg.auto_follow_on_summon = parse_bool(val, cfg.auto_follow_on_summon);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
@@ -207,6 +208,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
         } else if (section == "romance" || section == "companion") {
             if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
+            else if (key == "enablecompanionorders") cfg.enable_companion_orders = parse_bool(val, cfg.enable_companion_orders);
             else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
             else if (key == "autofollowonsummon") cfg.auto_follow_on_summon = parse_bool(val, cfg.auto_follow_on_summon);
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
@@ -238,6 +240,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "[Romance]\n";
     out << "; Expose vanilla spouse affection interactions (hug, kiss if present, pet, lift, scenery, sit together) on married spouses.\n";
     out << "EnableRomanceInteractions=" << (cfg.enable_romance_interactions ? 1 : 0) << "\n";
+    out << "; Expose vanilla companion order interactions (Npc_Order_Follow, Npc_Order_Follow_Defensive) on your married spouse's radial menu.\n";
+    out << "EnableCompanionOrders=" << (cfg.enable_companion_orders ? 1 : 0) << "\n";
     out << "; Dynamically replace singular gender-neutral NPC chat prompts (such as 'Get to know them') with 'her'/'him' matching the nearby NPC's gender.\n";
     out << "FixNpcPronouns=" << (cfg.fix_npc_pronouns ? 1 : 0) << "\n";
     out << "; Automatically join your summoned married spouse into your native Party (follow + combat assist) when using SummonSpouse.\n";

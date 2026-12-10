@@ -1917,6 +1917,7 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     // Resolve native job and vanilla spouse romance InteractionInfo indices by internal name so game updates never break indices.
     job_keys_ = ResolvedJobInteractions{};
     vanilla_romance_interactions_.clear();
+    companion_order_interactions_.clear();
     std::vector<std::string> audit_interactions;
     const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
     for (uint32_t i = 0; i < ii_limit; ++i) {
@@ -1931,6 +1932,12 @@ bool SpouseJobsBridge::build_static_catalog_once() {
             job_keys_.shop_120_idx = static_cast<uint16_t>(i);
         } else if (nm == "Npc_FuncNpcTalk_360") {
             job_keys_.func_talk_360_idx = static_cast<uint16_t>(i);
+        } else if (nm == "Npc_Order_Follow" || nm == "Npc_Order_Follow_Defensive") {
+            RomanceInteractionEntry ce{};
+            ce.index = static_cast<uint16_t>(i);
+            ce.key = ikey;
+            ce.name = nm;
+            companion_order_interactions_.push_back(std::move(ce));
         }
         if (is_vanilla_romance_interaction_name(nm) &&
             vanilla_romance_interactions_.size() < kMaxTrackedAffectionKeys) {
@@ -2558,6 +2565,8 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
     }
 
     const bool want_romance = cfg.enable_romance_interactions && !active_romance_interactions_.empty();
+    const bool want_companion_orders = cfg.enable_companion_orders && !companion_order_interactions_.empty();
+    const bool want_extra_interactions = want_romance || want_companion_orders;
 
     for (uint32_t i = 0; i < actor_cnt; ++i) {
         LiveNpcProbe npc{};
@@ -2579,10 +2588,10 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             }
         }
 
-        if (job_key == kInvalidIndex16 && !want_romance) {
+        if (job_key == kInvalidIndex16 && !want_extra_interactions) {
             continue;
         }
-        if (npc.dyn_count == 0 && !want_romance) {
+        if (npc.dyn_count == 0 && !want_extra_interactions) {
             continue; // Tier 3 CharacterInfo + 0x208 already covers job-only actors with dyn_count == 0.
         }
 
@@ -2614,6 +2623,11 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                 push_unique(re.index);
             }
         }
+        if (want_companion_orders) {
+            for (const auto& ce : companion_order_interactions_) {
+                push_unique(ce.index);
+            }
+        }
         if (desired_cnt == 0) {
             continue;
         }
@@ -2624,7 +2638,7 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             desired_sig *= 1099511628211ull;
         }
 
-        const bool allow_seed = want_romance;
+        const bool allow_seed = want_extra_interactions;
         uint32_t new_cnt = 0;
         const uint8_t st = seh_ensure_dynamic_interactions_locked(
             syms_, npc.actor, npc.inter_comp, npc.char_idx, desired, desired_cnt, job_keys_, allow_seed, new_cnt);

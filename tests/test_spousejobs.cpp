@@ -401,16 +401,19 @@ TEST_CASE(npc_pronoun_rewriter_handles_male_female_preserves_length_and_skips_pl
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Hold them.", m, f));
     REQUIRE(!nax::sj::try_build_gendered_prompt_variants("Workshop", m, f));
 
-    // Config round-trip for FixNpcPronouns, AutoFollowOnSummon, and ToggleSpouseFollow.
+    // Config round-trip for FixNpcPronouns, EnableCompanionOrders, AutoFollowOnSummon, and ToggleSpouseFollow.
     auto cfg = nax::sj::default_config();
     REQUIRE(cfg.fix_npc_pronouns);
+    REQUIRE(cfg.enable_companion_orders);
     REQUIRE(cfg.auto_follow_on_summon);
     REQUIRE(cfg.hotkey_toggle_follow == 0u);
     cfg.fix_npc_pronouns = false;
+    cfg.enable_companion_orders = false;
     cfg.auto_follow_on_summon = false;
     cfg.hotkey_toggle_follow = nax::sj::parse_hotkey_value("Alt+J", 0);
     const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
     REQUIRE(!rt.fix_npc_pronouns);
+    REQUIRE(!rt.enable_companion_orders);
     REQUIRE(!rt.auto_follow_on_summon);
     REQUIRE(rt.hotkey_toggle_follow == cfg.hotkey_toggle_follow);
 
