@@ -61,6 +61,16 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_find_ai_dialog_entries = 0;
     uintptr_t fn_play_ai_dialog = 0;
 
+    // Optional v1.5.0 Spouse Combat, Weapon Equip, and Riding Together symbols (zero code patches).
+    void** g_item_info_mgr = nullptr;
+    uintptr_t fn_clear_aggro_a = 0;
+    uintptr_t fn_clear_aggro_b = 0;
+    uintptr_t fn_copy_aggro = 0;
+    void** g_vehicle_info_mgr = nullptr;
+    uintptr_t fn_ride_on_init = 0;
+    uintptr_t fn_ride_on_execute = 0;
+    uintptr_t fn_vehicle_ride_off = 0;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -114,6 +124,41 @@ struct ResolvedSpouseSymbols {
                fn_find_ai_dialog_entries != 0 &&
                fn_play_ai_dialog != 0;
     }
+
+    bool can_equip_spouse_weapon() const noexcept {
+        return can_dispatch_server_dynamic_guard() &&
+               fn_get_active_living_together_entry != 0 &&
+               g_item_info_mgr != nullptr;
+    }
+
+    bool can_control_spouse_combat() const noexcept {
+        return can_dispatch_server_dynamic_guard() &&
+               fn_get_active_living_together_entry != 0 &&
+               fn_clear_aggro_a != 0 &&
+               fn_clear_aggro_b != 0 &&
+               fn_copy_aggro != 0;
+    }
+
+    bool can_ride_together() const noexcept {
+        return can_dispatch_server_dynamic_guard() &&
+               fn_get_active_living_together_entry != 0 &&
+               g_vehicle_info_mgr != nullptr &&
+               fn_ride_on_init != 0 &&
+               fn_ride_on_execute != 0 &&
+               fn_vehicle_ride_off != 0;
+    }
+};
+
+struct PatchedVehicleSeatEntry {
+    uint16_t vehicle_idx = kInvalidIndex16;
+    uint8_t* vehicle_info_ptr = nullptr;
+    uint8_t* orig_ptr = nullptr;
+    uint32_t orig_count = 0;
+    uint32_t orig_cap = 0;
+    uint8_t* active_ptr = nullptr;
+    uint32_t active_cap = 0;
+    bool uses_foreign_buffer = false;
+    bool is_patched = false;
 };
 
 struct PatchedCharTableEntry {
@@ -174,6 +219,12 @@ public:
     // Toggles native Party companion mode (follow + combat assist) on the player's spawned married spouse.
     bool request_toggle_spouse_follow(uint64_t now_ms);
 
+    // v1.5.0: Combat mode sync (Fight Together / Stay Out of Fights), INI weapon equip, and Horse/Wyvern co-riding.
+    void update_spouse_combat_and_mount(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    bool request_equip_spouse_weapon(const SpouseJobsConfig& cfg, uint64_t now_ms, bool force = false);
+    bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    bool request_toggle_spouse_ride(uint64_t now_ms);
+
     // Dynamically updates singular gender-neutral NPC chat prompts in g_l10n_mgr's heap string pool
     // to match the closest living NPC's gender (CharacterInfo + 0x53: 1=Male, 2=Female), restoring originals on disable/exit.
     void update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t now_ms);
@@ -186,6 +237,10 @@ public:
 
 private:
     bool build_static_catalog_once();
+    void reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool allow_pointer_restore);
+    void restore_all_vehicle_seats_quiesced() noexcept;
+    uint16_t resolve_item_idx_by_key(uint32_t item_key);
+    uint16_t resolve_vehicle_idx_for_actor(const uint8_t* vehicle_actor) const noexcept;
     bool build_pronoun_slots_once();
     void apply_npc_pronoun_gender(NpcGender target_gender) noexcept;
     void probe_spouse_native_dialog_types_once(const void* self_player, const void* spouse_actor, uint16_t spouse_char_idx);
@@ -216,6 +271,23 @@ private:
     std::unordered_map<uint16_t, PatchedCharTableEntry> patched_entries_;
     // Retain every allocated uint16_t interaction buffer for process lifetime so concurrent readers never hit freed memory.
     std::vector<std::unique_ptr<uint16_t[]>> retired_interaction_buffers_;
+
+    // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).
+    std::unordered_map<uint16_t, PatchedVehicleSeatEntry> patched_vehicle_seats_;
+    std::unordered_map<uint32_t, uint16_t> vehicle_idx_by_key_;
+    std::vector<std::unique_ptr<uint8_t[]>> retired_vehicle_seat_buffers_;
+    uint32_t cached_weapon_item_key_ = 0;
+    uint16_t cached_weapon_item_idx_ = kInvalidIndex16;
+    uint32_t last_equipped_actor_key_ = 0;
+    uint16_t last_equipped_item_idx_ = kInvalidIndex16;
+    uint32_t failed_auto_equip_actor_key_ = 0;
+    uint16_t failed_auto_equip_item_idx_ = kInvalidIndex16;
+    uint32_t failed_auto_mount_spouse_key_ = 0;
+    uint32_t failed_auto_mount_vehicle_key_ = 0;
+    uint64_t last_weapon_equip_ms_ = 0;
+    uint64_t last_combat_sync_ms_ = 0;
+    uint64_t last_ride_cmd_ms_ = 0;
+    uint32_t spouse_mounted_vehicle_key_ = 0;
 
     std::unordered_map<uint32_t, uint64_t> server_dispatch_cooldown_ms_;
     std::unordered_set<uint32_t> client_appended_actors_;

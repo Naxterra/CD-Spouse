@@ -245,6 +245,50 @@ def run_all(exe_path: str) -> int:
         assert code[o_play + 0x124 : o_play + 0x127] == bytes.fromhex("48 8B 05")
         assert_writable(rip_rel(code, cva, o_play + 0x124, 3, 7), "g_world_mgr")
 
+    def test_combat_equip_and_ride_together_aobs_resolve_uniquely():
+        o_item = find_unique(
+            code, cva,
+            "66 89 43 08 B0 01 48 83 C4 20 5B C3 32 C0 48 83 C4 20 5B C3 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 40 53 48 83 EC 20 49 8B 40 70 4C 8B D1 4D 8B C2 48 8B DA 48 8B 08 48 8B 01 FF 90 A0 02 00 00"
+        )
+        assert o_item >= 0x84
+        assert code[o_item - 0x84 : o_item - 0x81] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_item - 0x84, 3, 7), "g_item_info_mgr")
+
+        o_clear = find_unique(
+            code, cva,
+            "48 8B 43 68 48 8B 88 90 00 00 00 48 8B 01 FF 90 40 01 00 00 48 8B 4B 68 B2 22 48 8B 89 90 00 00 00 E8 ?? ?? ?? ?? 48 8B 4B 68 B2 22 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??"
+        )
+        assert code[o_clear + 0x21] == 0xE8
+        assert code[o_clear + 0x33] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_clear + 0x21, 1, 5), "fn_clear_aggro_a")
+        assert_in_code(rip_rel(code, cva, o_clear + 0x33, 1, 5), "fn_clear_aggro_b")
+
+        o_copy = find_unique(
+            code, cva,
+            "48 8B 07 48 8B 48 08 48 8B 49 68 41 B0 0E 48 8B 54 24 28 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??"
+        )
+        assert code[o_copy + 0x1A] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_copy + 0x1A, 1, 5), "fn_copy_aggro")
+
+        o_ride = find_unique(
+            code, cva,
+            "41 0F B7 14 24 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 8B A9 98 00 00 00 8B F3 85 ED 74 46"
+        )
+        assert code[o_ride + 0x05 : o_ride + 0x08] == bytes.fromhex("48 8B 0D")
+        assert code[o_ride + 0x4E] == 0xE8
+        assert code[o_ride + 0x60] == 0xE8
+        assert_writable(rip_rel(code, cva, o_ride + 0x05, 3, 7), "g_vehicle_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_ride + 0x4E, 1, 5), "fn_ride_on_init")
+        assert_in_code(rip_rel(code, cva, o_ride + 0x60, 1, 5), "fn_ride_on_execute")
+
+        o_off = find_unique(
+            code, cva,
+            "40 32 F6 8B 0B 0F 1F 40 00 44 0F B6 FE 43 8B 44 BE 48 3B C1 74 74 40 FE C6 40 80 FE 10 7C EA"
+        )
+        assert o_off >= 0x97
+        assert code[o_off - 0x97 : o_off - 0x92] == bytes.fromhex("44 89 4C 24 20")
+        assert_in_code(cva + o_off - 0x97, "fn_vehicle_ride_off")
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -297,6 +341,7 @@ def run_all(exe_path: str) -> int:
     check("server_mirror_dispatch_aobs_resolve_uniquely", test_server_mirror_dispatch_aobs_resolve_uniquely)
     check("romance_summon_and_affection_buff_aobs_resolve_uniquely", test_romance_summon_and_affection_buff_aobs_resolve_uniquely)
     check("native_banter_dialog_aobs_resolve_uniquely", test_native_banter_dialog_aobs_resolve_uniquely)
+    check("combat_equip_and_ride_together_aobs_resolve_uniquely", test_combat_equip_and_ride_together_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

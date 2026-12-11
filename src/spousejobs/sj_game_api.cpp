@@ -19,6 +19,11 @@ constexpr size_t kCharInfoNpcIdxOffset = 0xA4;
 constexpr size_t kCharInfoInteractionsPtrOffset = 0x208;
 constexpr size_t kCharInfoInteractionsCountOffset = 0x210;
 constexpr size_t kCharInfoInteractionsCapOffset = 0x214;
+constexpr size_t kVehicleInfoSeatsPtrOffset = 0x90;
+constexpr size_t kVehicleInfoSeatsCountOffset = 0x98;
+constexpr size_t kVehicleInfoSeatsCapOffset = 0x9C;
+constexpr size_t kVehicleSeatStride = 0xB0;
+constexpr uint32_t kMaxSaneVehicleSeats = 16;
 constexpr uint8_t kActorTypeGimmick = 7;
 constexpr size_t kInfoEntryStride = 0x30;
 constexpr size_t kDynamicInteractionStride = 0x38;
@@ -53,6 +58,12 @@ using FnTrocHandlerExec = uint32_t*(__fastcall*)(void* handler, uint32_t* out_er
 using FnDynInteractionGrow = void(__fastcall*)(void* dyn_array, uint32_t min_capacity);
 using FnFindActorByKey = void(__fastcall*)(void* server_actor_mgr, void* actor_ref_out, uint32_t actor_key);
 using FnActorRefRelease = void(__fastcall*)(void* actor_ref);
+using FnClearAggroStep = void(__fastcall*)(void* aggro_comp, uint8_t reason);
+using FnCopyAggro = void(__fastcall*)(void* dst_aggro_comp, void* src_actor, uint8_t reason);
+using FnRideOnInit = void(__fastcall*)(void* ctx_out, void* rider_actor, void* vehicle_actor,
+    const uint16_t* vehicle_info_idx, uint32_t seat_idx, uint64_t arg5, uint32_t arg6);
+using FnRideOnExecute = uint32_t*(__fastcall*)(void* ctx, uint32_t* out_err);
+using FnVehicleRideOff = void(__fastcall*)(void* vehicle_comp, uint32_t* out_err, const uint32_t* rider_actor_key, uint32_t flags);
 
 // Native voiced AI dialog lookup & playback (verified in CrimsonDesert.exe v1.0.0.3999: 0x291EA80 and 0x6416C0).
 struct AiDialogEntryVec {
@@ -101,6 +112,10 @@ enum class ServerCmdKind : uint8_t {
     SummonSpouse = 1,
     JoinSpouseParty = 2,
     LeaveSpouseParty = 3,
+    EquipSpouseWeapon = 4,
+    SyncSpouseCombat = 5,
+    MountSpouseOnVehicle = 6,
+    DismountSpouseFromVehicle = 7,
 };
 
 enum class FeedbackKind : uint8_t {
@@ -108,6 +123,9 @@ enum class FeedbackKind : uint8_t {
     SummonSpouse = 1,
     AffectionBuff = 2,
     SpouseParty = 3,
+    EquipWeapon = 4,
+    SpouseCombat = 5,
+    SpouseRide = 6,
 };
 
 struct NaxServerSpouseCmd {
@@ -122,7 +140,11 @@ struct NaxServerSpouseCmd {
     uint16_t shop_360_idx = kInvalidIndex16;
     uint16_t shop_120_idx = kInvalidIndex16;
     uint16_t func_talk_360_idx = kInvalidIndex16;
-    uint16_t pad0 = 0;
+    uint16_t item_idx = kInvalidIndex16;
+    uint16_t vehicle_info_idx = kInvalidIndex16;
+    uint8_t combat_passive = 0;
+    uint8_t sync_aggro = 0;
+    uint32_t vehicle_actor_key = 0;
     uint16_t inject_keys[kMaxRomanceKeysPerCmd] = {};
 };
 
@@ -1160,6 +1182,368 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
     push_server_feedback(fb);
 }
 
+// v1.5.0: Equips a vanilla ItemInfo entry onto the player's spawned married spouse via ServerActor::vtable[+0x2A0]
+// (verified from AIFunction_CreateItemAndEquipXXX::execute at 0x2653920: struct { void* vt; uint16_t item_idx; }).
+void seh_execute_server_equip_weapon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::EquipWeapon);
+    fb.primary_key = cmd.item_idx;
+    fb.status = 4;
+
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    bool ref_acquired = false;
+
+    __try {
+        if (server_self_player && cmd.self_char_idx != kInvalidIndex16 && cmd.item_idx != kInvalidIndex16 &&
+            syms.can_equip_spouse_weapon()) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                bool married = false;
+                uint32_t npc_id = 0;
+                uint32_t spawned_key = 0;
+                if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
+                    if (!married) {
+                        fb.status = 2;
+                    } else if (spawned_key == 0) {
+                        fb.status = 3;
+                    } else {
+                        fb.actor_key = spawned_key;
+                        fb.new_count = npc_id;
+                        void** sam_slot = *syms.g_server_actor_mgr;
+                        if (sam_slot && *sam_slot) {
+                            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
+                            ref_acquired = true;
+                            if (spouse_ref[0x10] != 0) {
+                                auto* spouse_actor = *reinterpret_cast<uint8_t**>(spouse_ref + 0x08);
+                                const auto* vt = spouse_actor ? *reinterpret_cast<const uintptr_t* const*>(spouse_actor) : nullptr;
+                                const uintptr_t fn_equip_va = vt ? vt[0x2A0 / sizeof(uintptr_t)] : 0;
+                                if (spouse_actor && is_in_range(fn_equip_va, syms.code_base, syms.code_size)) {
+                                    struct CreateItemAndEquipParams {
+                                        uintptr_t vtable_dummy = 0;
+                                        uint16_t item_idx = kInvalidIndex16;
+                                        uint16_t pad[3] = {};
+                                    };
+                                    CreateItemAndEquipParams params{};
+                                    params.item_idx = cmd.item_idx;
+                                    uint32_t err = 0;
+                                    using FnCreateItemAndEquip = uint32_t*(__fastcall*)(void*, uint32_t*, const void*);
+                                    reinterpret_cast<FnCreateItemAndEquip>(fn_equip_va)(spouse_actor, &err, &params);
+                                    fb.detail = err;
+                                    fb.status = (err == 0) ? 1u : 4u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+    push_server_feedback(fb);
+}
+
+// v1.5.0: Applies Fight Together (optional CopyAggro) or Stay Out of Fights (ClearAggro) on the spawned married spouse
+// via ServerAggroActorComponent at comps + 0x90 (verified from AIFunction_ClearAggro 0x2651C30 and AIFunction_CopyAggro 0x2651CF0).
+void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseCombat);
+    fb.primary_key = cmd.combat_passive ? 1u : 0u;
+    fb.status = 4;
+
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    bool ref_acquired = false;
+
+    __try {
+        if (server_self_player && cmd.self_char_idx != kInvalidIndex16 && syms.can_control_spouse_combat()) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                bool married = false;
+                uint32_t npc_id = 0;
+                uint32_t spawned_key = 0;
+                if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
+                    if (!married) {
+                        fb.status = 2;
+                    } else if (spawned_key == 0) {
+                        fb.status = 3;
+                    } else {
+                        fb.actor_key = spawned_key;
+                        fb.new_count = npc_id;
+                        void** sam_slot = *syms.g_server_actor_mgr;
+                        if (sam_slot && *sam_slot) {
+                            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
+                            ref_acquired = true;
+                            if (spouse_ref[0x10] != 0) {
+                                const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                                const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
+                                auto* aggro_comp = spouse_comps ? *reinterpret_cast<uint8_t* const*>(spouse_comps + 0x90) : nullptr;
+                                if (aggro_comp) {
+                                    if (cmd.combat_passive != 0) {
+                                        const auto* aggro_vt = *reinterpret_cast<const uintptr_t* const*>(aggro_comp);
+                                        const uintptr_t fn_clear_vt = aggro_vt ? aggro_vt[0x140 / sizeof(uintptr_t)] : 0;
+                                        if (is_in_range(fn_clear_vt, syms.code_base, syms.code_size)) {
+                                            uint64_t zero_ctx = 0;
+                                            uint8_t reason_byte = 0x22u;
+                                            uint32_t out_dummy = 0;
+                                            using FnAggroClearVt = void(__fastcall*)(void*, uint32_t*, uint32_t, uint64_t*, uint8_t, uint8_t, uint8_t*, uint8_t);
+                                            reinterpret_cast<FnAggroClearVt>(fn_clear_vt)(
+                                                aggro_comp, &out_dummy, 0u, &zero_ctx, 1u, 1u, &reason_byte, 0u);
+                                        }
+                                        reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_a)(aggro_comp, 0x22u);
+                                        reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_b)(aggro_comp, 0x22u);
+                                        fb.status = 1;
+                                    } else {
+                                        if (cmd.sync_aggro != 0) {
+                                            reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
+                                                aggro_comp, const_cast<uint8_t*>(sp), 0x0Eu);
+                                        }
+                                        fb.status = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+    push_server_feedback(fb);
+}
+
+// v1.5.0: Mounts the player's spawned married spouse onto seat >= 1 of the player's Horse or Wyvern
+// via native RideOnContext::init (0x24432A0) + RideOnContext::execute (0x2443840).
+void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseRide);
+    fb.primary_key = 1u; // 1 = mount
+    fb.detail = 0xFFFFFFFFu;
+    fb.status = 4;
+
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    alignas(16) uint8_t vehicle_ref[0x28] = {};
+    bool spouse_ref_acquired = false;
+    bool vehicle_ref_acquired = false;
+
+    __try {
+        if (server_self_player && cmd.self_char_idx != kInvalidIndex16 &&
+            cmd.vehicle_actor_key != 0 && cmd.vehicle_info_idx != kInvalidIndex16 &&
+            syms.can_ride_together()) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                bool married = false;
+                uint32_t npc_id = 0;
+                uint32_t spawned_key = 0;
+                if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
+                    if (!married) {
+                        fb.status = 2;
+                    } else if (spawned_key == 0) {
+                        fb.status = 3;
+                    } else {
+                        fb.actor_key = spawned_key;
+                        fb.new_count = cmd.vehicle_actor_key;
+                        void** sam_slot = *syms.g_server_actor_mgr;
+                        if (sam_slot && *sam_slot) {
+                            auto fn_find = reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key);
+                            fn_find(*sam_slot, spouse_ref, spawned_key);
+                            spouse_ref_acquired = true;
+                            fn_find(*sam_slot, vehicle_ref, cmd.vehicle_actor_key);
+                            vehicle_ref_acquired = true;
+
+                            if (spouse_ref[0x10] != 0 && vehicle_ref[0x10] != 0) {
+                                auto* spouse_actor = *reinterpret_cast<uint8_t**>(spouse_ref + 0x08);
+                                auto* vehicle_actor = *reinterpret_cast<uint8_t**>(vehicle_ref + 0x08);
+                                const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
+                                const auto* veh_comps = vehicle_actor ? *reinterpret_cast<const uint8_t* const*>(vehicle_actor + 0x68) : nullptr;
+                                const auto* spouse_ride = spouse_comps ? *reinterpret_cast<const uint8_t* const*>(spouse_comps + 0x48) : nullptr;
+                                const auto* veh_ride = veh_comps ? *reinterpret_cast<const uint8_t* const*>(veh_comps + 0x48) : nullptr;
+
+                                uint32_t already_veh = 0;
+                                if (spouse_ride) {
+                                    const auto* active_info = *reinterpret_cast<const uint8_t* const*>(spouse_ride + 0x18);
+                                    if (active_info) {
+                                        already_veh = *reinterpret_cast<const uint32_t*>(active_info + 0x10);
+                                    }
+                                }
+                                if (already_veh == cmd.vehicle_actor_key) {
+                                    fb.detail = 0;
+                                    fb.status = 1;
+                                } else if (already_veh == 0 && veh_ride && veh_ride[0xEB] != 0) {
+                                    InfoMgrView vview{};
+                                    uint32_t seat_count = 0;
+                                    if (seh_get_info_mgr_view(syms.g_vehicle_info_mgr, vview) && cmd.vehicle_info_idx < vview.count) {
+                                        uint32_t vkey = 0;
+                                        const uint8_t* vnm = nullptr;
+                                        uint8_t* vinfo = nullptr;
+                                        if (seh_read_info_entry(vview, cmd.vehicle_info_idx, vkey, vnm, vinfo) && vinfo) {
+                                            seat_count = *reinterpret_cast<const uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset);
+                                        }
+                                    }
+                                    const uint32_t max_seat = std::min<uint32_t>(seat_count, kMaxSaneVehicleSeats);
+                                    auto fn_init = reinterpret_cast<FnRideOnInit>(syms.fn_ride_on_init);
+                                    auto fn_exec = reinterpret_cast<FnRideOnExecute>(syms.fn_ride_on_execute);
+                                    const uint16_t veh_idx = cmd.vehicle_info_idx;
+                                    uint32_t last_err = 0xFFFFFFFFu;
+                                    for (uint32_t seat = 1u; seat < max_seat; ++seat) {
+                                        const uint32_t occupant = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + seat * 4u);
+                                        if (occupant != 0) {
+                                            continue;
+                                        }
+                                        alignas(16) uint8_t ride_ctx[0x100] = {};
+                                        fn_init(ride_ctx, spouse_actor, vehicle_actor, &veh_idx, seat, 0ull, 0u);
+                                        uint32_t err = 0;
+                                        fn_exec(ride_ctx, &err);
+                                        last_err = err;
+                                        if (err == 0) {
+                                            fb.detail = seat;
+                                            fb.status = 1;
+                                            break;
+                                        }
+                                    }
+                                    if (fb.status != 1) {
+                                        fb.detail = last_err;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (vehicle_ref_acquired) {
+        seh_release_actor_ref(syms, vehicle_ref);
+    }
+    if (spouse_ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+    push_server_feedback(fb);
+}
+
+// v1.5.0: Dismounts the player's spawned married spouse from her current vehicle via ServerVehicleActorComponent::rideOff
+// (0x256B360) with fallback to ServerActor::vtable[+0x2A8] (AIFunction_ForceRideOff).
+void seh_execute_server_dismount_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseRide);
+    fb.primary_key = 0u; // 0 = dismount
+    fb.detail = 0xFFFFFFFFu;
+    fb.status = 4;
+
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    alignas(16) uint8_t vehicle_ref[0x28] = {};
+    bool spouse_ref_acquired = false;
+    bool vehicle_ref_acquired = false;
+
+    __try {
+        if (server_self_player && cmd.self_char_idx != kInvalidIndex16 && syms.can_ride_together()) {
+            const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+            const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
+            if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                bool married = false;
+                uint32_t npc_id = 0;
+                uint32_t spawned_key = 0;
+                if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
+                    if (!married) {
+                        fb.status = 2;
+                    } else if (spawned_key == 0) {
+                        fb.status = 3;
+                    } else {
+                        fb.actor_key = spawned_key;
+                        void** sam_slot = *syms.g_server_actor_mgr;
+                        if (sam_slot && *sam_slot) {
+                            auto fn_find = reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key);
+                            fn_find(*sam_slot, spouse_ref, spawned_key);
+                            spouse_ref_acquired = true;
+                            if (spouse_ref[0x10] != 0) {
+                                auto* spouse_actor = *reinterpret_cast<uint8_t**>(spouse_ref + 0x08);
+                                const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
+                                const auto* spouse_ride = spouse_comps ? *reinterpret_cast<const uint8_t* const*>(spouse_comps + 0x48) : nullptr;
+                                uint32_t veh_key = cmd.vehicle_actor_key;
+                                if (spouse_ride) {
+                                    const auto* active_info = *reinterpret_cast<const uint8_t* const*>(spouse_ride + 0x18);
+                                    if (active_info) {
+                                        const uint32_t active_veh = *reinterpret_cast<const uint32_t*>(active_info + 0x10);
+                                        if (active_veh != 0) {
+                                            veh_key = active_veh;
+                                        }
+                                    }
+                                }
+                                fb.new_count = veh_key;
+                                bool dismounted = false;
+                                uint32_t err = 0;
+                                if (veh_key != 0) {
+                                    fn_find(*sam_slot, vehicle_ref, veh_key);
+                                    vehicle_ref_acquired = true;
+                                    if (vehicle_ref[0x10] != 0) {
+                                        const auto* veh_actor = *reinterpret_cast<const uint8_t* const*>(vehicle_ref + 0x08);
+                                        const auto* veh_comps = veh_actor ? *reinterpret_cast<const uint8_t* const*>(veh_actor + 0x68) : nullptr;
+                                        auto* veh_ride = veh_comps ? *reinterpret_cast<uint8_t* const*>(veh_comps + 0x48) : nullptr;
+                                        if (veh_ride) {
+                                            reinterpret_cast<FnVehicleRideOff>(syms.fn_vehicle_ride_off)(
+                                                veh_ride, &err, &spawned_key, 0u);
+                                            dismounted = (err == 0);
+                                        }
+                                    }
+                                }
+                                if (!dismounted && spouse_actor && spouse_ride && spouse_ride[0xEB] != 0) {
+                                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(spouse_actor);
+                                    const uintptr_t fn_force_off = vt ? vt[0x2A8 / sizeof(uintptr_t)] : 0;
+                                    if (is_in_range(fn_force_off, syms.code_base, syms.code_size)) {
+                                        uint64_t dummy_node = 0;
+                                        err = 0;
+                                        using FnForceRideOff = uint32_t*(__fastcall*)(void*, uint32_t*, const void*);
+                                        reinterpret_cast<FnForceRideOff>(fn_force_off)(spouse_actor, &err, &dummy_node);
+                                        dismounted = (err == 0);
+                                    }
+                                }
+                                fb.detail = err;
+                                fb.status = dismounted ? 1u : 4u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (vehicle_ref_acquired) {
+        seh_release_actor_ref(syms, vehicle_ref);
+    }
+    if (spouse_ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+    push_server_feedback(fb);
+}
+
 void seh_execute_server_dynamic_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
@@ -1489,6 +1873,14 @@ uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out
             seh_execute_server_party_cmd(g_server_syms, server_self_player, cmd, true);
         } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::LeaveSpouseParty)) {
             seh_execute_server_party_cmd(g_server_syms, server_self_player, cmd, false);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::EquipSpouseWeapon)) {
+            seh_execute_server_equip_weapon_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat)) {
+            seh_execute_server_combat_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::MountSpouseOnVehicle)) {
+            seh_execute_server_mount_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::DismountSpouseFromVehicle)) {
+            seh_execute_server_dismount_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
             seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
         }
@@ -1835,14 +2227,83 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 15. Optional v1.5.0 ItemInfoManager (g_item_info_mgr 0x70A70B0) via AIFunction_CreateItemAndEquipXXX (0x2653901).
+    if (find_unique_pat("g_item_info_mgr",
+            "66 89 43 08 B0 01 48 83 C4 20 5B C3 32 C0 48 83 C4 20 5B C3 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 40 53 48 83 EC 20 49 8B 40 70 4C 8B D1 4D 8B C2 48 8B DA 48 8B 08 48 8B 01 FF 90 A0 02 00 00",
+            hit) && hit >= 0x84) {
+        uintptr_t item_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit - 0x84, code_va + hit - 0x84, kMovRcxRip, 3, 3, 7, item_mgr) &&
+            is_in_module(item_mgr, module_base, image_size)) {
+            syms_.g_item_info_mgr = reinterpret_cast<void**>(item_mgr);
+        }
+    }
+
+    // 16. Optional v1.5.0 ClearAggro helpers (fn_clear_aggro_a 0x2561220, fn_clear_aggro_b 0x2561A40).
+    if (find_unique_pat("fn_clear_aggro",
+            "48 8B 43 68 48 8B 88 90 00 00 00 48 8B 01 FF 90 40 01 00 00 48 8B 4B 68 B2 22 48 8B 89 90 00 00 00 E8 ?? ?? ?? ?? 48 8B 4B 68 B2 22 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??",
+            hit) && hit + 0x38 <= code_sec.size) {
+        uintptr_t fn_a = 0;
+        uintptr_t fn_b = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x21, code_va + hit + 0x21, kCallOp, 1, 1, 5, fn_a) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x33, code_va + hit + 0x33, kCallOp, 1, 1, 5, fn_b) &&
+            is_in_range(fn_a, code_va, code_sec.size) &&
+            is_in_range(fn_b, code_va, code_sec.size)) {
+            syms_.fn_clear_aggro_a = fn_a;
+            syms_.fn_clear_aggro_b = fn_b;
+        }
+    }
+
+    // 17. Optional v1.5.0 CopyAggro helper (fn_copy_aggro 0x2560A70).
+    if (find_unique_pat("fn_copy_aggro",
+            "48 8B 07 48 8B 48 08 48 8B 49 68 41 B0 0E 48 8B 54 24 28 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??",
+            hit) && hit + 0x1F <= code_sec.size) {
+        uintptr_t fn_copy = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_copy) &&
+            is_in_range(fn_copy, code_va, code_sec.size)) {
+            syms_.fn_copy_aggro = fn_copy;
+        }
+    }
+
+    // 18. Optional v1.5.0 VehicleInfoManager + RideOnContext init/execute (0x70A70C8, 0x24432A0, 0x2443840).
+    if (find_unique_pat("fn_ride_on",
+            "41 0F B7 14 24 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 8B A9 98 00 00 00 8B F3 85 ED 74 46",
+            hit) && hit + 0x65 <= code_sec.size) {
+        uintptr_t veh_mgr = 0;
+        uintptr_t fn_init = 0;
+        uintptr_t fn_exec = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kMovRcxRip, 3, 3, 7, veh_mgr) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x4E, code_va + hit + 0x4E, kCallOp, 1, 1, 5, fn_init) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x60, code_va + hit + 0x60, kCallOp, 1, 1, 5, fn_exec) &&
+            is_in_module(veh_mgr, module_base, image_size) &&
+            is_in_range(fn_init, code_va, code_sec.size) &&
+            is_in_range(fn_exec, code_va, code_sec.size)) {
+            syms_.g_vehicle_info_mgr = reinterpret_cast<void**>(veh_mgr);
+            syms_.fn_ride_on_init = fn_init;
+            syms_.fn_ride_on_execute = fn_exec;
+        }
+    }
+
+    // 19. Optional v1.5.0 ServerVehicleActorComponent::rideOff (0x256B360 via loop anchor 0x256B3F7).
+    if (find_unique_pat("fn_vehicle_ride_off",
+            "40 32 F6 8B 0B 0F 1F 40 00 44 0F B6 FE 43 8B 44 BE 48 3B C1 74 74 40 FE C6 40 80 FE 10 7C EA",
+            hit) && hit >= 0x97) {
+        static constexpr uint8_t kRideOffPrologue[5] = {0x44, 0x89, 0x4C, 0x24, 0x20};
+        if (std::memcmp(code_bytes + hit - 0x97, kRideOffPrologue, sizeof(kRideOffPrologue)) == 0) {
+            syms_.fn_vehicle_ride_off = code_va + hit - 0x97;
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
         syms_.can_summon_spouse() ? 1 : 0,
         syms_.can_apply_affection_buff() ? 1 : 0,
         syms_.can_play_native_voice_barks() ? 1 : 0,
+        syms_.can_equip_spouse_weapon() ? 1 : 0,
+        syms_.can_control_spouse_combat() ? 1 : 0,
+        syms_.can_ride_together() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -1888,6 +2349,18 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     last_summon_ms_ = 0;
     last_follow_toggle_ms_ = 0;
     spouse_following_ = false;
+    cached_weapon_item_key_ = 0;
+    cached_weapon_item_idx_ = kInvalidIndex16;
+    last_equipped_actor_key_ = 0;
+    last_equipped_item_idx_ = kInvalidIndex16;
+    failed_auto_equip_actor_key_ = 0;
+    failed_auto_equip_item_idx_ = kInvalidIndex16;
+    failed_auto_mount_spouse_key_ = 0;
+    failed_auto_mount_vehicle_key_ = 0;
+    last_weapon_equip_ms_ = 0;
+    last_combat_sync_ms_ = 0;
+    last_ride_cmd_ms_ = 0;
+    spouse_mounted_vehicle_key_ = 0;
     g_last_affection_buff_ms.store(0, std::memory_order_relaxed);
 }
 
@@ -2278,7 +2751,317 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
         out_summary.skipped_capacity_count,
         out_summary.restored_count,
         out_summary.total_marriageable_job_npcs);
+    reconcile_vehicle_seats(cfg, allow_pointer_restore);
     return true;
+}
+
+namespace {
+
+bool seh_read_vehicle_seat_array(const uint8_t* vinfo, uint8_t*& out_ptr, uint32_t& out_count, uint32_t& out_cap) noexcept {
+    out_ptr = nullptr;
+    out_count = 0;
+    out_cap = 0;
+    __try {
+        if (!vinfo) return false;
+        out_ptr = *reinterpret_cast<uint8_t* const*>(vinfo + kVehicleInfoSeatsPtrOffset);
+        out_count = *reinterpret_cast<const uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset);
+        out_cap = *reinterpret_cast<const uint32_t*>(vinfo + kVehicleInfoSeatsCapOffset);
+        if (out_count > kMaxSaneVehicleSeats || out_cap > 64u || (out_count > 0 && !out_ptr)) {
+            return false;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_apply_vehicle_seat_array(uint8_t* vinfo, uint8_t* new_ptr, uint32_t new_count, uint32_t new_cap) noexcept {
+    __try {
+        if (!vinfo || !new_ptr || new_count == 0 || new_cap < new_count) return false;
+        *reinterpret_cast<uint8_t**>(vinfo + kVehicleInfoSeatsPtrOffset) = new_ptr;
+        *reinterpret_cast<uint32_t*>(vinfo + kVehicleInfoSeatsCapOffset) = new_cap;
+        MemoryBarrier();
+        *reinterpret_cast<uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset) = new_count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_set_vehicle_seat_count_inplace(uint8_t* vinfo, uint32_t new_count) noexcept {
+    __try {
+        if (!vinfo) return false;
+        MemoryBarrier();
+        *reinterpret_cast<uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset) = new_count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_restore_vehicle_seat_array(uint8_t* vinfo, uint8_t* orig_ptr, uint32_t orig_count, uint32_t orig_cap) noexcept {
+    __try {
+        if (!vinfo) return false;
+        *reinterpret_cast<uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset) = orig_count;
+        MemoryBarrier();
+        *reinterpret_cast<uint8_t**>(vinfo + kVehicleInfoSeatsPtrOffset) = orig_ptr;
+        *reinterpret_cast<uint32_t*>(vinfo + kVehicleInfoSeatsCapOffset) = orig_cap;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_copy_vehicle_seat_bytes(const uint8_t* src_ptr, uint8_t* dst_buf) noexcept {
+    __try {
+        if (!src_ptr || !dst_buf) return false;
+        std::memcpy(dst_buf, src_ptr, kVehicleSeatStride);
+        std::memcpy(dst_buf + kVehicleSeatStride, src_ptr, kVehicleSeatStride);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const uint8_t* seh_read_misc_comp_ptr(const void* self_comps) noexcept {
+    __try {
+        if (!self_comps) return nullptr;
+        return *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(self_comps) + 0x168);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool seh_read_actor_riding_vehicle(const uint8_t* actor, uint32_t& out_veh_key) noexcept {
+    out_veh_key = 0;
+    __try {
+        if (!actor) return false;
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        const auto* ride_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x48) : nullptr;
+        const auto* active_info = ride_comp ? *reinterpret_cast<const uint8_t* const*>(ride_comp + 0x18) : nullptr;
+        if (active_info) {
+            out_veh_key = *reinterpret_cast<const uint32_t*>(active_info + 0x10);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_veh_key = 0;
+        return false;
+    }
+}
+
+bool seh_read_vehicle_actor_keys(const uint8_t* vehicle_actor, uint16_t& out_direct_idx, uint32_t& out_char_key) noexcept {
+    out_direct_idx = kInvalidIndex16;
+    out_char_key = 0;
+    __try {
+        if (!vehicle_actor) return false;
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(vehicle_actor + 0x68);
+        const auto* comp98 = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x98) : nullptr;
+        if (comp98) {
+            const uint16_t idx = *reinterpret_cast<const uint16_t*>(comp98 + 0x50);
+            if (idx != kInvalidIndex16) {
+                out_direct_idx = idx;
+            }
+        }
+        const auto* cinfo = *reinterpret_cast<const uint8_t* const*>(vehicle_actor + 0x88);
+        if (cinfo) {
+            out_char_key = *reinterpret_cast<const uint32_t*>(cinfo + 0x00);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_direct_idx = kInvalidIndex16;
+        out_char_key = 0;
+        return false;
+    }
+}
+
+const uint8_t* seh_find_client_actor_by_key(uint8_t* const* actors, uint32_t actor_cnt, uint32_t actor_key) noexcept {
+    if (!actors || actor_key == 0) return nullptr;
+    __try {
+        for (uint32_t i = 0; i < actor_cnt; ++i) {
+            const uint8_t* actor = actors[i];
+            if (!actor) continue;
+            if (*reinterpret_cast<const uint32_t*>(actor + 0x60) == actor_key) {
+                return actor;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+
+} // namespace
+
+void SpouseJobsBridge::reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool allow_pointer_restore) {
+    if (!syms_.g_vehicle_info_mgr) {
+        return;
+    }
+    InfoMgrView vview{};
+    if (!seh_get_info_mgr_view(syms_.g_vehicle_info_mgr, vview)) {
+        return;
+    }
+
+    const bool want_seats = cfg.enabled && cfg.enable_ride_together;
+    const uint32_t limit = std::min<uint32_t>(vview.count, 0xFFFEu);
+    size_t augmented_count = 0;
+    size_t restored_count = 0;
+
+    for (uint32_t i = 0; i < limit; ++i) {
+        uint32_t vkey = 0;
+        const uint8_t* vnm = nullptr;
+        uint8_t* vinfo = nullptr;
+        if (!seh_read_info_entry(vview, i, vkey, vnm, vinfo) || !vinfo) {
+            continue;
+        }
+        if (vkey != 0) {
+            vehicle_idx_by_key_[vkey] = static_cast<uint16_t>(i);
+        }
+
+        const uint16_t vidx = static_cast<uint16_t>(i);
+        auto it = patched_vehicle_seats_.find(vidx);
+        if (it == patched_vehicle_seats_.end()) {
+            uint8_t* orig_ptr = nullptr;
+            uint32_t orig_cnt = 0;
+            uint32_t orig_cap = 0;
+            if (!seh_read_vehicle_seat_array(vinfo, orig_ptr, orig_cnt, orig_cap)) {
+                continue;
+            }
+            if (orig_cnt != 1u || !orig_ptr) {
+                continue;
+            }
+            PatchedVehicleSeatEntry e{};
+            e.vehicle_idx = vidx;
+            e.vehicle_info_ptr = vinfo;
+            e.orig_ptr = orig_ptr;
+            e.orig_count = orig_cnt;
+            e.orig_cap = orig_cap;
+            it = patched_vehicle_seats_.emplace(vidx, e).first;
+        }
+
+        auto& entry = it->second;
+        if (!want_seats) {
+            if (entry.is_patched) {
+                if (seh_set_vehicle_seat_count_inplace(entry.vehicle_info_ptr, entry.orig_count)) {
+                    entry.is_patched = false;
+                    ++restored_count;
+                }
+            }
+            if (allow_pointer_restore && entry.uses_foreign_buffer) {
+                if (seh_restore_vehicle_seat_array(entry.vehicle_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
+                    entry.uses_foreign_buffer = false;
+                }
+            }
+            continue;
+        }
+
+        if (entry.is_patched) {
+            ++augmented_count;
+            continue;
+        }
+
+        if (entry.active_ptr != nullptr && entry.active_cap >= 2u && entry.uses_foreign_buffer) {
+            if (seh_set_vehicle_seat_count_inplace(entry.vehicle_info_ptr, 2u)) {
+                entry.is_patched = true;
+                ++augmented_count;
+            }
+            continue;
+        }
+
+        uint8_t* raw_ptr = entry.active_ptr;
+        uint32_t raw_cap = entry.active_cap;
+        if (!raw_ptr || raw_cap < 2u) {
+            auto owned = std::make_unique<uint8_t[]>(kVehicleSeatStride * 2u);
+            if (!seh_copy_vehicle_seat_bytes(entry.orig_ptr, owned.get())) {
+                continue;
+            }
+            raw_ptr = owned.get();
+            raw_cap = 2u;
+            retired_vehicle_seat_buffers_.push_back(std::move(owned));
+        } else {
+            if (!seh_copy_vehicle_seat_bytes(entry.orig_ptr, raw_ptr)) {
+                continue;
+            }
+        }
+
+        if (seh_apply_vehicle_seat_array(entry.vehicle_info_ptr, raw_ptr, 2u, raw_cap)) {
+            entry.active_ptr = raw_ptr;
+            entry.active_cap = raw_cap;
+            entry.uses_foreign_buffer = true;
+            entry.is_patched = true;
+            ++augmented_count;
+        }
+    }
+
+    if (augmented_count > 0 || restored_count > 0) {
+        nax::Logger::instance().info(
+            "Reconciled VehicleInfo passenger seats (EnableRideTogether=%d quiesced=%d): augmented=%zu restored=%zu tracked=%zu.",
+            want_seats ? 1 : 0, allow_pointer_restore ? 1 : 0, augmented_count, restored_count, patched_vehicle_seats_.size());
+    }
+}
+
+void SpouseJobsBridge::restore_all_vehicle_seats_quiesced() noexcept {
+    size_t restored = 0;
+    for (auto& kv : patched_vehicle_seats_) {
+        auto& entry = kv.second;
+        if (entry.is_patched || entry.uses_foreign_buffer) {
+            if (seh_restore_vehicle_seat_array(entry.vehicle_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
+                entry.is_patched = false;
+                entry.uses_foreign_buffer = false;
+                ++restored;
+            }
+        }
+    }
+    if (restored > 0) {
+        nax::Logger::instance().info("Quiesced world exit: restored %zu VehicleInfo seat tables to original engine pointers.", restored);
+    }
+}
+
+uint16_t SpouseJobsBridge::resolve_item_idx_by_key(uint32_t item_key) {
+    if (item_key == 0 || !syms_.g_item_info_mgr) {
+        return kInvalidIndex16;
+    }
+    if (cached_weapon_item_key_ == item_key) {
+        return cached_weapon_item_idx_;
+    }
+    InfoMgrView iview{};
+    if (!seh_get_info_mgr_view(syms_.g_item_info_mgr, iview)) {
+        return kInvalidIndex16;
+    }
+    const uint32_t limit = std::min<uint32_t>(iview.count, 0xFFFEu);
+    for (uint32_t i = 0; i < limit; ++i) {
+        uint32_t key = 0;
+        const uint8_t* nm = nullptr;
+        uint8_t* ptr = nullptr;
+        if (seh_read_info_entry(iview, i, key, nm, ptr) && key == item_key) {
+            cached_weapon_item_key_ = item_key;
+            cached_weapon_item_idx_ = static_cast<uint16_t>(i);
+            return cached_weapon_item_idx_;
+        }
+    }
+    // Cache negative lookups too so nonexistent keys do not rescan ItemInfoManager every tick.
+    cached_weapon_item_key_ = item_key;
+    cached_weapon_item_idx_ = kInvalidIndex16;
+    return kInvalidIndex16;
+}
+
+uint16_t SpouseJobsBridge::resolve_vehicle_idx_for_actor(const uint8_t* vehicle_actor) const noexcept {
+    if (!vehicle_actor) {
+        return kInvalidIndex16;
+    }
+    uint16_t direct_idx = kInvalidIndex16;
+    uint32_t char_key = 0;
+    if (!seh_read_vehicle_actor_keys(vehicle_actor, direct_idx, char_key)) {
+        return kInvalidIndex16;
+    }
+    if (direct_idx != kInvalidIndex16) {
+        return direct_idx;
+    }
+    if (char_key != 0) {
+        const auto it = vehicle_idx_by_key_.find(char_key);
+        if (it != vehicle_idx_by_key_.end()) {
+            return it->second;
+        }
+    }
+    return kInvalidIndex16;
 }
 
 void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
@@ -2297,6 +3080,7 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
     if (restored > 0) {
         nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo interaction tables to original engine pointers.", restored);
     }
+    restore_all_vehicle_seats_quiesced();
 }
 
 bool SpouseJobsBridge::init_server_handler_once() noexcept {
@@ -2548,6 +3332,354 @@ bool SpouseJobsBridge::request_toggle_spouse_follow(uint64_t now_ms) {
         want_join ? "JoinSpouseParty (follow + combat)" : "LeaveSpouseParty (dismiss)",
         static_cast<unsigned>(ps.self_char_idx));
     return true;
+}
+
+bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, uint64_t now_ms, bool force) {
+    if (!syms_.can_equip_spouse_weapon() || cfg.spouse_weapon_item_key == 0) {
+        return false;
+    }
+    if (!force && last_weapon_equip_ms_ != 0 && now_ms >= last_weapon_equip_ms_ && (now_ms - last_weapon_equip_ms_) < 2000u) {
+        return false;
+    }
+    const uint16_t item_idx = resolve_item_idx_by_key(cfg.spouse_weapon_item_key);
+    if (item_idx == kInvalidIndex16) {
+        if (force) {
+            nax::Logger::instance().warn("EquipSpouseWeapon: ItemKey %u was not found in ItemInfoManager.", cfg.spouse_weapon_item_key);
+        }
+        return false;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::EquipSpouseWeapon);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.item_idx = item_idx;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_weapon_equip_ms_ = now_ms;
+    return true;
+}
+
+bool SpouseJobsBridge::request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!syms_.can_control_spouse_combat()) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.combat_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive) ? 1u : 0u;
+    cmd.sync_aggro = cfg.sync_player_aggro_in_fight_mode ? 1u : 0u;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_combat_sync_ms_ = now_ms;
+    return true;
+}
+
+bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
+    if (!syms_.can_ride_together()) {
+        nax::Logger::instance().warn("ToggleSpouseRide unavailable: required vehicle/ride symbols did not resolve.");
+        return false;
+    }
+    if (last_ride_cmd_ms_ != 0 && now_ms >= last_ride_cmd_ms_ && (now_ms - last_ride_cmd_ms_) < 1500u) {
+        return false;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    uint32_t player_veh_key = 0;
+    seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    seh_get_actor_container(ps.actor_mgr, actors, actor_cnt);
+
+    // Always refresh the live spouse actor's riding vehicle key before deciding mount vs dismount.
+    uint32_t live_spouse_veh_key = 0;
+    const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+    if (misc_comp) {
+        bool married = false;
+        uint32_t npc_id = 0;
+        uint32_t spouse_actor_key = 0;
+        if (seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+                misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) &&
+            married && spouse_actor_key != 0) {
+            const uint8_t* spouse_client = seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key);
+            if (spouse_client) {
+                seh_read_actor_riding_vehicle(spouse_client, live_spouse_veh_key);
+            }
+        }
+    }
+    spouse_mounted_vehicle_key_ = live_spouse_veh_key;
+
+    // Determine whether to dismount (spouse currently mounted) or mount (player mounted and spouse not mounted).
+    const bool want_dismount = (live_spouse_veh_key != 0 || player_veh_key == 0);
+    if (want_dismount && live_spouse_veh_key == 0) {
+        nax::Logger::instance().info("ToggleSpouseRide: neither player nor spouse is currently mounted.");
+        return false;
+    }
+    uint16_t veh_info_idx = kInvalidIndex16;
+    if (!want_dismount) {
+        const uint8_t* veh_actor = seh_find_client_actor_by_key(actors, actor_cnt, player_veh_key);
+        veh_info_idx = resolve_vehicle_idx_for_actor(veh_actor);
+        if (veh_info_idx == kInvalidIndex16) {
+            nax::Logger::instance().warn("ToggleSpouseRide: could not resolve VehicleInfo index for mount actor=0x%X.", player_veh_key);
+            return false;
+        }
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.cmd_kind = static_cast<uint8_t>(want_dismount ? ServerCmdKind::DismountSpouseFromVehicle : ServerCmdKind::MountSpouseOnVehicle);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.vehicle_actor_key = want_dismount ? spouse_mounted_vehicle_key_ : player_veh_key;
+    cmd.vehicle_info_idx = veh_info_idx;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_ride_cmd_ms_ = now_ms;
+    nax::Logger::instance().info("ToggleSpouseRide: dispatched %s (vehicle=0x%X vehIdx=%u).",
+        want_dismount ? "DismountSpouseFromVehicle" : "MountSpouseOnVehicle",
+        cmd.vehicle_actor_key, static_cast<unsigned>(veh_info_idx));
+    return true;
+}
+
+void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !catalog_built_) {
+        return;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return;
+    }
+    const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+    if (!misc_comp) {
+        return;
+    }
+    bool married = false;
+    uint32_t npc_id = 0;
+    uint32_t spouse_actor_key = 0;
+    if (!seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+            misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) || !married || spouse_actor_key == 0) {
+        spouse_mounted_vehicle_key_ = 0;
+        return;
+    }
+
+    // 1. Auto-equip configured combat weapon when spouse spawns in Fight mode.
+    if (cfg.enable_spouse_combat && cfg.auto_equip_weapon && cfg.spouse_weapon_item_key != 0 &&
+        cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.can_equip_spouse_weapon()) {
+        const uint16_t desired_idx = resolve_item_idx_by_key(cfg.spouse_weapon_item_key);
+        const bool already_failed = (failed_auto_equip_actor_key_ == spouse_actor_key &&
+            failed_auto_equip_item_idx_ == desired_idx);
+        if (desired_idx != kInvalidIndex16 && !already_failed &&
+            (last_equipped_actor_key_ != spouse_actor_key || last_equipped_item_idx_ != desired_idx)) {
+            request_equip_spouse_weapon(cfg, now_ms, false);
+        }
+    }
+
+    // 2. Periodic combat mode sync (Passive clears aggro; Fight optionally mirrors player aggro while following).
+    if (cfg.enable_spouse_combat && syms_.can_control_spouse_combat()) {
+        const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
+        const bool want_sync = is_passive || (spouse_following_ && cfg.sync_player_aggro_in_fight_mode);
+        const uint64_t interval_ms = is_passive ? 1500u : 2000u;
+        if (want_sync && (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
+            request_sync_spouse_combat(cfg, now_ms);
+        }
+    }
+
+    // 3. Track live spouse mount state whenever EnableRideTogether is on, and auto-mount/dismount if AutoRideWithPlayer=1.
+    if (cfg.enable_ride_together && syms_.can_ride_together()) {
+        uint8_t* const* actors = nullptr;
+        uint32_t actor_cnt = 0;
+        if (!seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+            return;
+        }
+        uint32_t player_veh_key = 0;
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+
+        uint32_t spouse_veh_key = 0;
+        const uint8_t* spouse_client = seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key);
+        if (spouse_client) {
+            seh_read_actor_riding_vehicle(spouse_client, spouse_veh_key);
+            spouse_mounted_vehicle_key_ = spouse_veh_key;
+        }
+        if (player_veh_key != failed_auto_mount_vehicle_key_) {
+            failed_auto_mount_spouse_key_ = 0;
+            failed_auto_mount_vehicle_key_ = 0;
+        }
+        if (!cfg.auto_ride_with_player) {
+            return;
+        }
+
+        const bool ride_cooldown_ok = (last_ride_cmd_ms_ == 0 ||
+            (now_ms >= last_ride_cmd_ms_ && (now_ms - last_ride_cmd_ms_) >= 2500u));
+        if (!ride_cooldown_ok) {
+            return;
+        }
+
+        const bool mount_already_failed = (failed_auto_mount_spouse_key_ == spouse_actor_key &&
+            failed_auto_mount_vehicle_key_ == player_veh_key);
+        if (player_veh_key != 0 && spouse_following_ && spouse_veh_key != player_veh_key && !mount_already_failed) {
+            const uint8_t* veh_actor = seh_find_client_actor_by_key(actors, actor_cnt, player_veh_key);
+            const uint16_t veh_idx = resolve_vehicle_idx_for_actor(veh_actor);
+            if (veh_idx != kInvalidIndex16 && init_server_handler_once()) {
+                const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+                const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+                auto& slot = g_server_cmd_slots[slot_idx];
+                const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+                bool slot_free = (existing_seq == 0);
+                if (!slot_free) {
+                    const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+                    if (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= kServerCmdSlotTimeoutMs) {
+                        slot.ready_seq.store(0, std::memory_order_release);
+                        slot_free = true;
+                    }
+                }
+                if (slot_free) {
+                    NaxServerSpouseCmd cmd{};
+                    cmd.seq = seq;
+                    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::MountSpouseOnVehicle);
+                    cmd.self_char_idx = ps.self_char_idx;
+                    cmd.vehicle_actor_key = player_veh_key;
+                    cmd.vehicle_info_idx = veh_idx;
+                    slot.data = cmd;
+                    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+                    slot.ready_seq.store(seq, std::memory_order_release);
+                    NaxServerSpouseWireToken tok{};
+                    tok.seq = seq;
+                    tok.slot_idx = slot_idx;
+                    if (seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+                        last_ride_cmd_ms_ = now_ms;
+                    } else {
+                        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+                        slot.ready_seq.store(0, std::memory_order_release);
+                    }
+                }
+            }
+        } else if (player_veh_key == 0 && spouse_veh_key != 0) {
+            if (init_server_handler_once()) {
+                const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+                const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+                auto& slot = g_server_cmd_slots[slot_idx];
+                const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+                bool slot_free = (existing_seq == 0);
+                if (!slot_free) {
+                    const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+                    if (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= kServerCmdSlotTimeoutMs) {
+                        slot.ready_seq.store(0, std::memory_order_release);
+                        slot_free = true;
+                    }
+                }
+                if (slot_free) {
+                    NaxServerSpouseCmd cmd{};
+                    cmd.seq = seq;
+                    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::DismountSpouseFromVehicle);
+                    cmd.self_char_idx = ps.self_char_idx;
+                    cmd.vehicle_actor_key = spouse_veh_key;
+                    slot.data = cmd;
+                    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+                    slot.ready_seq.store(seq, std::memory_order_release);
+                    NaxServerSpouseWireToken tok{};
+                    tok.seq = seq;
+                    tok.slot_idx = slot_idx;
+                    if (seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+                        last_ride_cmd_ms_ = now_ms;
+                    } else {
+                        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+                        slot.ready_seq.store(0, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
 }
 
 bool SpouseJobsBridge::dispatch_server_dynamic_append(uint32_t self_actor_key, uint32_t self_session_id,
@@ -2813,6 +3945,61 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().warn(
                     "AffectionBuff: failed to apply skillIdx=%u (err=0x%X) after interactionKey=%u.",
                     static_cast<unsigned>(fb.primary_key), fb.new_count, fb.detail);
+            }
+            continue;
+        }
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::EquipWeapon)) {
+            if (fb.status == 1) {
+                last_equipped_actor_key_ = fb.actor_key;
+                last_equipped_item_idx_ = fb.primary_key;
+                failed_auto_equip_actor_key_ = 0;
+                failed_auto_equip_item_idx_ = kInvalidIndex16;
+                nax::Logger::instance().info(
+                    "EquipSpouseWeapon: equipped itemIdx=%u onto married spouse actor=0x%X (npcId=%u).",
+                    static_cast<unsigned>(fb.primary_key), fb.actor_key, fb.new_count);
+            } else if (fb.status == 2) {
+                nax::Logger::instance().info("EquipSpouseWeapon: no active married spouse found.");
+            } else if (fb.status == 3) {
+                nax::Logger::instance().info("EquipSpouseWeapon: married spouse is not currently spawned.");
+            } else {
+                failed_auto_equip_actor_key_ = fb.actor_key;
+                failed_auto_equip_item_idx_ = fb.primary_key;
+                nax::Logger::instance().warn("EquipSpouseWeapon: failed on server shard (itemIdx=%u err=0x%X); auto-retry suppressed until item/actor changes.",
+                    static_cast<unsigned>(fb.primary_key), fb.detail);
+            }
+            continue;
+        }
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseCombat)) {
+            if (fb.status == 4) {
+                nax::Logger::instance().warn("SpouseCombat: sync failed on server shard (passive=%u).",
+                    static_cast<unsigned>(fb.primary_key));
+            }
+            continue;
+        }
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseRide)) {
+            const bool is_mount = (fb.primary_key != 0);
+            if (fb.status == 1) {
+                spouse_mounted_vehicle_key_ = is_mount ? fb.new_count : 0u;
+                failed_auto_mount_spouse_key_ = 0;
+                failed_auto_mount_vehicle_key_ = 0;
+                nax::Logger::instance().info(
+                    "SpouseRide: %s married spouse actor=0x%X (vehicle=0x%X seat/err=%u).",
+                    is_mount ? "mounted" : "dismounted", fb.actor_key, fb.new_count, fb.detail);
+            } else if (fb.status == 2 || fb.status == 3) {
+                spouse_mounted_vehicle_key_ = 0u;
+            } else if (fb.status == 4) {
+                if (is_mount) {
+                    failed_auto_mount_spouse_key_ = fb.actor_key;
+                    failed_auto_mount_vehicle_key_ = fb.new_count;
+                } else {
+                    spouse_mounted_vehicle_key_ = 0u;
+                }
+                nax::Logger::instance().warn(
+                    "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X).",
+                    is_mount ? "mount" : "dismount", fb.new_count, fb.detail);
             }
             continue;
         }

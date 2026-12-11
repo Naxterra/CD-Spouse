@@ -5,6 +5,11 @@
 
 namespace nax::sj {
 
+enum class SpouseCombatMode : uint8_t {
+    Fight = 0,
+    Passive = 1,
+};
+
 struct SpouseJobsConfig {
     bool enabled = true;
     bool preserve_witches = true;
@@ -27,11 +32,26 @@ struct SpouseJobsConfig {
     uint32_t banter_subtitle_duration_seconds = 6u;
     uint32_t banter_subtitle_opacity = 225u;
     uint32_t banter_subtitle_bottom_offset_px = 110u;
-    uint32_t hotkey_toggle = 0;        // None by default (no collision with sibling plugins)
-    uint32_t hotkey_dump = 0;          // None by default
-    uint32_t hotkey_summon = 0;        // None by default (no collision with sibling plugins)
-    uint32_t hotkey_toggle_follow = 0; // None by default (toggles native Party Follow & Combat companion mode)
-    uint32_t hotkey_banter = 0;        // None by default (triggers on-demand spouse banter)
+
+    // v1.5.0 Combat & Weapon Equip
+    bool enable_spouse_combat = true;
+    SpouseCombatMode spouse_combat_mode = SpouseCombatMode::Fight;
+    bool auto_equip_weapon = true;
+    uint32_t spouse_weapon_item_key = 0u;
+    bool sync_player_aggro_in_fight_mode = true;
+
+    // v1.5.0 Riding Together (Horse & Wyvern)
+    bool enable_ride_together = true;
+    bool auto_ride_with_player = true;
+
+    uint32_t hotkey_toggle = 0;             // None by default (no collision with sibling plugins)
+    uint32_t hotkey_dump = 0;               // None by default
+    uint32_t hotkey_summon = 0;             // None by default (no collision with sibling plugins)
+    uint32_t hotkey_toggle_follow = 0;      // None by default (toggles native Party Follow & Combat companion mode)
+    uint32_t hotkey_banter = 0;             // None by default (triggers on-demand spouse banter)
+    uint32_t hotkey_toggle_combat_mode = 0; // None by default (toggles Fight Together / Stay Out of Fights)
+    uint32_t hotkey_equip_weapon = 0;       // None by default (equips configured SpouseWeaponItemKey onto spouse)
+    uint32_t hotkey_toggle_ride = 0;        // None by default (mounts/dismounts spouse on player's Horse or Wyvern)
 };
 
 enum class ConfigLoadStatus {

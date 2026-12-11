@@ -161,40 +161,37 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     } else if (cfg.banter_subtitle_bottom_offset_px > 400u) {
         cfg.banter_subtitle_bottom_offset_px = 400u;
     }
-    if (!is_supported_hotkey(cfg.hotkey_toggle)) {
-        cfg.hotkey_toggle = 0;
+    if (cfg.spouse_combat_mode != SpouseCombatMode::Fight && cfg.spouse_combat_mode != SpouseCombatMode::Passive) {
+        cfg.spouse_combat_mode = SpouseCombatMode::Fight;
     }
-    if (!is_supported_hotkey(cfg.hotkey_dump)) {
-        cfg.hotkey_dump = 0;
+    if (cfg.spouse_weapon_item_key > 99999999u) {
+        cfg.spouse_weapon_item_key = 0u;
     }
-    if (!is_supported_hotkey(cfg.hotkey_summon)) {
-        cfg.hotkey_summon = 0;
-    }
-    if (!is_supported_hotkey(cfg.hotkey_toggle_follow)) {
-        cfg.hotkey_toggle_follow = 0;
-    }
-    if (!is_supported_hotkey(cfg.hotkey_banter)) {
-        cfg.hotkey_banter = 0;
-    }
-    if (cfg.hotkey_toggle != 0 && cfg.hotkey_toggle == cfg.hotkey_dump) {
-        cfg.hotkey_dump = 0;
-    }
-    if (cfg.hotkey_summon != 0 &&
-        (cfg.hotkey_summon == cfg.hotkey_toggle || cfg.hotkey_summon == cfg.hotkey_dump)) {
-        cfg.hotkey_summon = 0;
-    }
-    if (cfg.hotkey_toggle_follow != 0 &&
-        (cfg.hotkey_toggle_follow == cfg.hotkey_toggle ||
-         cfg.hotkey_toggle_follow == cfg.hotkey_dump ||
-         cfg.hotkey_toggle_follow == cfg.hotkey_summon)) {
-        cfg.hotkey_toggle_follow = 0;
-    }
-    if (cfg.hotkey_banter != 0 &&
-        (cfg.hotkey_banter == cfg.hotkey_toggle ||
-         cfg.hotkey_banter == cfg.hotkey_dump ||
-         cfg.hotkey_banter == cfg.hotkey_summon ||
-         cfg.hotkey_banter == cfg.hotkey_toggle_follow)) {
-        cfg.hotkey_banter = 0;
+    uint32_t* const hotkeys[] = {
+        &cfg.hotkey_toggle,
+        &cfg.hotkey_dump,
+        &cfg.hotkey_summon,
+        &cfg.hotkey_toggle_follow,
+        &cfg.hotkey_banter,
+        &cfg.hotkey_toggle_combat_mode,
+        &cfg.hotkey_equip_weapon,
+        &cfg.hotkey_toggle_ride,
+    };
+    for (size_t i = 0; i < std::size(hotkeys); ++i) {
+        uint32_t& hk = *hotkeys[i];
+        if (!is_supported_hotkey(hk)) {
+            hk = 0;
+            continue;
+        }
+        if (hk == 0) {
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (*hotkeys[j] == hk) {
+                hk = 0;
+                break;
+            }
+        }
     }
     return cfg;
 }
@@ -259,12 +256,31 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "bantersubtitledurationseconds") cfg.banter_subtitle_duration_seconds = parse_u32(val, cfg.banter_subtitle_duration_seconds);
             else if (key == "bantersubtitleopacity") cfg.banter_subtitle_opacity = parse_u32(val, cfg.banter_subtitle_opacity);
             else if (key == "bantersubtitlebottomoffsetpx") cfg.banter_subtitle_bottom_offset_px = parse_u32(val, cfg.banter_subtitle_bottom_offset_px);
+        } else if (section == "combat") {
+            if (key == "enablespousecombat") cfg.enable_spouse_combat = parse_bool(val, cfg.enable_spouse_combat);
+            else if (key == "spousecombatmode") {
+                const std::string m = to_lower(trim(val));
+                if (m == "passive" || m == "stayout" || m == "stay_out" || m == "noncombat" || m == "0") {
+                    cfg.spouse_combat_mode = SpouseCombatMode::Passive;
+                } else if (m == "fight" || m == "combat" || m == "assist" || m == "aggressive" || m == "1") {
+                    cfg.spouse_combat_mode = SpouseCombatMode::Fight;
+                }
+            }
+            else if (key == "autoequipweapon") cfg.auto_equip_weapon = parse_bool(val, cfg.auto_equip_weapon);
+            else if (key == "spouseweaponitemkey") cfg.spouse_weapon_item_key = parse_u32(val, cfg.spouse_weapon_item_key);
+            else if (key == "syncplayeraggroinfightmode") cfg.sync_player_aggro_in_fight_mode = parse_bool(val, cfg.sync_player_aggro_in_fight_mode);
+        } else if (section == "mount" || section == "riding") {
+            if (key == "enableridetogether") cfg.enable_ride_together = parse_bool(val, cfg.enable_ride_together);
+            else if (key == "autoridewithplayer") cfg.auto_ride_with_player = parse_bool(val, cfg.auto_ride_with_player);
         } else if (section == "hotkeys") {
             if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
             else if (key == "summonspouse") cfg.hotkey_summon = parse_hotkey_value(val, cfg.hotkey_summon);
             else if (key == "togglespousefollow") cfg.hotkey_toggle_follow = parse_hotkey_value(val, cfg.hotkey_toggle_follow);
             else if (key == "triggerspousebanter") cfg.hotkey_banter = parse_hotkey_value(val, cfg.hotkey_banter);
+            else if (key == "togglespousecombatmode") cfg.hotkey_toggle_combat_mode = parse_hotkey_value(val, cfg.hotkey_toggle_combat_mode);
+            else if (key == "equipspouseweapon") cfg.hotkey_equip_weapon = parse_hotkey_value(val, cfg.hotkey_equip_weapon);
+            else if (key == "togglespouseride") cfg.hotkey_toggle_ride = parse_hotkey_value(val, cfg.hotkey_toggle_ride);
         }
     }
 
@@ -310,6 +326,22 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "BanterSubtitleDurationSeconds=" << cfg.banter_subtitle_duration_seconds << "\n";
     out << "BanterSubtitleOpacity=" << cfg.banter_subtitle_opacity << "\n";
     out << "BanterSubtitleBottomOffsetPx=" << cfg.banter_subtitle_bottom_offset_px << "\n\n";
+    out << "[Combat]\n";
+    out << "; Master toggle for married spouse combat mode (Fight Together / Stay Out of Fights) and INI weapon equipping.\n";
+    out << "EnableSpouseCombat=" << (cfg.enable_spouse_combat ? 1 : 0) << "\n";
+    out << "; Combat behavior while your spouse follows you: Fight (assist in combat) or Passive (stay out of fights).\n";
+    out << "SpouseCombatMode=" << (cfg.spouse_combat_mode == SpouseCombatMode::Passive ? "Passive" : "Fight") << "\n";
+    out << "; Automatically equip SpouseWeaponItemKey onto your married spouse when spawned in Fight mode.\n";
+    out << "AutoEquipWeapon=" << (cfg.auto_equip_weapon ? 1 : 0) << "\n";
+    out << "; Optional vanilla ItemInfo key to equip onto your married spouse (0 = keep NPC's native weapon/skills).\n";
+    out << "SpouseWeaponItemKey=" << cfg.spouse_weapon_item_key << "\n";
+    out << "; Mirror your combat aggro onto your following spouse in Fight mode so civilian/witch spouses actively engage.\n";
+    out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n\n";
+    out << "[Mount]\n";
+    out << "; Master toggle for Horse and Wyvern co-riding (dynamically adds a passenger seat to single-seat mounts in RAM).\n";
+    out << "EnableRideTogether=" << (cfg.enable_ride_together ? 1 : 0) << "\n";
+    out << "; Automatically mount your following married spouse onto seat 1 when you mount a Horse or Wyvern, and dismount her when you dismount.\n";
+    out << "AutoRideWithPlayer=" << (cfg.auto_ride_with_player ? 1 : 0) << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
@@ -317,6 +349,9 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "SummonSpouse=" << hotkey_name(cfg.hotkey_summon) << "\n";
     out << "ToggleSpouseFollow=" << hotkey_name(cfg.hotkey_toggle_follow) << "\n";
     out << "TriggerSpouseBanter=" << hotkey_name(cfg.hotkey_banter) << "\n";
+    out << "ToggleSpouseCombatMode=" << hotkey_name(cfg.hotkey_toggle_combat_mode) << "\n";
+    out << "EquipSpouseWeapon=" << hotkey_name(cfg.hotkey_equip_weapon) << "\n";
+    out << "ToggleSpouseRide=" << hotkey_name(cfg.hotkey_toggle_ride) << "\n";
     return out.str();
 }
 

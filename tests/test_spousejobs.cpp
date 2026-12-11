@@ -543,6 +543,65 @@ TEST_CASE(banter_native_dialog_type_name_classification) {
     REQUIRE(nax::sj::classify_native_dialog_type_name("Misc_Unrelated") == nax::sj::BanterEvent::Count);
 }
 
+TEST_CASE(combat_and_mount_config_roundtrip_clamping_and_hotkey_dedup) {
+    const auto def = nax::sj::default_config();
+    REQUIRE(def.enable_spouse_combat);
+    REQUIRE(def.spouse_combat_mode == nax::sj::SpouseCombatMode::Fight);
+    REQUIRE(def.auto_equip_weapon);
+    REQUIRE(def.spouse_weapon_item_key == 0u);
+    REQUIRE(def.sync_player_aggro_in_fight_mode);
+    REQUIRE(def.enable_ride_together);
+    REQUIRE(def.auto_ride_with_player);
+    REQUIRE(def.hotkey_toggle_combat_mode == 0u);
+    REQUIRE(def.hotkey_equip_weapon == 0u);
+    REQUIRE(def.hotkey_toggle_ride == 0u);
+
+    const std::string raw =
+        "[Combat]\n"
+        "EnableSpouseCombat=1\n"
+        "SpouseCombatMode=Passive\n"
+        "AutoEquipWeapon=0\n"
+        "SpouseWeaponItemKey=54321\n"
+        "SyncPlayerAggroInFightMode=0\n"
+        "[Mount]\n"
+        "EnableRideTogether=0\n"
+        "AutoRideWithPlayer=0\n"
+        "[Hotkeys]\n"
+        "ToggleSpouseFollow=Alt+J\n"
+        "ToggleSpouseCombatMode=Alt+K\n"
+        "EquipSpouseWeapon=Alt+J\n"
+        "ToggleSpouseRide=Alt+M\n";
+    const auto cfg = nax::sj::parse_config_text(raw);
+    REQUIRE(cfg.enable_spouse_combat);
+    REQUIRE(cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Passive);
+    REQUIRE(!cfg.auto_equip_weapon);
+    REQUIRE(cfg.spouse_weapon_item_key == 54321u);
+    REQUIRE(!cfg.sync_player_aggro_in_fight_mode);
+    REQUIRE(!cfg.enable_ride_together);
+    REQUIRE(!cfg.auto_ride_with_player);
+    REQUIRE(cfg.hotkey_toggle_follow == nax::sj::parse_hotkey_value("Alt+J", 0));
+    REQUIRE(cfg.hotkey_toggle_combat_mode == nax::sj::parse_hotkey_value("Alt+K", 0));
+    REQUIRE(cfg.hotkey_equip_weapon == 0u); // duplicate with ToggleSpouseFollow rejected
+    REQUIRE(cfg.hotkey_toggle_ride == nax::sj::parse_hotkey_value("Alt+M", 0));
+
+    // Round-trip through serialize_config and verify out-of-range item key clamps to 0.
+    auto cfg2 = cfg;
+    cfg2.hotkey_equip_weapon = nax::sj::parse_hotkey_value("Alt+E", 0);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg2));
+    REQUIRE(rt.spouse_combat_mode == nax::sj::SpouseCombatMode::Passive);
+    REQUIRE(rt.spouse_weapon_item_key == 54321u);
+    REQUIRE(rt.enable_ride_together == false);
+    REQUIRE(rt.auto_ride_with_player == false);
+    REQUIRE(rt.hotkey_toggle_combat_mode == cfg2.hotkey_toggle_combat_mode);
+    REQUIRE(rt.hotkey_equip_weapon == cfg2.hotkey_equip_weapon);
+    REQUIRE(rt.hotkey_toggle_ride == cfg2.hotkey_toggle_ride);
+
+    auto bad = nax::sj::default_config();
+    bad.spouse_weapon_item_key = 0xFFFFFFFFu;
+    const auto clamped = nax::sj::clamp_config(bad);
+    REQUIRE(clamped.spouse_weapon_item_key == 0u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

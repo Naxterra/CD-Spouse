@@ -34,6 +34,9 @@ bool g_prev_dump_down = false;
 bool g_prev_summon_down = false;
 bool g_prev_follow_down = false;
 bool g_prev_banter_down = false;
+bool g_prev_combat_mode_down = false;
+bool g_prev_equip_weapon_down = false;
+bool g_prev_ride_down = false;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -90,6 +93,9 @@ void sync_hotkeys() noexcept {
     g_prev_summon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_summon);
     g_prev_follow_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_follow);
     g_prev_banter_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_banter);
+    g_prev_combat_mode_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_combat_mode);
+    g_prev_equip_weapon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_equip_weapon);
+    g_prev_ride_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_ride);
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -160,6 +166,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool summon_pressed = false;
     bool follow_pressed = false;
     bool banter_pressed = false;
+    bool combat_mode_pressed = false;
+    bool equip_weapon_pressed = false;
+    bool ride_pressed = false;
     if (is_current_process_foreground()) {
         if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
             g_cfg.enabled = !g_cfg.enabled;
@@ -185,6 +194,15 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         }
         if (consume_rising_edge(g_cfg.hotkey_banter, g_prev_banter_down)) {
             banter_pressed = true;
+        }
+        if (consume_rising_edge(g_cfg.hotkey_toggle_combat_mode, g_prev_combat_mode_down)) {
+            combat_mode_pressed = true;
+        }
+        if (consume_rising_edge(g_cfg.hotkey_equip_weapon, g_prev_equip_weapon_down)) {
+            equip_weapon_pressed = true;
+        }
+        if (consume_rising_edge(g_cfg.hotkey_toggle_ride, g_prev_ride_down)) {
+            ride_pressed = true;
         }
     } else {
         sync_hotkeys();
@@ -234,6 +252,31 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     if (banter_pressed && g_cfg.enabled) {
         g_bridge.trigger_manual_banter(g_cfg, now_ms);
     }
+    if (combat_mode_pressed && g_cfg.enabled && g_cfg.enable_spouse_combat) {
+        g_cfg.spouse_combat_mode = (g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Fight)
+            ? nax::sj::SpouseCombatMode::Passive
+            : nax::sj::SpouseCombatMode::Fight;
+        if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
+            get_file_mtime(g_ini_path, g_ini_mtime);
+        }
+        nax::Logger::instance().info("ToggleSpouseCombatMode: switched to %s.",
+            g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Passive ? "Passive (Stay Out of Fights)" : "Fight (Fight Together)");
+        g_bridge.request_sync_spouse_combat(g_cfg, now_ms);
+        if (g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Fight
+                ? nax::UiSoundKind::ToggleOn : nax::UiSoundKind::ToggleOff);
+        }
+    }
+    if (equip_weapon_pressed && g_cfg.enabled && g_cfg.enable_spouse_combat) {
+        if (g_bridge.request_equip_spouse_weapon(g_cfg, now_ms, true) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (ride_pressed && g_cfg.enabled && g_cfg.enable_ride_together) {
+        if (g_bridge.request_toggle_spouse_ride(now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
+        }
+    }
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -242,6 +285,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     if (g_last_guard_ms == 0 || (now_ms - g_last_guard_ms) >= 1000u) {
         g_last_guard_ms = now_ms;
         g_bridge.run_live_dynamic_guard(g_cfg, now_ms);
+        g_bridge.update_spouse_combat_and_mount(g_cfg, now_ms);
         g_bridge.update_banter(g_cfg, now_ms);
     }
 }
@@ -261,7 +305,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.4.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.5.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
