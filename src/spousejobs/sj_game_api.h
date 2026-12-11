@@ -243,13 +243,22 @@ public:
     bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_toggle_spouse_ride(uint64_t now_ms);
 
-    // v1.6.0: Live Spouse Wardrobe & Outfit Customization (zero code patches).
+    // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
     void init_wardrobe(const std::wstring& outfits_ini_path);
     void shutdown_wardrobe_ui() noexcept;
+    void toggle_hub_overlay(const SpouseJobsConfig& cfg);
     void toggle_wardrobe_overlay(const SpouseJobsConfig& cfg);
     void hide_wardrobe_overlay() noexcept;
     bool is_wardrobe_overlay_visible() const noexcept { return wardrobe_overlay_.is_visible(); }
-    void update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    int hub_capture_hotkey_slot() const noexcept { return wardrobe_overlay_.capture_hotkey_slot(); }
+    void finish_hub_hotkey_capture() noexcept { wardrobe_overlay_.finish_hotkey_capture(); }
+    void set_hub_live_capture_mods(uint32_t mods) noexcept { wardrobe_overlay_.set_live_capture_mods(mods); }
+    void push_hub_config_snapshot(const SpouseJobsConfig& cfg, bool world_ready);
+    void update_wardrobe(
+        SpouseJobsConfig& cfg,
+        uint64_t now_ms,
+        bool& out_config_changed,
+        std::vector<HubActionId>& out_actions);
 
     // Dynamically updates singular gender-neutral NPC chat prompts in g_l10n_mgr's heap string pool
     // to match the closest living NPC's gender (CharacterInfo + 0x53: 1=Male, 2=Female), restoring originals on disable/exit.

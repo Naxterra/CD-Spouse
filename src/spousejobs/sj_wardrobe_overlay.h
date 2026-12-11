@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sj_config.h"
 #include "sj_wardrobe.h"
 
 #include <atomic>
@@ -10,6 +11,22 @@
 
 namespace nax::sj {
 
+enum class HubTab : uint8_t {
+    Wardrobe = 0,
+    Companion = 1,
+    Hotkeys = 2,
+};
+
+enum class HubActionId : uint8_t {
+    SummonSpouse = 0,
+    ToggleFollow = 1,
+    ToggleCombatMode = 2,
+    ToggleRide = 3,
+    TriggerBanter = 4,
+    EquipWeapon = 5,
+    DumpStatus = 6,
+};
+
 struct WardrobeUiItem {
     std::string name;
     std::string label;
@@ -19,12 +36,13 @@ struct WardrobeUiSnapshot {
     bool world_ready = false;
     bool wardrobe_api_ready = false;
     bool has_live_spouse = false;
+    bool spouse_following = false;
     uint16_t spouse_char_idx = kInvalidIndex16;
     uint32_t spouse_actor_key = 0;
     NpcGender spouse_gender = NpcGender::Female;
     std::string spouse_name;
     size_t total_catalog_parts = 0;
-    uint32_t toggle_hotkey = 0;
+    SpouseJobsConfig config{};
     std::array<std::vector<WardrobeUiItem>, kWardrobeSlotCount> items_by_slot{};
     SpouseOutfitPreset active_preset{};
     std::array<std::string, kWardrobeSlotCount> live_attached_part{};
@@ -36,9 +54,16 @@ struct WardrobeUiCommand {
         HideSlot = 1,
         ResetSlot = 2,
         ResetAll = 3,
+        TriggerAction = 4,
+        ToggleConfigField = 5,
+        StepConfigField = 6,
+        ClearHotkeySlot = 7,
     };
     Kind kind = Kind::SelectPart;
     WardrobeSlot slot = WardrobeSlot::UpperBody;
+    HubActionId action = HubActionId::SummonSpouse;
+    int field_id = 0;
+    int step_delta = 0;
     std::string part_name;
 };
 
@@ -55,8 +80,13 @@ public:
     void request_stop_async() noexcept;
 
     void toggle_visible();
+    void open_tab(HubTab tab);
     void set_visible(bool visible);
     bool is_visible() const noexcept { return visible_.load(std::memory_order_acquire); }
+
+    int capture_hotkey_slot() const noexcept { return capture_hotkey_slot_.load(std::memory_order_acquire); }
+    void finish_hotkey_capture() noexcept;
+    void set_live_capture_mods(uint32_t mods) noexcept;
 
     void update_snapshot(const WardrobeUiSnapshot& snap);
     std::vector<WardrobeUiCommand> drain_commands();
@@ -66,17 +96,21 @@ private:
     static unsigned long __stdcall thread_entry(void* param);
     void run_ui_loop();
     void handle_paint();
+    void paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
+    void paint_companion_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
+    void paint_hotkeys_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
     void handle_lbutton_down(int x, int y);
     void handle_mouse_wheel(int delta);
-    void handle_key_down(uint32_t vk);
     void position_window();
-    void push_command(WardrobeUiCommand cmd);
     void step_slot_item(int delta);
     void pick_random_slot_item();
+    void apply_toggle_chip(int toggle_id);
+    void apply_stepper(int stepper_id, int delta);
 
     struct HitRect {
         enum class Kind : uint8_t {
             CloseBtn,
+            NavTab,
             SlotTab,
             PartRow,
             BtnPrev,
@@ -87,6 +121,12 @@ private:
             BtnResetAll,
             ScrollUp,
             ScrollDown,
+            ActionBtn,
+            ToggleChip,
+            StepperMinus,
+            StepperPlus,
+            HotkeyRow,
+            HotkeyClear,
         };
         int left = 0;
         int top = 0;
@@ -106,6 +146,9 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> visible_{false};
     std::atomic<bool> snapshot_dirty_{false};
+    std::atomic<int> active_tab_{0};
+    std::atomic<int> capture_hotkey_slot_{-1};
+    std::atomic<uint32_t> live_capture_mods_{0};
 
     std::mutex mutex_;
     WardrobeUiSnapshot snap_{};

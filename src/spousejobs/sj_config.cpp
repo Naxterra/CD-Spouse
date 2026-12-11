@@ -167,7 +167,14 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.spouse_weapon_item_key > 99999999u) {
         cfg.spouse_weapon_item_key = 0u;
     }
+    // Keep ToggleMenu always safely bindable so the user can never lock themselves out of the in-game Hub.
+    constexpr uint32_t kDefaultMenuHotkey = nax::hk::make_chord(VK_F2, nax::hk::kModCtrl);
+    if (cfg.hotkey_menu == 0u || !is_supported_hotkey(cfg.hotkey_menu)) {
+        cfg.hotkey_menu = kDefaultMenuHotkey;
+    }
+
     uint32_t* const hotkeys[] = {
+        &cfg.hotkey_menu,
         &cfg.hotkey_toggle,
         &cfg.hotkey_dump,
         &cfg.hotkey_summon,
@@ -195,6 +202,96 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
         }
     }
     return cfg;
+}
+
+bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
+    switch (toggle_id) {
+        case 0: cfg.enabled = !cfg.enabled; break;
+        case 1: cfg.preserve_witches = !cfg.preserve_witches; break;
+        case 2: cfg.preserve_all_job_npcs = !cfg.preserve_all_job_npcs; break;
+        case 3: cfg.live_dynamic_guard = !cfg.live_dynamic_guard; break;
+        case 4: cfg.enable_romance_interactions = !cfg.enable_romance_interactions; break;
+        case 5: cfg.enable_companion_orders = !cfg.enable_companion_orders; break;
+        case 6: cfg.auto_follow_on_summon = !cfg.auto_follow_on_summon; break;
+        case 7: cfg.enable_affection_buff = !cfg.enable_affection_buff; break;
+        case 8: cfg.fix_npc_pronouns = !cfg.fix_npc_pronouns; break;
+        case 9: cfg.enable_banter = !cfg.enable_banter; break;
+        case 10: cfg.enable_native_voice_barks = !cfg.enable_native_voice_barks; break;
+        case 11: cfg.enable_custom_banter = !cfg.enable_custom_banter; break;
+        case 12: cfg.enable_spouse_combat = !cfg.enable_spouse_combat; break;
+        case 13: cfg.sync_player_aggro_in_fight_mode = !cfg.sync_player_aggro_in_fight_mode; break;
+        case 14: cfg.auto_equip_weapon = !cfg.auto_equip_weapon; break;
+        case 15: cfg.enable_ride_together = !cfg.enable_ride_together; break;
+        case 16: cfg.auto_ride_with_player = !cfg.auto_ride_with_player; break;
+        case 17: cfg.enable_spouse_wardrobe = !cfg.enable_spouse_wardrobe; break;
+        case 18: cfg.auto_apply_saved_outfit = !cfg.auto_apply_saved_outfit; break;
+        case 19: cfg.audio_feedback = !cfg.audio_feedback; break;
+        default: return false;
+    }
+    cfg = clamp_config(cfg);
+    return true;
+}
+
+bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noexcept {
+    if (delta == 0) {
+        return false;
+    }
+    const int sign = (delta > 0) ? 1 : -1;
+    auto adjust_u32 = [](uint32_t cur, int step, uint32_t lo, uint32_t hi) -> uint32_t {
+        const int v = std::clamp(static_cast<int>(cur) + step, static_cast<int>(lo), static_cast<int>(hi));
+        return static_cast<uint32_t>(v);
+    };
+    switch (stepper_id) {
+        case 0:
+            cfg.banter_cooldown_seconds = adjust_u32(cfg.banter_cooldown_seconds, sign * 5, 3u, 600u);
+            break;
+        case 1:
+            cfg.idle_banter_interval_seconds = adjust_u32(cfg.idle_banter_interval_seconds, sign * 15, 15u, 1800u);
+            break;
+        case 2:
+            cfg.affection_buff_cooldown_seconds = adjust_u32(cfg.affection_buff_cooldown_seconds, sign * 5, 1u, 600u);
+            break;
+        default:
+            return false;
+    }
+    cfg = clamp_config(cfg);
+    return true;
+}
+
+bool assign_hub_hotkey_slot(SpouseJobsConfig& cfg, int slot, uint32_t chord) noexcept {
+    uint32_t* slots[kHubHotkeySlotCount] = {
+        &cfg.hotkey_menu,
+        &cfg.hotkey_wardrobe,
+        &cfg.hotkey_summon,
+        &cfg.hotkey_toggle_follow,
+        &cfg.hotkey_toggle_combat_mode,
+        &cfg.hotkey_toggle_ride,
+        &cfg.hotkey_banter,
+        &cfg.hotkey_equip_weapon,
+        &cfg.hotkey_toggle,
+        &cfg.hotkey_dump,
+    };
+    if (slot < 0 || slot >= kHubHotkeySlotCount) {
+        return false;
+    }
+    if (chord != 0u && !is_supported_hotkey(chord)) {
+        return false;
+    }
+    // Never allow an optional slot to steal ToggleMenu's active chord (which would force ToggleMenu back to Ctrl+F2
+    // and wipe either this slot or an unrelated slot holding Ctrl+F2).
+    if (slot != 0 && chord != 0u && chord == cfg.hotkey_menu) {
+        return false;
+    }
+    if (chord != 0u) {
+        for (int i = 0; i < kHubHotkeySlotCount; ++i) {
+            if (i != slot && *slots[i] == chord) {
+                *slots[i] = 0u;
+            }
+        }
+    }
+    *slots[slot] = chord;
+    cfg = clamp_config(cfg);
+    return true;
 }
 
 SpouseJobsConfig parse_config_text(const std::string& text) {
@@ -277,7 +374,8 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             if (key == "enablespousewardrobe") cfg.enable_spouse_wardrobe = parse_bool(val, cfg.enable_spouse_wardrobe);
             else if (key == "autoapplysavedoutfit") cfg.auto_apply_saved_outfit = parse_bool(val, cfg.auto_apply_saved_outfit);
         } else if (section == "hotkeys") {
-            if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
+            if (key == "togglemenu" || key == "openmenu" || key == "hotkeymenu") cfg.hotkey_menu = parse_hotkey_value(val, cfg.hotkey_menu);
+            else if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
             else if (key == "summonspouse") cfg.hotkey_summon = parse_hotkey_value(val, cfg.hotkey_summon);
             else if (key == "togglespousefollow") cfg.hotkey_toggle_follow = parse_hotkey_value(val, cfg.hotkey_toggle_follow);
@@ -353,7 +451,9 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "; Automatically re-apply your spouse's saved outfit from NaxSpouseOutfits.ini whenever she spawns or reloads.\n";
     out << "AutoApplySavedOutfit=" << (cfg.auto_apply_saved_outfit ? 1 : 0) << "\n\n";
     out << "[Hotkeys]\n";
-    out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
+    out << "; Press ToggleMenu (default Ctrl+F2) in-game to open the Dark-Mode SpouseJobs Hub (Wardrobe, Actions, Toggles, and Click-to-Rebind Hotkeys).\n";
+    out << "; All other hotkeys default to None so they never collide with sibling plugins; rebind any key live inside the Hub UI.\n";
+    out << "ToggleMenu=" << hotkey_name(cfg.hotkey_menu) << "\n";
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
     out << "DumpSpouseStatus=" << hotkey_name(cfg.hotkey_dump) << "\n";
     out << "SummonSpouse=" << hotkey_name(cfg.hotkey_summon) << "\n";

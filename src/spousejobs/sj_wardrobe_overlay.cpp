@@ -1,5 +1,6 @@
 #include "sj_wardrobe_overlay.h"
 
+#include "../common/hotkey_chord.h"
 #include "../common/ui_sound.h"
 
 #include <windows.h>
@@ -12,12 +13,13 @@ namespace nax::sj {
 
 namespace {
 
-constexpr wchar_t kWardrobeWndClass[] = L"NaxSpouseWardrobeOverlayWnd";
-constexpr int kWinW = 740;
-constexpr int kWinH = 560;
-constexpr int kHeaderH = 44;
+constexpr wchar_t kWardrobeWndClass[] = L"NaxSpouseJobsHubOverlayWnd";
+constexpr int kWinW = 780;
+constexpr int kWinH = 600;
+constexpr int kHeaderH = 46;
+constexpr int kTabBarH = 36;
 constexpr int kPad = 12;
-constexpr int kSidebarW = 186;
+constexpr int kSidebarW = 192;
 constexpr int kVisibleRows = 12;
 constexpr int kRowH = 29;
 
@@ -29,8 +31,9 @@ constexpr UINT_PTR kTimerGuardId = 91;
 constexpr COLORREF kColBg = RGB(18, 20, 26);
 constexpr COLORREF kColPanel = RGB(24, 27, 35);
 constexpr COLORREF kColCard = RGB(31, 35, 45);
-constexpr COLORREF kColRowHover = RGB(38, 43, 56);
 constexpr COLORREF kColRowActive = RGB(58, 32, 36);
+constexpr COLORREF kColToggleOn = RGB(28, 52, 42);
+constexpr COLORREF kColCapture = RGB(62, 38, 34);
 constexpr COLORREF kColBorder = RGB(52, 58, 74);
 constexpr COLORREF kColAccent = RGB(204, 58, 58);
 constexpr COLORREF kColGold = RGB(230, 184, 92);
@@ -114,7 +117,27 @@ bool is_process_foreground() noexcept {
     return pid == GetCurrentProcessId();
 }
 
-LRESULT CALLBACK wardrobe_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+uint32_t get_hotkey_by_slot(const SpouseJobsConfig& cfg, int slot) noexcept {
+    switch (slot) {
+        case 0: return cfg.hotkey_menu;
+        case 1: return cfg.hotkey_wardrobe;
+        case 2: return cfg.hotkey_summon;
+        case 3: return cfg.hotkey_toggle_follow;
+        case 4: return cfg.hotkey_toggle_combat_mode;
+        case 5: return cfg.hotkey_toggle_ride;
+        case 6: return cfg.hotkey_banter;
+        case 7: return cfg.hotkey_equip_weapon;
+        case 8: return cfg.hotkey_toggle;
+        case 9: return cfg.hotkey_dump;
+        default: return 0u;
+    }
+}
+
+bool can_edit_wardrobe_locked(const WardrobeUiSnapshot& snap) noexcept {
+    return snap.has_live_spouse && snap.config.enabled && snap.config.enable_spouse_wardrobe;
+}
+
+LRESULT CALLBACK hub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* self = reinterpret_cast<SpouseWardrobeOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -132,7 +155,6 @@ LRESULT CALLBACK wardrobe_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             ScreenToClient(hwnd, &pt);
-            // Allow dragging via the title bar, except on the top-right close button.
             if (pt.y >= 0 && pt.y < kHeaderH && pt.x < (kWinW - 44)) {
                 return HTCAPTION;
             }
@@ -173,6 +195,7 @@ void SpouseWardrobeOverlay::start() {
 void SpouseWardrobeOverlay::request_stop_async() noexcept {
     stop_requested_.store(true, std::memory_order_release);
     visible_.store(false, std::memory_order_release);
+    capture_hotkey_slot_.store(-1, std::memory_order_release);
     HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
     if (h && IsWindow(h)) {
         PostMessageW(h, WM_CLOSE, 0, 0);
@@ -193,7 +216,23 @@ void SpouseWardrobeOverlay::toggle_visible() {
     set_visible(!visible_.load(std::memory_order_acquire));
 }
 
+void SpouseWardrobeOverlay::open_tab(HubTab tab) {
+    active_tab_.store(static_cast<int>(tab), std::memory_order_release);
+    capture_hotkey_slot_.store(-1, std::memory_order_release);
+    if (!visible_.load(std::memory_order_acquire)) {
+        set_visible(true);
+    } else {
+        HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+        if (h && IsWindow(h)) {
+            PostMessageW(h, kMsgRepaint, 0, 0);
+        }
+    }
+}
+
 void SpouseWardrobeOverlay::set_visible(bool visible) {
+    if (!visible) {
+        capture_hotkey_slot_.store(-1, std::memory_order_release);
+    }
     if (visible_.exchange(visible, std::memory_order_acq_rel) == visible) {
         return;
     }
@@ -203,10 +242,38 @@ void SpouseWardrobeOverlay::set_visible(bool visible) {
     }
 }
 
+void SpouseWardrobeOverlay::finish_hotkey_capture() noexcept {
+    capture_hotkey_slot_.store(-1, std::memory_order_release);
+    live_capture_mods_.store(0u, std::memory_order_release);
+    HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+    if (h && IsWindow(h) && visible_.load(std::memory_order_acquire)) {
+        PostMessageW(h, kMsgRepaint, 0, 0);
+    }
+}
+
+void SpouseWardrobeOverlay::set_live_capture_mods(uint32_t mods) noexcept {
+    if (live_capture_mods_.exchange(mods, std::memory_order_acq_rel) != mods) {
+        HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+        if (h && IsWindow(h) && visible_.load(std::memory_order_acquire)) {
+            PostMessageW(h, kMsgRepaint, 0, 0);
+        }
+    }
+}
+
 void SpouseWardrobeOverlay::update_snapshot(const WardrobeUiSnapshot& snap) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         snap_ = snap;
+        // Preserve any not-yet-drained incremental UI config deltas so rapid clicks never flicker back.
+        for (const auto& cmd : pending_cmds_) {
+            if (cmd.kind == WardrobeUiCommand::Kind::ToggleConfigField) {
+                apply_hub_toggle_field(snap_.config, cmd.field_id);
+            } else if (cmd.kind == WardrobeUiCommand::Kind::StepConfigField) {
+                apply_hub_step_field(snap_.config, cmd.field_id, cmd.step_delta);
+            } else if (cmd.kind == WardrobeUiCommand::Kind::ClearHotkeySlot) {
+                assign_hub_hotkey_slot(snap_.config, cmd.field_id, 0u);
+            }
+        }
     }
     snapshot_dirty_.store(true, std::memory_order_release);
     HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
@@ -220,13 +287,6 @@ std::vector<WardrobeUiCommand> SpouseWardrobeOverlay::drain_commands() {
     std::vector<WardrobeUiCommand> out;
     out.swap(pending_cmds_);
     return out;
-}
-
-void SpouseWardrobeOverlay::push_command(WardrobeUiCommand cmd) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pending_cmds_.size() < 64u) {
-        pending_cmds_.push_back(std::move(cmd));
-    }
 }
 
 unsigned long __stdcall SpouseWardrobeOverlay::thread_entry(void* param) {
@@ -274,7 +334,7 @@ void SpouseWardrobeOverlay::run_ui_loop() {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = wardrobe_wnd_proc;
+    wc.lpfnWndProc = hub_wnd_proc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWardrobeWndClass;
@@ -283,7 +343,7 @@ void SpouseWardrobeOverlay::run_ui_loop() {
     HWND h = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kWardrobeWndClass,
-        L"Nax-SpouseJobs Wardrobe",
+        L"Nax-SpouseJobs Hub",
         WS_POPUP,
         100, 100, kWinW, kWinH,
         nullptr, nullptr, hinst, this);
@@ -338,12 +398,11 @@ void SpouseWardrobeOverlay::run_ui_loop() {
             if (msg.message == WM_TIMER && msg.wParam == kTimerGuardId) {
                 if (visible_.load(std::memory_order_acquire)) {
                     if (!is_process_foreground()) {
+                        capture_hotkey_slot_.store(-1, std::memory_order_release);
                         if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-                    } else {
-                        if (!IsWindowVisible(h)) {
-                            ShowWindow(h, SW_SHOWNOACTIVATE);
-                            handle_paint();
-                        }
+                    } else if (!IsWindowVisible(h)) {
+                        ShowWindow(h, SW_SHOWNOACTIVATE);
+                        handle_paint();
                     }
                 } else if (IsWindowVisible(h)) {
                     ShowWindow(h, SW_HIDE);
@@ -373,10 +432,9 @@ void SpouseWardrobeOverlay::run_ui_loop() {
 }
 
 void SpouseWardrobeOverlay::step_slot_item(int delta) {
-    WardrobeUiCommand cmd{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!snap_.has_live_spouse) return;
+        if (!can_edit_wardrobe_locked(snap_)) return;
         const size_t sidx = static_cast<size_t>(selected_slot_);
         const auto& items = snap_.items_by_slot[sidx];
         if (items.empty()) return;
@@ -399,8 +457,8 @@ void SpouseWardrobeOverlay::step_slot_item(int delta) {
             scroll_offset_ = std::max(0, next_idx - kVisibleRows + 1);
         }
         const std::string& chosen = items[static_cast<size_t>(next_idx)].name;
-        // Optimistically update local UI state so rapid clicks advance cleanly before the next simulation snapshot.
         snap_.active_preset.slots[sidx] = WardrobeSlotChoice{WardrobeSlotMode::Custom, chosen};
+        WardrobeUiCommand cmd{};
         cmd.kind = WardrobeUiCommand::Kind::SelectPart;
         cmd.slot = selected_slot_;
         cmd.part_name = chosen;
@@ -414,7 +472,7 @@ void SpouseWardrobeOverlay::step_slot_item(int delta) {
 void SpouseWardrobeOverlay::pick_random_slot_item() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!snap_.has_live_spouse) return;
+        if (!can_edit_wardrobe_locked(snap_)) return;
         const size_t sidx = static_cast<size_t>(selected_slot_);
         const auto& items = snap_.items_by_slot[sidx];
         if (items.empty()) return;
@@ -438,13 +496,53 @@ void SpouseWardrobeOverlay::pick_random_slot_item() {
     handle_paint();
 }
 
-void SpouseWardrobeOverlay::handle_key_down(uint32_t vk) {
-    if (vk == VK_ESCAPE) {
-        set_visible(false);
+void SpouseWardrobeOverlay::apply_toggle_chip(int toggle_id) {
+    bool audio = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!apply_hub_toggle_field(snap_.config, toggle_id)) {
+            return;
+        }
+        audio = snap_.config.audio_feedback;
+        WardrobeUiCommand cmd{};
+        cmd.kind = WardrobeUiCommand::Kind::ToggleConfigField;
+        cmd.field_id = toggle_id;
+        if (pending_cmds_.size() < 64u) {
+            pending_cmds_.push_back(std::move(cmd));
+        }
     }
+    if (audio) {
+        nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
+    }
+    handle_paint();
+}
+
+void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
+    bool audio = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!apply_hub_step_field(snap_.config, stepper_id, delta)) {
+            return;
+        }
+        audio = snap_.config.audio_feedback;
+        WardrobeUiCommand cmd{};
+        cmd.kind = WardrobeUiCommand::Kind::StepConfigField;
+        cmd.field_id = stepper_id;
+        cmd.step_delta = (delta > 0) ? 1 : -1;
+        if (pending_cmds_.size() < 64u) {
+            pending_cmds_.push_back(std::move(cmd));
+        }
+    }
+    if (audio) {
+        nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+    }
+    handle_paint();
 }
 
 void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
+    if (static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
+        return;
+    }
     WardrobeUiSnapshot snap{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -463,9 +561,20 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
         if (x < hr.left || x > hr.right || y < hr.top || y > hr.bottom) {
             continue;
         }
+        // Clicking any other control cancels active hotkey capture cleanly.
+        if (hr.kind != HitRect::Kind::HotkeyRow && capture_hotkey_slot_.load(std::memory_order_acquire) >= 0) {
+            capture_hotkey_slot_.store(-1, std::memory_order_release);
+        }
+
         switch (hr.kind) {
             case HitRect::Kind::CloseBtn:
                 set_visible(false);
+                return;
+            case HitRect::Kind::NavTab:
+                if (hr.index >= 0 && hr.index <= 2) {
+                    active_tab_.store(hr.index, std::memory_order_release);
+                    handle_paint();
+                }
                 return;
             case HitRect::Kind::SlotTab:
                 if (hr.index >= 0 && hr.index < static_cast<int>(kWardrobeSlotCount)) {
@@ -486,7 +595,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
             case HitRect::Kind::BtnHide: {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!snap_.has_live_spouse) return;
+                    if (!can_edit_wardrobe_locked(snap_)) return;
                     snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] =
                         WardrobeSlotChoice{WardrobeSlotMode::Hidden, {}};
                     WardrobeUiCommand cmd{};
@@ -502,7 +611,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
             case HitRect::Kind::BtnResetSlot: {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!snap_.has_live_spouse) return;
+                    if (!can_edit_wardrobe_locked(snap_)) return;
                     snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] = WardrobeSlotChoice{};
                     WardrobeUiCommand cmd{};
                     cmd.kind = WardrobeUiCommand::Kind::ResetSlot;
@@ -517,7 +626,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
             case HitRect::Kind::BtnResetAll: {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!snap_.has_live_spouse) return;
+                    if (!can_edit_wardrobe_locked(snap_)) return;
                     snap_.active_preset.reset_all();
                     WardrobeUiCommand cmd{};
                     cmd.kind = WardrobeUiCommand::Kind::ResetAll;
@@ -538,7 +647,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     const size_t sidx = static_cast<size_t>(selected_slot_);
-                    if (!snap_.has_live_spouse || hr.index < 0 ||
+                    if (!can_edit_wardrobe_locked(snap_) || hr.index < 0 ||
                         static_cast<size_t>(hr.index) >= snap_.items_by_slot[sidx].size()) {
                         return;
                     }
@@ -548,6 +657,50 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                     cmd.kind = WardrobeUiCommand::Kind::SelectPart;
                     cmd.slot = selected_slot_;
                     cmd.part_name = chosen;
+                    if (pending_cmds_.size() < 64u) {
+                        pending_cmds_.push_back(std::move(cmd));
+                    }
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::ActionBtn: {
+                if (hr.index >= 0 && hr.index <= static_cast<int>(HubActionId::DumpStatus)) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::TriggerAction;
+                    cmd.action = static_cast<HubActionId>(hr.index);
+                    if (pending_cmds_.size() < 64u) {
+                        pending_cmds_.push_back(std::move(cmd));
+                    }
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::ToggleChip:
+                apply_toggle_chip(hr.index);
+                return;
+            case HitRect::Kind::StepperMinus:
+                apply_stepper(hr.index, -1);
+                return;
+            case HitRect::Kind::StepperPlus:
+                apply_stepper(hr.index, +1);
+                return;
+            case HitRect::Kind::HotkeyRow:
+                if (hr.index >= 0 && hr.index < kHubHotkeySlotCount) {
+                    const int cur = capture_hotkey_slot_.load(std::memory_order_acquire);
+                    capture_hotkey_slot_.store((cur == hr.index) ? -1 : hr.index, std::memory_order_release);
+                    live_capture_mods_.store(0u, std::memory_order_release);
+                    handle_paint();
+                }
+                return;
+            case HitRect::Kind::HotkeyClear: {
+                if (hr.index >= 0 && hr.index < kHubHotkeySlotCount) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    assign_hub_hotkey_slot(snap_.config, hr.index, 0u);
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::ClearHotkeySlot;
+                    cmd.field_id = hr.index;
                     if (pending_cmds_.size() < 64u) {
                         pending_cmds_.push_back(std::move(cmd));
                     }
@@ -565,68 +718,17 @@ void SpouseWardrobeOverlay::on_wm_paint() {
     }
 }
 
-void SpouseWardrobeOverlay::handle_paint() {
-    HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
-    if (!h || !IsWindow(h)) return;
-
-    WardrobeUiSnapshot snap{};
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        snap = snap_;
-    }
-
-    HDC screen_dc = GetDC(h);
-    if (!screen_dc) return;
-    HDC mem = CreateCompatibleDC(screen_dc);
-    HBITMAP bmp = CreateCompatibleBitmap(screen_dc, kWinW, kWinH);
-    HGDIOBJ old_bmp = SelectObject(mem, bmp);
-
-    hit_rects_.clear();
-    auto push_hit = [&](const RECT& rc, HitRect::Kind kind, int idx = 0) {
-        hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
-    };
-
-    HFONT f_title = reinterpret_cast<HFONT>(font_title_);
+void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot) {
+    HDC mem = reinterpret_cast<HDC>(hdc_ptr);
     HFONT f_bold = reinterpret_cast<HFONT>(font_bold_);
     HFONT f_norm = reinterpret_cast<HFONT>(font_norm_);
     HFONT f_small = reinterpret_cast<HFONT>(font_small_);
 
-    RECT full{0, 0, kWinW, kWinH};
-    fill_rect_solid(mem, full, kColBg);
-    draw_round_box(mem, full, kColBg, kColBorder, 8);
-
-    // Header bar.
-    RECT hdr{1, 1, kWinW - 1, kHeaderH};
-    fill_rect_solid(mem, hdr, kColPanel);
-    RECT acc_line{1, kHeaderH - 2, kWinW - 1, kHeaderH};
-    fill_rect_solid(mem, acc_line, kColAccent);
-
-    draw_text_line(mem, f_title, RECT{kPad + 4, 4, 340, kHeaderH - 4},
-        L"Nax-SpouseJobs  |  Spouse Wardrobe", kColText);
-
-    std::wstring status_pill;
-    COLORREF status_col = kColMuted;
-    if (!snap.wardrobe_api_ready) {
-        status_pill = L"Wardrobe Engine API Unavailable";
-        status_col = kColAccent;
-    } else if (!snap.has_live_spouse) {
-        status_pill = L"No Married Spouse Nearby (Summon or approach)";
-        status_col = kColGold;
-    } else {
-        const wchar_t* gtxt = (snap.spouse_gender == NpcGender::Male) ? L"Male" : L"Female";
-        status_pill = utf8_to_wide(snap.spouse_name) + L"  (" + gtxt + L")";
-        status_col = kColGreen;
-    }
-    draw_text_line(mem, f_bold, RECT{345, 4, kWinW - 48, kHeaderH - 4}, status_pill, status_col, DT_RIGHT);
-
-    RECT close_rc{kWinW - 36, 9, kWinW - 10, 35};
-    draw_round_box(mem, close_rc, kColBtn, kColBorder, 5);
-    draw_text_line(mem, f_bold, close_rc, L"X", kColText, DT_CENTER);
-    push_hit(close_rc, HitRect::Kind::CloseBtn);
+    auto push_hit = [&](const RECT& rc, HitRect::Kind kind, int idx = 0) {
+        hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
+    };
 
     // Left sidebar: 15 outfit slots.
-    const int body_top = kHeaderH + kPad;
-    const int body_bot = kWinH - 34;
     RECT side_rc{kPad, body_top, kPad + kSidebarW, body_bot};
     draw_round_box(mem, side_rc, kColPanel, kColBorder, 6);
 
@@ -641,7 +743,6 @@ void SpouseWardrobeOverlay::handle_paint() {
                 side_rc.right - 6, body_top + 6 + static_cast<int>(i + 1) * tab_h - 3};
         draw_round_box(mem, tr, sel ? kColRowActive : kColCard, sel ? kColAccent : kColBorder, 4);
 
-        // Status indicator dot on the left.
         if (mode != WardrobeSlotMode::Vanilla) {
             RECT dot{tr.left + 7, (tr.top + tr.bottom) / 2 - 3, tr.left + 13, (tr.top + tr.bottom) / 2 + 3};
             fill_rect_solid(mem, dot, (mode == WardrobeSlotMode::Custom) ? kColGreen : kColGold);
@@ -666,12 +767,18 @@ void SpouseWardrobeOverlay::handle_paint() {
     const auto& slot_items = snap.items_by_slot[sidx];
     const auto& active_choice = snap.active_preset.slots[sidx];
 
-    RECT info_rc{rx, body_top, rx + rw, body_top + 58};
+    RECT info_rc{rx, body_top, rx + rw, body_top + 56};
     draw_round_box(mem, info_rc, kColPanel, kColBorder, 6);
 
     std::wstring slot_hdr = utf8_to_wide(wardrobe_slot_display_name(selected_slot_)) + L"  -  ";
     COLORREF mode_col = kColMuted;
-    if (active_choice.mode == WardrobeSlotMode::Custom) {
+    if (!snap.config.enabled) {
+        slot_hdr += L"Mod Disabled (enable in Companion tab)";
+        mode_col = kColAccent;
+    } else if (!snap.config.enable_spouse_wardrobe) {
+        slot_hdr += L"Wardrobe Disabled (enable in Companion tab)";
+        mode_col = kColAccent;
+    } else if (active_choice.mode == WardrobeSlotMode::Custom) {
         slot_hdr += L"Custom: " + utf8_to_wide(active_choice.part_name);
         mode_col = kColGreen;
     } else if (active_choice.mode == WardrobeSlotMode::Hidden) {
@@ -687,7 +794,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     const std::wstring live_txt = live_mesh.empty()
         ? L"Currently equipped mesh: (none / default body)"
         : (L"Currently equipped mesh: " + utf8_to_wide(live_mesh));
-    draw_text_line(mem, f_small, RECT{info_rc.left + 12, info_rc.top + 30, info_rc.right - 12, info_rc.bottom - 6},
+    draw_text_line(mem, f_small, RECT{info_rc.left + 12, info_rc.top + 29, info_rc.right - 12, info_rc.bottom - 5},
         live_txt, kColMuted);
 
     // Toolbar buttons.
@@ -736,7 +843,7 @@ void SpouseWardrobeOverlay::handle_paint() {
 
     if (slot_items.empty()) {
         draw_text_line(mem, f_norm, RECT{list_rc.left + 16, list_rc.top + 24, list_rc.right - 36, list_rc.top + 56},
-            L"No PartPrefabs loaded yet for this slot (enter the world first).", kColMuted);
+            L"No PartPrefabs loaded yet for this slot (approach or summon your married spouse).", kColMuted);
     } else {
         const int row_left = list_rc.left + 8;
         const int row_right = list_rc.right - scroll_col_w - 10;
@@ -759,11 +866,306 @@ void SpouseWardrobeOverlay::handle_paint() {
             push_hit(rr, HitRect::Kind::PartRow, idx);
         }
     }
+}
+
+void SpouseWardrobeOverlay::paint_companion_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot) {
+    HDC mem = reinterpret_cast<HDC>(hdc_ptr);
+    HFONT f_bold = reinterpret_cast<HFONT>(font_bold_);
+    HFONT f_norm = reinterpret_cast<HFONT>(font_norm_);
+    HFONT f_small = reinterpret_cast<HFONT>(font_small_);
+
+    auto push_hit = [&](const RECT& rc, HitRect::Kind kind, int idx = 0) {
+        hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
+    };
+
+    const int content_w = kWinW - 2 * kPad;
+    int y = body_top;
+
+    // 1. Live Spouse Quick Actions card.
+    RECT act_card{kPad, y, kWinW - kPad, y + 66};
+    draw_round_box(mem, act_card, kColPanel, kColBorder, 6);
+    draw_text_line(mem, f_small, RECT{act_card.left + 12, act_card.top + 4, act_card.right - 12, act_card.top + 22},
+        L"QUICK SPOUSE ACTIONS (ONE-CLICK, NO HOTKEY REQUIRED)", kColGold);
+
+    const bool is_passive = (snap.config.spouse_combat_mode == SpouseCombatMode::Passive);
+    struct ActBtn {
+        std::wstring label;
+        HubActionId id;
+        COLORREF fill;
+        COLORREF border;
+    };
+    const ActBtn actions[6] = {
+        {L"Summon Spouse", HubActionId::SummonSpouse, kColBtnAccent, kColAccent},
+        {snap.spouse_following ? L"Stop Follow" : L"Follow Me", HubActionId::ToggleFollow,
+            snap.spouse_following ? kColToggleOn : kColBtn, snap.spouse_following ? kColGreen : kColBorder},
+        {is_passive ? L"Mode: Passive" : L"Mode: Fight", HubActionId::ToggleCombatMode,
+            is_passive ? RGB(52, 42, 26) : kColToggleOn, is_passive ? kColGold : kColGreen},
+        {L"Ride / Dismount", HubActionId::ToggleRide, kColBtn, kColBorder},
+        {L"Speak Banter", HubActionId::TriggerBanter, kColBtn, kColBorder},
+        {L"Dump Log", HubActionId::DumpStatus, kColBtn, kColBorder},
+    };
+    const int gap = 8;
+    const int aw = (content_w - 20 - 5 * gap) / 6;
+    for (int i = 0; i < 6; ++i) {
+        RECT br{act_card.left + 10 + i * (aw + gap), act_card.top + 26,
+                act_card.left + 10 + i * (aw + gap) + aw, act_card.bottom - 10};
+        draw_round_box(mem, br, actions[i].fill, actions[i].border, 5);
+        draw_text_line(mem, f_bold, br, actions[i].label, kColText, DT_CENTER);
+        push_hit(br, HitRect::Kind::ActionBtn, static_cast<int>(actions[i].id));
+    }
+    y = act_card.bottom + 10;
+
+    // 2. Feature Toggles (2 columns x 10 rows = 20 live switches, auto-saved to NaxSpouseJobs.ini).
+    const auto& c = snap.config;
+    struct ToggleDef {
+        int id;
+        const wchar_t* label;
+        bool on;
+    };
+    const ToggleDef toggles[20] = {
+        {0, L"Master Enabled (All Features)", c.enabled},
+        {1, L"Preserve All 4 Witch Stores", c.preserve_witches},
+        {2, L"Preserve All 171 Job NPCs", c.preserve_all_job_npcs},
+        {3, L"Live Married Guard & Server Mirror", c.live_dynamic_guard},
+        {4, L"Spouse Romance (Hug & CheekKiss)", c.enable_romance_interactions},
+        {5, L"Companion Follow Radial Orders", c.enable_companion_orders},
+        {6, L"Auto-Follow on Summon Spouse", c.auto_follow_on_summon},
+        {7, L"Timed Affection Buff (on Hug/Kiss)", c.enable_affection_buff},
+        {8, L"Dynamic NPC Pronoun Fix (he/she)", c.fix_npc_pronouns},
+        {9, L"Situational Spouse Banter", c.enable_banter},
+        {10, L"Native Vanilla Recorded Voice Barks", c.enable_native_voice_barks},
+        {11, L"Custom Subtitle Banter Bar", c.enable_custom_banter},
+        {12, L"Spouse Combat Control", c.enable_spouse_combat},
+        {13, L"Mirror Player Aggro in Fight Mode", c.sync_player_aggro_in_fight_mode},
+        {14, L"Auto-Equip Configured Weapon", c.auto_equip_weapon},
+        {15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together},
+        {16, L"Auto-Ride When Mounting", c.auto_ride_with_player},
+        {17, L"Enable Live Spouse Wardrobe", c.enable_spouse_wardrobe},
+        {18, L"Auto-Apply Saved Outfit on Spawn", c.auto_apply_saved_outfit},
+        {19, L"UI Audio Sound Feedback", c.audio_feedback},
+    };
+
+    const int col_gap = 10;
+    const int col_w = (content_w - col_gap) / 2;
+    const int row_h = 31;
+    for (int i = 0; i < 20; ++i) {
+        const int col = i % 2;
+        const int row = i / 2;
+        RECT r{kPad + col * (col_w + col_gap), y + row * row_h,
+               kPad + col * (col_w + col_gap) + col_w, y + row * row_h + 26};
+        draw_round_box(mem, r, toggles[i].on ? kColToggleOn : kColCard,
+            toggles[i].on ? kColGreen : kColBorder, 5);
+        RECT badge{r.left + 8, r.top + 6, r.left + 20, r.bottom - 6};
+        draw_round_box(mem, badge, toggles[i].on ? kColGreen : kColBtn,
+            toggles[i].on ? kColGreen : kColBorder, 3);
+        draw_text_line(mem, f_norm, RECT{r.left + 28, r.top, r.right - 8, r.bottom},
+            toggles[i].label, toggles[i].on ? kColText : kColMuted);
+        push_hit(r, HitRect::Kind::ToggleChip, toggles[i].id);
+    }
+    y += 10 * row_h + 6;
+
+    // 3. Compact timing steppers card at bottom of Companion tab.
+    if (y + 44 <= body_bot) {
+        RECT st_card{kPad, y, kWinW - kPad, body_bot};
+        draw_round_box(mem, st_card, kColPanel, kColBorder, 6);
+        struct StepDef {
+            int id;
+            const wchar_t* label;
+            uint32_t value;
+        };
+        const StepDef steps[3] = {
+            {0, L"Banter Cooldown", c.banter_cooldown_seconds},
+            {1, L"Idle Banter", c.idle_banter_interval_seconds},
+            {2, L"Buff Cooldown", c.affection_buff_cooldown_seconds},
+        };
+        const int sw = (content_w - 20 - 2 * 10) / 3;
+        const int cy = (st_card.top + st_card.bottom) / 2;
+        for (int i = 0; i < 3; ++i) {
+            const int sx = st_card.left + 10 + i * (sw + 10);
+            draw_text_line(mem, f_small, RECT{sx, cy - 12, sx + 105, cy + 12}, steps[i].label, kColMuted);
+            RECT mrc{sx + 106, cy - 11, sx + 128, cy + 11};
+            draw_round_box(mem, mrc, kColBtn, kColBorder, 4);
+            draw_text_line(mem, f_bold, mrc, L"-", kColText, DT_CENTER);
+            push_hit(mrc, HitRect::Kind::StepperMinus, steps[i].id);
+
+            wchar_t vbuf[24]{};
+            swprintf_s(vbuf, L"%us", steps[i].value);
+            draw_text_line(mem, f_bold, RECT{sx + 130, cy - 11, sx + sw - 26, cy + 11}, vbuf, kColGold, DT_CENTER);
+
+            RECT prc{sx + sw - 24, cy - 11, sx + sw - 2, cy + 11};
+            draw_round_box(mem, prc, kColBtn, kColBorder, 4);
+            draw_text_line(mem, f_bold, prc, L"+", kColText, DT_CENTER);
+            push_hit(prc, HitRect::Kind::StepperPlus, steps[i].id);
+        }
+    }
+}
+
+void SpouseWardrobeOverlay::paint_hotkeys_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot) {
+    HDC mem = reinterpret_cast<HDC>(hdc_ptr);
+    HFONT f_bold = reinterpret_cast<HFONT>(font_bold_);
+    HFONT f_small = reinterpret_cast<HFONT>(font_small_);
+
+    auto push_hit = [&](const RECT& rc, HitRect::Kind kind, int idx = 0) {
+        hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
+    };
+
+    RECT card{kPad, body_top, kWinW - kPad, body_bot};
+    draw_round_box(mem, card, kColPanel, kColBorder, 6);
+
+    draw_text_line(mem, f_small, RECT{card.left + 14, card.top + 8, card.right - 14, card.top + 26},
+        L"CLICK ANY ROW TO REBIND LIVE (SUPPORTS CTRL/ALT/SHIFT CHORDS  |  ESC = CANCEL  |  BACKSPACE = CLEAR)",
+        kColGold);
+
+    struct HkRowDef {
+        int slot;
+        const wchar_t* title;
+        const wchar_t* desc;
+        bool required;
+    };
+    const HkRowDef rows[kHubHotkeySlotCount] = {
+        {0, L"Open SpouseJobs Hub", L"Opens this 3-tab Dark-Mode UI (default Ctrl+F2)", true},
+        {1, L"Open Wardrobe Directly", L"Optional shortcut directly to the Spouse Wardrobe tab", false},
+        {2, L"Summon Spouse", L"Spawns your married spouse directly at your location", false},
+        {3, L"Toggle Spouse Follow", L"Joins or leaves your native Party follow & combat assist", false},
+        {4, L"Toggle Combat Mode", L"Switches live between Fight Together and Passive mode", false},
+        {5, L"Toggle Ride Together", L"Mounts or dismounts your spouse on your Horse or Wyvern", false},
+        {6, L"Trigger Spouse Banter", L"Plays an on-demand voiced bark and custom subtitle line", false},
+        {7, L"Equip Spouse Weapon", L"Equips configured SpouseWeaponItemKey onto your spouse", false},
+        {8, L"Toggle Mod Enabled", L"Master enable/disable switch for Nax-SpouseJobs", false},
+        {9, L"Dump Spouse Diagnostics", L"Logs active spouse state and job tables to NaxSpouseJobs.log", false},
+    };
+
+    const int cap_slot = capture_hotkey_slot_.load(std::memory_order_acquire);
+    const uint32_t live_mods = live_capture_mods_.load(std::memory_order_acquire);
+    const int start_y = card.top + 32;
+    const int rh = 40;
+
+    for (int i = 0; i < kHubHotkeySlotCount; ++i) {
+        const int ry = start_y + i * rh;
+        if (ry + 34 > card.bottom - 6) break;
+        const bool is_cap = (cap_slot == rows[i].slot);
+        RECT row_rc{card.left + 12, ry, card.right - 82, ry + 34};
+        draw_round_box(mem, row_rc, is_cap ? kColCapture : kColCard, is_cap ? kColGold : kColBorder, 5);
+
+        draw_text_line(mem, f_bold, RECT{row_rc.left + 12, row_rc.top + 2, row_rc.left + 215, row_rc.top + 19},
+            rows[i].title, kColText);
+        draw_text_line(mem, f_small, RECT{row_rc.left + 12, row_rc.top + 17, row_rc.right - 170, row_rc.bottom - 2},
+            rows[i].desc, kColMuted);
+
+        const uint32_t hk = get_hotkey_by_slot(snap.config, rows[i].slot);
+        std::wstring key_label;
+        if (is_cap) {
+            key_label = nax::hk::format_capture_prompt_w(live_mods);
+        } else {
+            key_label = utf8_to_wide(hotkey_name(hk));
+        }
+
+        RECT pill{row_rc.right - 160, row_rc.top + 5, row_rc.right - 8, row_rc.bottom - 5};
+        draw_round_box(mem, pill, is_cap ? kColBtnAccent : kColBtn, is_cap ? kColGold : (hk != 0u ? kColGreen : kColBorder), 4);
+        draw_text_line(mem, f_bold, pill, key_label, is_cap ? kColGold : (hk != 0u ? kColText : kColMuted), DT_CENTER);
+        push_hit(row_rc, HitRect::Kind::HotkeyRow, rows[i].slot);
+
+        RECT clr_rc{card.right - 74, ry + 3, card.right - 12, ry + 31};
+        draw_round_box(mem, clr_rc, kColBtn, kColBorder, 4);
+        draw_text_line(mem, f_small, clr_rc, rows[i].required ? L"Default" : L"Clear", kColMuted, DT_CENTER);
+        push_hit(clr_rc, HitRect::Kind::HotkeyClear, rows[i].slot);
+    }
+}
+
+void SpouseWardrobeOverlay::handle_paint() {
+    HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+    if (!h || !IsWindow(h)) return;
+
+    WardrobeUiSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snap = snap_;
+    }
+
+    HDC screen_dc = GetDC(h);
+    if (!screen_dc) return;
+    HDC mem = CreateCompatibleDC(screen_dc);
+    HBITMAP bmp = CreateCompatibleBitmap(screen_dc, kWinW, kWinH);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    hit_rects_.clear();
+    auto push_hit = [&](const RECT& rc, HitRect::Kind kind, int idx = 0) {
+        hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
+    };
+
+    HFONT f_title = reinterpret_cast<HFONT>(font_title_);
+    HFONT f_bold = reinterpret_cast<HFONT>(font_bold_);
+    HFONT f_small = reinterpret_cast<HFONT>(font_small_);
+
+    RECT full{0, 0, kWinW, kWinH};
+    fill_rect_solid(mem, full, kColBg);
+    draw_round_box(mem, full, kColBg, kColBorder, 8);
+
+    // Header bar.
+    RECT hdr{1, 1, kWinW - 1, kHeaderH};
+    fill_rect_solid(mem, hdr, kColPanel);
+    RECT acc_line{1, kHeaderH - 2, kWinW - 1, kHeaderH};
+    fill_rect_solid(mem, acc_line, kColAccent);
+
+    draw_text_line(mem, f_title, RECT{kPad + 4, 4, 340, kHeaderH - 4},
+        L"Nax-SpouseJobs v1.6.1  |  Spouse Hub", kColText);
+
+    std::wstring status_pill;
+    COLORREF status_col = kColMuted;
+    if (!snap.config.enabled) {
+        status_pill = L"Plugin Paused (Enabled=0)";
+        status_col = kColAccent;
+    } else if (!snap.has_live_spouse) {
+        status_pill = L"No Married Spouse Nearby (Click Companion -> Summon)";
+        status_col = kColGold;
+    } else {
+        const wchar_t* gtxt = (snap.spouse_gender == NpcGender::Male) ? L"Male" : L"Female";
+        status_pill = utf8_to_wide(snap.spouse_name) + L"  (" + gtxt + L")";
+        status_col = kColGreen;
+    }
+    draw_text_line(mem, f_bold, RECT{345, 4, kWinW - 48, kHeaderH - 4}, status_pill, status_col, DT_RIGHT);
+
+    RECT close_rc{kWinW - 36, 9, kWinW - 10, 35};
+    draw_round_box(mem, close_rc, kColBtn, kColBorder, 5);
+    draw_text_line(mem, f_bold, close_rc, L"X", kColText, DT_CENTER);
+    push_hit(close_rc, HitRect::Kind::CloseBtn);
+
+    // Top Navigation Tabs (Wardrobe | Companion & Features | Hotkeys).
+    const int cur_tab = active_tab_.load(std::memory_order_acquire);
+    const wchar_t* tab_labels[3] = {
+        L"1. Spouse Wardrobe (Outfits)",
+        L"2. Companion & Features",
+        L"3. Hotkeys (Click to Rebind)",
+    };
+    const int tab_top = kHeaderH + 8;
+    const int tab_bot = tab_top + kTabBarH - 6;
+    const int tgap = 8;
+    const int tw = (kWinW - 2 * kPad - 2 * tgap) / 3;
+    for (int i = 0; i < 3; ++i) {
+        RECT tr{kPad + i * (tw + tgap), tab_top, kPad + i * (tw + tgap) + tw, tab_bot};
+        const bool sel = (cur_tab == i);
+        draw_round_box(mem, tr, sel ? kColRowActive : kColPanel, sel ? kColAccent : kColBorder, 5);
+        draw_text_line(mem, sel ? f_bold : f_small, tr, tab_labels[i], sel ? kColText : kColMuted, DT_CENTER);
+        push_hit(tr, HitRect::Kind::NavTab, i);
+    }
+
+    const int body_top = tab_bot + 8;
+    const int body_bot = kWinH - 32;
+
+    if (cur_tab == static_cast<int>(HubTab::Wardrobe)) {
+        paint_wardrobe_tab(mem, snap, body_top, body_bot);
+    } else if (cur_tab == static_cast<int>(HubTab::Companion)) {
+        paint_companion_tab(mem, snap, body_top, body_bot);
+    } else {
+        paint_hotkeys_tab(mem, snap, body_top, body_bot);
+    }
 
     // Footer bar.
+    const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
     wchar_t foot_buf[256]{};
     swprintf_s(foot_buf,
-        L"Live preview on spouse  |  Auto-saves to NaxSpouseOutfits.ini  |  %zu parts loaded  |  ESC to close",
+        L"Menu: %ls  |  ESC to close  |  Changes auto-save to NaxSpouseJobs.ini & NaxSpouseOutfits.ini  |  %zu parts loaded",
+        menu_hk.c_str(),
         snap.total_catalog_parts);
     draw_text_line(mem, f_small, RECT{kPad + 4, body_bot + 6, kWinW - kPad - 4, kWinH - 6}, foot_buf, kColMuted);
 

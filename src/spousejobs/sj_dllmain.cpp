@@ -29,6 +29,7 @@ uint64_t g_last_catalog_attempt_ms = 0;
 uint64_t g_last_guard_ms = 0;
 bool g_in_tick = false;
 bool g_tables_reconciled = false;
+bool g_prev_menu_down = false;
 bool g_prev_toggle_down = false;
 bool g_prev_dump_down = false;
 bool g_prev_summon_down = false;
@@ -39,6 +40,10 @@ bool g_prev_equip_weapon_down = false;
 bool g_prev_ride_down = false;
 bool g_prev_wardrobe_down = false;
 bool g_prev_esc_down = false;
+
+int g_capture_active_slot = -1;
+bool g_capture_prev_down[256] = {};
+uint64_t g_post_capture_cooldown_until_ms = 0;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -90,6 +95,7 @@ bool is_current_process_foreground() noexcept {
 }
 
 void sync_hotkeys() noexcept {
+    g_prev_menu_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_menu);
     g_prev_toggle_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle);
     g_prev_dump_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_dump);
     g_prev_summon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_summon);
@@ -100,6 +106,81 @@ void sync_hotkeys() noexcept {
     g_prev_ride_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_ride);
     g_prev_wardrobe_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_wardrobe);
     g_prev_esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+}
+
+bool poll_hub_hotkey_capture(uint64_t now_ms, bool& out_config_changed) noexcept {
+    out_config_changed = false;
+    const int cap_slot = g_bridge.is_wardrobe_overlay_visible() ? g_bridge.hub_capture_hotkey_slot() : -1;
+    if (cap_slot < 0) {
+        g_capture_active_slot = -1;
+        return false;
+    }
+    if (g_capture_active_slot != cap_slot) {
+        g_capture_active_slot = cap_slot;
+        for (int vk = 1; vk < 255; ++vk) {
+            g_capture_prev_down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+        g_bridge.set_hub_live_capture_mods(nax::hk::current_async_modifiers());
+        return true;
+    }
+
+    const uint32_t live_mods = nax::hk::current_async_modifiers();
+    g_bridge.set_hub_live_capture_mods(live_mods);
+
+    auto rising = [](int vk) -> bool {
+        const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        const bool fired = down && !g_capture_prev_down[vk];
+        g_capture_prev_down[vk] = down;
+        return fired;
+    };
+
+    if (rising(VK_ESCAPE)) {
+        g_bridge.finish_hub_hotkey_capture();
+        g_capture_active_slot = -1;
+        g_post_capture_cooldown_until_ms = now_ms + 250u;
+        sync_hotkeys();
+        return true;
+    }
+
+    if (live_mods == 0u && (rising(VK_BACK) || rising(VK_DELETE))) {
+        if (nax::sj::assign_hub_hotkey_slot(g_cfg, cap_slot, 0u)) {
+            out_config_changed = true;
+        }
+        g_bridge.finish_hub_hotkey_capture();
+        g_capture_active_slot = -1;
+        g_post_capture_cooldown_until_ms = now_ms + 250u;
+        sync_hotkeys();
+        return true;
+    }
+
+    for (int vk = 1; vk < 255; ++vk) {
+        if (vk == VK_ESCAPE || vk == VK_BACK || (vk == VK_DELETE && live_mods == 0u) ||
+            vk == VK_LBUTTON || vk == VK_RBUTTON || nax::hk::is_modifier_vk(static_cast<uint32_t>(vk))) {
+            g_capture_prev_down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            continue;
+        }
+        if (rising(vk)) {
+            const uint32_t chord = nax::hk::make_chord(static_cast<uint32_t>(vk), live_mods);
+            if (nax::sj::is_supported_hotkey(chord)) {
+                if (nax::sj::assign_hub_hotkey_slot(g_cfg, cap_slot, chord)) {
+                    out_config_changed = true;
+                    g_bridge.finish_hub_hotkey_capture();
+                    g_capture_active_slot = -1;
+                    g_post_capture_cooldown_until_ms = now_ms + 250u;
+                    sync_hotkeys();
+                    if (g_cfg.audio_feedback) {
+                        nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
+                    }
+                    return true;
+                }
+                if (g_cfg.audio_feedback) {
+                    nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
+                }
+                return true;
+            }
+        }
+    }
+    return true;
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -161,12 +242,14 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool needs_reconcile = !g_tables_reconciled;
     if (maybe_hot_reload_config(now_ms)) {
         needs_reconcile = true;
+        g_bridge.push_hub_config_snapshot(g_cfg, true);
     }
 
     // 2. Drain any server-shard dynamic guard feedback.
     g_bridge.drain_server_feedback(g_cfg, now_ms);
 
     // 3. Process optional hotkeys while foreground (exact modifier match per bound chord).
+    bool menu_pressed = false;
     bool summon_pressed = false;
     bool follow_pressed = false;
     bool banter_pressed = false;
@@ -174,50 +257,68 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool equip_weapon_pressed = false;
     bool ride_pressed = false;
     bool wardrobe_pressed = false;
+    bool dump_pressed = false;
     if (is_current_process_foreground()) {
-        if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
-            g_cfg.enabled = !g_cfg.enabled;
-            needs_reconcile = true;
+        bool capture_saved_cfg = false;
+        const bool capturing = poll_hub_hotkey_capture(now_ms, capture_saved_cfg);
+        if (capture_saved_cfg) {
             if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
                 get_file_mtime(g_ini_path, g_ini_mtime);
             }
-            if (g_cfg.audio_feedback) {
-                nax::play_ui_sound_async(g_cfg.enabled ? nax::UiSoundKind::ToggleOn : nax::UiSoundKind::ToggleOff);
+            g_bridge.push_hub_config_snapshot(g_cfg, true);
+        }
+        if (capturing || now_ms < g_post_capture_cooldown_until_ms) {
+            sync_hotkeys();
+        } else {
+            if (consume_rising_edge(g_cfg.hotkey_menu, g_prev_menu_down)) {
+                menu_pressed = true;
             }
-        }
-        if (consume_rising_edge(g_cfg.hotkey_dump, g_prev_dump_down)) {
-            g_bridge.dump_diagnostics(g_cfg);
-            if (g_cfg.audio_feedback) {
-                nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+            if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
+                g_cfg.enabled = !g_cfg.enabled;
+                needs_reconcile = true;
+                if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
+                    get_file_mtime(g_ini_path, g_ini_mtime);
+                }
+                g_bridge.push_hub_config_snapshot(g_cfg, true);
+                if (g_cfg.audio_feedback) {
+                    nax::play_ui_sound_async(g_cfg.enabled ? nax::UiSoundKind::ToggleOn : nax::UiSoundKind::ToggleOff);
+                }
             }
+            if (consume_rising_edge(g_cfg.hotkey_dump, g_prev_dump_down)) {
+                dump_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_summon, g_prev_summon_down)) {
+                summon_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_toggle_follow, g_prev_follow_down)) {
+                follow_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_banter, g_prev_banter_down)) {
+                banter_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_toggle_combat_mode, g_prev_combat_mode_down)) {
+                combat_mode_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_equip_weapon, g_prev_equip_weapon_down)) {
+                equip_weapon_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_toggle_ride, g_prev_ride_down)) {
+                ride_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_wardrobe, g_prev_wardrobe_down)) {
+                wardrobe_pressed = true;
+            }
+            const bool esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            if (esc_down && !g_prev_esc_down && g_bridge.is_wardrobe_overlay_visible()) {
+                g_bridge.hide_wardrobe_overlay();
+            }
+            g_prev_esc_down = esc_down;
         }
-        if (consume_rising_edge(g_cfg.hotkey_summon, g_prev_summon_down)) {
-            summon_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_toggle_follow, g_prev_follow_down)) {
-            follow_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_banter, g_prev_banter_down)) {
-            banter_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_toggle_combat_mode, g_prev_combat_mode_down)) {
-            combat_mode_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_equip_weapon, g_prev_equip_weapon_down)) {
-            equip_weapon_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_toggle_ride, g_prev_ride_down)) {
-            ride_pressed = true;
-        }
-        if (consume_rising_edge(g_cfg.hotkey_wardrobe, g_prev_wardrobe_down)) {
-            wardrobe_pressed = true;
-        }
-        const bool esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        if (esc_down && !g_prev_esc_down && g_bridge.is_wardrobe_overlay_visible()) {
-            g_bridge.hide_wardrobe_overlay();
-        }
-        g_prev_esc_down = esc_down;
     } else {
+        if (g_capture_active_slot >= 0) {
+            g_bridge.finish_hub_hotkey_capture();
+            g_capture_active_slot = -1;
+        }
         sync_hotkeys();
     }
 
@@ -253,6 +354,64 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         g_bridge.hide_wardrobe_overlay();
         return;
     }
+    if (menu_pressed) {
+        g_bridge.toggle_hub_overlay(g_cfg);
+        if (g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (wardrobe_pressed) {
+        g_bridge.toggle_wardrobe_overlay(g_cfg);
+        if (g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+
+    static uint64_t g_last_wardrobe_ms = 0;
+    if (g_last_wardrobe_ms == 0 || (now_ms >= g_last_wardrobe_ms && (now_ms - g_last_wardrobe_ms) >= 50u)) {
+        g_last_wardrobe_ms = now_ms;
+        bool hub_cfg_changed = false;
+        const bool prev_combat_enabled = g_cfg.enable_spouse_combat;
+        const auto prev_combat_mode = g_cfg.spouse_combat_mode;
+        const bool prev_sync_aggro = g_cfg.sync_player_aggro_in_fight_mode;
+        std::vector<nax::sj::HubActionId> hub_actions;
+        g_bridge.update_wardrobe(g_cfg, now_ms, hub_cfg_changed, hub_actions);
+        if (hub_cfg_changed) {
+            if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
+                get_file_mtime(g_ini_path, g_ini_mtime);
+            }
+            sync_hotkeys();
+            nax::sj::ReconcileSummary summary{};
+            if (g_bridge.reconcile_character_tables(g_cfg, false, summary)) {
+                g_bridge.sync_romance_settings(g_cfg);
+            }
+            if (g_cfg.enabled &&
+                (prev_combat_enabled != g_cfg.enable_spouse_combat ||
+                 prev_combat_mode != g_cfg.spouse_combat_mode ||
+                 prev_sync_aggro != g_cfg.sync_player_aggro_in_fight_mode)) {
+                g_bridge.request_sync_spouse_combat(g_cfg, now_ms);
+            }
+            g_bridge.push_hub_config_snapshot(g_cfg, true);
+        }
+        for (const auto act : hub_actions) {
+            switch (act) {
+                case nax::sj::HubActionId::SummonSpouse: summon_pressed = true; break;
+                case nax::sj::HubActionId::ToggleFollow: follow_pressed = true; break;
+                case nax::sj::HubActionId::ToggleCombatMode: combat_mode_pressed = true; break;
+                case nax::sj::HubActionId::ToggleRide: ride_pressed = true; break;
+                case nax::sj::HubActionId::TriggerBanter: banter_pressed = true; break;
+                case nax::sj::HubActionId::EquipWeapon: equip_weapon_pressed = true; break;
+                case nax::sj::HubActionId::DumpStatus: dump_pressed = true; break;
+            }
+        }
+    }
+
+    if (dump_pressed) {
+        g_bridge.dump_diagnostics(g_cfg);
+        if (g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
     if (summon_pressed && g_cfg.enabled) {
         if (g_bridge.request_summon_spouse(g_cfg.auto_follow_on_summon, now_ms) && g_cfg.audio_feedback) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
@@ -276,6 +435,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         nax::Logger::instance().info("ToggleSpouseCombatMode: switched to %s.",
             g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Passive ? "Passive (Stay Out of Fights)" : "Fight (Fight Together)");
         g_bridge.request_sync_spouse_combat(g_cfg, now_ms);
+        g_bridge.push_hub_config_snapshot(g_cfg, true);
         if (g_cfg.audio_feedback) {
             nax::play_ui_sound_async(g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Fight
                 ? nax::UiSoundKind::ToggleOn : nax::UiSoundKind::ToggleOff);
@@ -290,17 +450,6 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         if (g_bridge.request_toggle_spouse_ride(now_ms) && g_cfg.audio_feedback) {
             nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
         }
-    }
-    if (wardrobe_pressed && g_cfg.enabled && g_cfg.enable_spouse_wardrobe) {
-        g_bridge.toggle_wardrobe_overlay(g_cfg);
-        if (g_cfg.audio_feedback) {
-            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
-        }
-    }
-    static uint64_t g_last_wardrobe_ms = 0;
-    if (g_last_wardrobe_ms == 0 || (now_ms >= g_last_wardrobe_ms && (now_ms - g_last_wardrobe_ms) >= 50u)) {
-        g_last_wardrobe_ms = now_ms;
-        g_bridge.update_wardrobe(g_cfg, now_ms);
     }
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
@@ -330,7 +479,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.6.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.6.1 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);

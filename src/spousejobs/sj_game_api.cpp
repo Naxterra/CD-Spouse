@@ -5138,16 +5138,28 @@ void SpouseJobsBridge::shutdown_wardrobe_ui() noexcept {
     wardrobe_overlay_.stop();
 }
 
-void SpouseJobsBridge::toggle_wardrobe_overlay(const SpouseJobsConfig& cfg) {
-    if (!cfg.enabled || !cfg.enable_spouse_wardrobe) {
-        wardrobe_overlay_.set_visible(false);
-        return;
-    }
-    if (!wardrobe_catalog_built_) {
+void SpouseJobsBridge::toggle_hub_overlay(const SpouseJobsConfig& cfg) {
+    if (!wardrobe_catalog_built_ && cfg.enable_spouse_wardrobe) {
         build_wardrobe_catalog_once();
     }
     publish_wardrobe_snapshot(cfg, true);
     wardrobe_overlay_.toggle_visible();
+}
+
+void SpouseJobsBridge::toggle_wardrobe_overlay(const SpouseJobsConfig& cfg) {
+    if (!wardrobe_catalog_built_ && cfg.enable_spouse_wardrobe) {
+        build_wardrobe_catalog_once();
+    }
+    publish_wardrobe_snapshot(cfg, true);
+    if (wardrobe_overlay_.is_visible()) {
+        wardrobe_overlay_.set_visible(false);
+    } else {
+        wardrobe_overlay_.open_tab(HubTab::Wardrobe);
+    }
+}
+
+void SpouseJobsBridge::push_hub_config_snapshot(const SpouseJobsConfig& cfg, bool world_ready) {
+    publish_wardrobe_snapshot(cfg, world_ready);
 }
 
 void SpouseJobsBridge::hide_wardrobe_overlay() noexcept {
@@ -5420,12 +5432,13 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     snap.world_ready = world_ready;
     snap.wardrobe_api_ready = syms_.can_customize_spouse_wardrobe();
     snap.has_live_spouse = (wardrobe_last_spouse_actor_key_ != 0 && wardrobe_last_spouse_char_idx_ != kInvalidIndex16);
+    snap.spouse_following = spouse_following_;
     snap.spouse_char_idx = wardrobe_last_spouse_char_idx_;
     snap.spouse_actor_key = wardrobe_last_spouse_actor_key_;
     snap.spouse_gender = wardrobe_last_spouse_gender_;
     snap.spouse_name = wardrobe_last_spouse_name_;
     snap.total_catalog_parts = wardrobe_catalog_.size();
-    snap.toggle_hotkey = cfg.hotkey_wardrobe;
+    snap.config = cfg;
     snap.live_attached_part = wardrobe_last_live_parts_;
 
     if (snap.has_live_spouse) {
@@ -5448,10 +5461,51 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     wardrobe_overlay_.update_snapshot(snap);
 }
 
-void SpouseJobsBridge::update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+void SpouseJobsBridge::update_wardrobe(
+    SpouseJobsConfig& cfg,
+    uint64_t now_ms,
+    bool& out_config_changed,
+    std::vector<HubActionId>& out_actions) {
+    out_config_changed = false;
+    out_actions.clear();
+
+    // Always drain Hub config and action commands even when plugin or wardrobe is paused or no spouse is nearby.
+    const auto all_cmds = wardrobe_overlay_.drain_commands();
+    std::vector<WardrobeUiCommand> wardrobe_cmds;
+    bool snapshot_needs_push = wardrobe_outfits_dirty_for_ui_;
+    wardrobe_outfits_dirty_for_ui_ = false;
+
+    for (const auto& cmd : all_cmds) {
+        if (cmd.kind == WardrobeUiCommand::Kind::ToggleConfigField) {
+            if (apply_hub_toggle_field(cfg, cmd.field_id)) {
+                out_config_changed = true;
+                snapshot_needs_push = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::StepConfigField) {
+            if (apply_hub_step_field(cfg, cmd.field_id, cmd.step_delta)) {
+                out_config_changed = true;
+                snapshot_needs_push = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::ClearHotkeySlot) {
+            if (assign_hub_hotkey_slot(cfg, cmd.field_id, 0u)) {
+                out_config_changed = true;
+                snapshot_needs_push = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::TriggerAction) {
+            out_actions.push_back(cmd.action);
+            snapshot_needs_push = true;
+        } else {
+            wardrobe_cmds.push_back(cmd);
+        }
+    }
+
     if (!cfg.enabled || !cfg.enable_spouse_wardrobe || !syms_.can_customize_spouse_wardrobe()) {
-        if (wardrobe_overlay_.is_visible()) {
-            wardrobe_overlay_.set_visible(false);
+        if (!wardrobe_cmds.empty()) {
+            snapshot_needs_push = true;
+        }
+        if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 1000u)) {
+            last_wardrobe_snapshot_ms_ = now_ms;
+            publish_wardrobe_snapshot(cfg, true);
         }
         return;
     }
@@ -5460,15 +5514,16 @@ void SpouseJobsBridge::update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now
         build_wardrobe_catalog_once();
     }
     reload_wardrobe_outfits_if_changed(now_ms);
+    if (wardrobe_outfits_dirty_for_ui_) {
+        snapshot_needs_push = true;
+        wardrobe_outfits_dirty_for_ui_ = false;
+    }
 
     // 1. Locate nearby spawned married spouse (up to 60m) and resolve her CharacterPartManager.
     LiveMarriedSpouseInfo spouse{};
     void* part_mgr = nullptr;
     const bool found_spouse = seh_find_live_married_spouse(syms_, 6000.0f * 6000.0f, spouse) &&
         seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
-
-    bool snapshot_needs_push = wardrobe_outfits_dirty_for_ui_;
-    wardrobe_outfits_dirty_for_ui_ = false;
 
     if (!found_spouse) {
         if (wardrobe_last_spouse_actor_key_ != 0) {
@@ -5478,8 +5533,9 @@ void SpouseJobsBridge::update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now
             for (auto& s : wardrobe_last_live_parts_) s.clear();
             snapshot_needs_push = true;
         }
-        // Drain and ignore stale commands while no spouse is spawned.
-        (void)wardrobe_overlay_.drain_commands();
+        if (!wardrobe_cmds.empty()) {
+            snapshot_needs_push = true;
+        }
         if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 1000u)) {
             last_wardrobe_snapshot_ms_ = now_ms;
             publish_wardrobe_snapshot(cfg, true);
@@ -5539,53 +5595,54 @@ void SpouseJobsBridge::update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now
         }
     }
 
-    // 4. Execute any interactive commands queued from the Dark-Mode Wardrobe overlay on the simulation thread,
+    // 4. Execute any interactive Wardrobe commands queued from the overlay on the simulation thread,
     // strictly after the catalog and vanilla snapshot are ready so vanilla parts can never be poisoned.
-    const auto cmds = (wardrobe_catalog_built_ && has_vanilla_snapshot)
-        ? wardrobe_overlay_.drain_commands()
-        : std::vector<WardrobeUiCommand>{};
     bool outfits_modified = false;
-    for (const auto& cmd : cmds) {
-        if (cmd.kind == WardrobeUiCommand::Kind::ResetAll) {
-            WardrobeSlotChoice vanilla{};
-            bool all_ok = true;
-            for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
-                if (!apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx,
-                        static_cast<WardrobeSlot>(i), vanilla)) {
-                    all_ok = false;
+    if (wardrobe_catalog_built_ && has_vanilla_snapshot) {
+        for (const auto& cmd : wardrobe_cmds) {
+            if (cmd.kind == WardrobeUiCommand::Kind::ResetAll) {
+                WardrobeSlotChoice vanilla{};
+                bool all_ok = true;
+                for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
+                    if (!apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx,
+                            static_cast<WardrobeSlot>(i), vanilla)) {
+                        all_ok = false;
+                    }
+                }
+                if (all_ok) {
+                    wardrobe_outfits_.reset_spouse(spouse.spouse_char_idx);
+                    outfits_modified = true;
+                    nax::Logger::instance().info(
+                        "Wardrobe: reset all outfit slots to vanilla on '%s' (charIdx=%u).",
+                        wardrobe_last_spouse_name_.c_str(),
+                        static_cast<unsigned>(spouse.spouse_char_idx));
+                } else {
+                    nax::Logger::instance().warn(
+                        "Wardrobe: one or more slots failed to restore vanilla on '%s' (charIdx=%u).",
+                        wardrobe_last_spouse_name_.c_str(),
+                        static_cast<unsigned>(spouse.spouse_char_idx));
+                    snapshot_needs_push = true;
+                }
+            } else {
+                WardrobeSlotChoice choice{};
+                if (cmd.kind == WardrobeUiCommand::Kind::HideSlot) {
+                    choice.mode = WardrobeSlotMode::Hidden;
+                } else if (cmd.kind == WardrobeUiCommand::Kind::SelectPart) {
+                    choice.mode = WardrobeSlotMode::Custom;
+                    choice.part_name = cmd.part_name;
+                } else {
+                    choice.mode = WardrobeSlotMode::Vanilla;
+                }
+                if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, cmd.slot, choice)) {
+                    wardrobe_outfits_.set_slot_choice(spouse.spouse_char_idx, cmd.slot, choice);
+                    outfits_modified = true;
+                } else {
+                    snapshot_needs_push = true;
                 }
             }
-            if (all_ok) {
-                wardrobe_outfits_.reset_spouse(spouse.spouse_char_idx);
-                outfits_modified = true;
-                nax::Logger::instance().info(
-                    "Wardrobe: reset all outfit slots to vanilla on '%s' (charIdx=%u).",
-                    wardrobe_last_spouse_name_.c_str(),
-                    static_cast<unsigned>(spouse.spouse_char_idx));
-            } else {
-                nax::Logger::instance().warn(
-                    "Wardrobe: one or more slots failed to restore vanilla on '%s' (charIdx=%u).",
-                    wardrobe_last_spouse_name_.c_str(),
-                    static_cast<unsigned>(spouse.spouse_char_idx));
-                snapshot_needs_push = true;
-            }
-        } else {
-            WardrobeSlotChoice choice{};
-            if (cmd.kind == WardrobeUiCommand::Kind::HideSlot) {
-                choice.mode = WardrobeSlotMode::Hidden;
-            } else if (cmd.kind == WardrobeUiCommand::Kind::SelectPart) {
-                choice.mode = WardrobeSlotMode::Custom;
-                choice.part_name = cmd.part_name;
-            } else {
-                choice.mode = WardrobeSlotMode::Vanilla;
-            }
-            if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, cmd.slot, choice)) {
-                wardrobe_outfits_.set_slot_choice(spouse.spouse_char_idx, cmd.slot, choice);
-                outfits_modified = true;
-            } else {
-                snapshot_needs_push = true;
-            }
         }
+    } else if (!wardrobe_cmds.empty()) {
+        snapshot_needs_push = true;
     }
 
     if (outfits_modified) {

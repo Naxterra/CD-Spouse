@@ -48,6 +48,8 @@ struct SpouseJobsConfig {
     bool enable_spouse_wardrobe = true;
     bool auto_apply_saved_outfit = true;
 
+    // Unified Dark-Mode Hub Menu hotkey (Ctrl+F2 by default, disjoint from all sibling mods).
+    uint32_t hotkey_menu = 0x00010071u;     // Ctrl+F2 (kModCtrl | VK_F2)
     uint32_t hotkey_toggle = 0;             // None by default (no collision with sibling plugins)
     uint32_t hotkey_dump = 0;               // None by default
     uint32_t hotkey_summon = 0;             // None by default (no collision with sibling plugins)
@@ -65,10 +67,16 @@ enum class ConfigLoadStatus {
     FailedToWriteDefault,
 };
 
+constexpr int kHubHotkeySlotCount = 10;
+
 SpouseJobsConfig default_config() noexcept;
 SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept;
 SpouseJobsConfig parse_config_text(const std::string& text);
 std::string serialize_config(const SpouseJobsConfig& cfg);
+
+bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept;
+bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noexcept;
+bool assign_hub_hotkey_slot(SpouseJobsConfig& cfg, int slot, uint32_t chord) noexcept;
 
 ConfigLoadStatus load_or_create_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg);
 bool reload_config_file(const std::wstring& path, SpouseJobsConfig& out_cfg);

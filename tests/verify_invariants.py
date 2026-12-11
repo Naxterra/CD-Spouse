@@ -20,7 +20,7 @@ MOD_SPECS = {
         "aob_script": ROOT / "tests" / "verify_spousejobs_aobs.py",
         "binary": ROOT / "dist" / "NaxSpouseJobs.asi",
         "ini": ROOT / "dist" / "NaxSpouseJobs.ini",
-        "hotkey_keys": {"ToggleEnabled", "DumpSpouseStatus", "SummonSpouse", "ToggleSpouseFollow", "TriggerSpouseBanter", "ToggleSpouseCombatMode", "EquipSpouseWeapon", "ToggleSpouseRide", "ToggleSpouseWardrobe"},
+        "hotkey_keys": {"ToggleMenu", "ToggleEnabled", "DumpSpouseStatus", "SummonSpouse", "ToggleSpouseFollow", "TriggerSpouseBanter", "ToggleSpouseCombatMode", "EquipSpouseWeapon", "ToggleSpouseRide", "ToggleSpouseWardrobe"},
     },
     "loader": {
         "src_dir": ROOT / "src" / "loader",
@@ -32,7 +32,7 @@ MOD_SPECS = {
     },
 }
 
-RESERVED_SIBLING_HOTKEYS = {'INSERT': 'Nax-AutoLoot', 'F2': 'Nax-FastLoad', 'F3': 'Nax-HDRFix', 'F4': 'Nax-HDRFix', 'F5': 'Nax-QuestHelper', 'F6': 'Nax-QuestHelper', 'F7': 'Nax-AutoLoot', 'F8': 'Nax-AutoLoot', 'F9': 'Nax-AutoLoot', 'F10': 'Nax-AutoLoot', 'F11': 'Nax-AutoLoot', 'F12': 'Steam'}
+RESERVED_SIBLING_HOTKEYS = {'INSERT': 'Nax-AutoLoot', 'F2': 'Nax-FastLoad', 'F3': 'Nax-HDRFix', 'F4': 'Nax-HDRFix', 'F5': 'Nax-QuestHelper', 'F6': 'Nax-QuestHelper', 'F7': 'Nax-AutoLoot', 'F8': 'Nax-AutoLoot', 'F9': 'Nax-AutoLoot', 'F10': 'Nax-AutoLoot', 'F11': 'Nax-AutoLoot', 'F12': 'Steam', 'CTRL+F1': 'Nax-ColonyManager', 'RIGHTBRACKET': 'Nax-Flow'}
 
 FORBIDDEN_PATCH_TOKENS = (
     "VirtualProtect",

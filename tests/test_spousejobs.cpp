@@ -60,7 +60,7 @@ nax::sj::ResolvedJobInteractions make_default_job_keys() {
     return keys;
 }
 
-TEST_CASE(default_config_enables_witch_and_job_preservation_with_no_hotkeys) {
+TEST_CASE(default_config_enables_witch_and_job_preservation_with_ctrl_f2_menu_only) {
     const auto cfg = nax::sj::default_config();
     REQUIRE(cfg.enabled);
     REQUIRE(cfg.preserve_witches);
@@ -72,9 +72,16 @@ TEST_CASE(default_config_enables_witch_and_job_preservation_with_no_hotkeys) {
     REQUIRE(cfg.affection_buff_skill_key == 10030u);
     REQUIRE(cfg.affection_buff_cooldown_seconds == 5u);
     REQUIRE(cfg.extra_spouse_interactions.empty());
+    REQUIRE(cfg.hotkey_menu == nax::sj::parse_hotkey_value("Ctrl+F2", 0));
     REQUIRE(cfg.hotkey_toggle == 0u);
     REQUIRE(cfg.hotkey_dump == 0u);
     REQUIRE(cfg.hotkey_summon == 0u);
+    REQUIRE(cfg.hotkey_toggle_follow == 0u);
+    REQUIRE(cfg.hotkey_banter == 0u);
+    REQUIRE(cfg.hotkey_toggle_combat_mode == 0u);
+    REQUIRE(cfg.hotkey_equip_weapon == 0u);
+    REQUIRE(cfg.hotkey_toggle_ride == 0u);
+    REQUIRE(cfg.hotkey_wardrobe == 0u);
 }
 
 TEST_CASE(parse_config_handles_utf8_bom_comments_and_roundtrip) {
@@ -743,6 +750,85 @@ TEST_CASE(wardrobe_config_section_and_hotkey_dedup_roundtrip) {
     REQUIRE(rt.enable_spouse_wardrobe);
     REQUIRE(!rt.auto_apply_saved_outfit);
     REQUIRE(rt.hotkey_wardrobe == cfg2.hotkey_wardrobe);
+}
+
+TEST_CASE(hub_menu_hotkey_defaults_to_ctrl_f2_clamps_invalid_and_wins_dedup) {
+    const uint32_t ctrl_f2 = nax::sj::parse_hotkey_value("Ctrl+F2", 0);
+    REQUIRE(ctrl_f2 == (static_cast<uint32_t>(VK_F2) | 0x00010000u));
+
+    // ToggleMenu=None or unsafe key must fall back to Ctrl+F2 so the Hub always remains reachable.
+    const auto none_cfg = nax::sj::parse_config_text("[Hotkeys]\nToggleMenu=None\n");
+    REQUIRE(none_cfg.hotkey_menu == ctrl_f2);
+
+    const auto unsafe_cfg = nax::sj::parse_config_text("[Hotkeys]\nToggleMenu=ESC\n");
+    REQUIRE(unsafe_cfg.hotkey_menu == ctrl_f2);
+
+    // ToggleMenu wins deduplication if an optional hotkey tries to reuse the same chord.
+    const auto dup_cfg = nax::sj::parse_config_text(
+        "[Hotkeys]\n"
+        "ToggleMenu=Ctrl+F2\n"
+        "ToggleSpouseWardrobe=Ctrl+F2\n"
+        "SummonSpouse=Ctrl+F2\n");
+    REQUIRE(dup_cfg.hotkey_menu == ctrl_f2);
+    REQUIRE(dup_cfg.hotkey_wardrobe == 0u);
+    REQUIRE(dup_cfg.hotkey_summon == 0u);
+
+    // Custom valid ToggleMenu chord round-trips cleanly through serialize_config and parse_config_text.
+    auto custom = nax::sj::default_config();
+    custom.hotkey_menu = nax::sj::parse_hotkey_value("Alt+F8", 0);
+    const auto serialized = nax::sj::serialize_config(custom);
+    REQUIRE(serialized.find("ToggleMenu=Alt+F8") != std::string::npos);
+    const auto rt = nax::sj::parse_config_text(serialized);
+    REQUIRE(rt.hotkey_menu == custom.hotkey_menu);
+}
+
+TEST_CASE(hub_delta_commands_toggle_step_and_hotkey_assign_preserve_concurrent_state) {
+    auto cfg = nax::sj::default_config();
+    // Incremental toggles flip only their own target field without clobbering sibling fields.
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 1)); // preserve_witches -> false
+    REQUIRE(!cfg.preserve_witches);
+    REQUIRE(cfg.enabled);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 17)); // enable_spouse_wardrobe -> false
+    REQUIRE(!cfg.enable_spouse_wardrobe);
+    REQUIRE(!cfg.preserve_witches);
+    REQUIRE(!nax::sj::apply_hub_toggle_field(cfg, 99));
+
+    // Incremental steppers clamp cleanly within bounds.
+    const uint32_t orig_banter_cd = cfg.banter_cooldown_seconds;
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 0, +1));
+    REQUIRE(cfg.banter_cooldown_seconds == orig_banter_cd + 5u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 0, -1));
+    REQUIRE(cfg.banter_cooldown_seconds == orig_banter_cd);
+    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 0, 0));
+    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 9, +1));
+
+    // Optional slot cannot steal ToggleMenu's active chord (default Ctrl+F2 or custom Alt+F8).
+    const uint32_t ctrl_f2 = nax::sj::parse_hotkey_value("Ctrl+F2", 0);
+    const uint32_t alt_f8 = nax::sj::parse_hotkey_value("Alt+F8", 0);
+    const uint32_t ctrl_del = nax::sj::parse_hotkey_value("Ctrl+Delete", 0);
+    REQUIRE(ctrl_del != 0u);
+    REQUIRE(!nax::sj::assign_hub_hotkey_slot(cfg, 2, ctrl_f2));
+    REQUIRE(cfg.hotkey_menu == ctrl_f2);
+    REQUIRE(cfg.hotkey_summon == 0u);
+
+    // Customizing ToggleMenu to Alt+F8 frees Ctrl+F2 for an optional slot; attempting to steal Alt+F8
+    // into a third slot must fail without resetting ToggleMenu or wiping the slot holding Ctrl+F2.
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 0, alt_f8));
+    REQUIRE(cfg.hotkey_menu == alt_f8);
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 1, ctrl_f2));
+    REQUIRE(cfg.hotkey_wardrobe == ctrl_f2);
+    REQUIRE(!nax::sj::assign_hub_hotkey_slot(cfg, 2, alt_f8));
+    REQUIRE(cfg.hotkey_menu == alt_f8);
+    REQUIRE(cfg.hotkey_wardrobe == ctrl_f2);
+    REQUIRE(cfg.hotkey_summon == 0u);
+
+    // Modifier+Delete chords bind cleanly, and clearing ToggleMenu restores Ctrl+F2 safely.
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 2, ctrl_del));
+    REQUIRE(cfg.hotkey_summon == ctrl_del);
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 0, 0u));
+    REQUIRE(cfg.hotkey_menu == ctrl_f2);
+    REQUIRE(cfg.hotkey_wardrobe == 0u); // deduped against restored Ctrl+F2
+    REQUIRE(cfg.hotkey_summon == ctrl_del); // unrelated binding untouched
 }
 
 } // namespace
