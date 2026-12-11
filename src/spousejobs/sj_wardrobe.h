@@ -93,8 +93,11 @@ bool classify_part_prefab_name(
     WardrobeSlot& out_slot,
     NpcGender& out_gender) noexcept;
 
-// Formats a concise, human-friendly label for a classified PartPrefab name.
+// Formats a concise, user-friendly label for a classified PartPrefab name without raw internal codes.
 std::string format_part_prefab_label(std::string_view part_name, WardrobeSlot slot);
+
+// Natural comparator for PartPrefab labels so "#2" sorts before "#10" and "#26".
+bool natural_less_part_label(std::string_view a, std::string_view b) noexcept;
 
 // Parses and serializes NaxSpouseOutfits.ini with [CharIdx_<idx>] and [Default] sections.
 WardrobeOutfitStore parse_wardrobe_outfits_text(const std::string& text);

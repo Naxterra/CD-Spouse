@@ -267,29 +267,170 @@ bool classify_part_prefab_name(
 }
 
 std::string format_part_prefab_label(std::string_view part_name, WardrobeSlot slot) {
-    (void)slot;
     const std::string low = to_lower_copy(part_name);
 
-    // Extract rig tag (PHW / NHW / PHM / NHM) and trailing numeric/variant suffix for clean scanning.
-    std::string rig;
-    if (has_token(low, "phw")) rig = "PHW";
-    else if (has_token(low, "nhw")) rig = "NHW";
-    else if (has_token(low, "pgw")) rig = "PGW";
-    else if (has_token(low, "phm")) rig = "PHM";
-    else if (has_token(low, "nhm")) rig = "NHM";
-    else if (has_token(low, "pgm")) rig = "PGM";
-
-    // Extract last underscore token (often a 4-digit model ID like 0005).
-    std::string tail;
-    const size_t last_us = part_name.rfind('_');
-    if (last_us != std::string_view::npos && last_us + 1 < part_name.size()) {
-        tail = std::string(part_name.substr(last_us + 1));
+    // Split on '_' into clean lowercase tokens.
+    std::vector<std::string> toks;
+    size_t pos = 0;
+    while (pos < low.size()) {
+        const size_t us = low.find('_', pos);
+        if (us == std::string::npos) {
+            toks.push_back(low.substr(pos));
+            break;
+        }
+        if (us > pos) {
+            toks.push_back(low.substr(pos, us - pos));
+        }
+        pos = us + 1;
     }
 
-    if (!rig.empty() && !tail.empty()) {
-        return rig + " #" + tail + "  (" + std::string(part_name) + ")";
+    auto has_tok = [&](std::string_view t) -> bool {
+        for (const auto& x : toks) {
+            if (x == t) return true;
+        }
+        return false;
+    };
+
+    // Map Pearl Abyss region/style tokens to readable English names.
+    std::string style;
+    if (has_tok("witch")) style = "Witch";
+    else if (has_tok("royal")) style = "Royal";
+    else if (has_tok("noble")) style = "Noble";
+    else if (has_tok("knight")) style = "Knight";
+    else if (has_tok("guard")) style = "Guard";
+    else if (has_tok("merchant")) style = "Merchant";
+    else if (has_tok("de") || has_tok("dem") || has_tok("demeniss")) style = "Demeniss";
+    else if (has_tok("he") || has_tok("her") || has_tok("hernand")) style = "Hernand";
+    else if (has_tok("pa") || has_tok("pai") || has_tok("pailune")) style = "Pailune";
+    else if (has_tok("cr") || has_tok("crim") || has_tok("crimson")) style = "Crimson";
+    else if (has_tok("so") || has_tok("south")) style = "Southern";
+    else if (has_tok("no") || has_tok("north")) style = "Northern";
+    else if (has_tok("ea") || has_tok("east")) style = "Eastern";
+    else if (has_tok("we") || has_tok("west")) style = "Western";
+    else if (has_tok("ak") || has_tok("akman")) style = "Akman";
+    else if (has_tok("ca") || has_tok("ka") || has_tok("calphade")) style = "Calphade";
+    else if (has_tok("phw") || has_tok("pgw")) style = "Heroine";
+    else if (has_tok("phm") || has_tok("pgm")) style = "Hero";
+    else style = "Classic";
+
+    // Friendly slot noun.
+    const char* noun = "Outfit";
+    switch (slot) {
+        case WardrobeSlot::UpperBody: noun = (has_tok("phw") || has_tok("phm")) ? "Armor" : "Outfit"; break;
+        case WardrobeSlot::LowerBody: noun = "Trousers"; break;
+        case WardrobeSlot::Gloves: noun = "Gloves"; break;
+        case WardrobeSlot::Boots: noun = "Boots"; break;
+        case WardrobeSlot::Helm: noun = "Headwear"; break;
+        case WardrobeSlot::Cloak: noun = "Cloak"; break;
+        case WardrobeSlot::Jacket: noun = "Jacket"; break;
+        case WardrobeSlot::Vest: noun = "Vest"; break;
+        case WardrobeSlot::Shoulder: noun = "Shoulders"; break;
+        case WardrobeSlot::Belt: noun = "Belt"; break;
+        case WardrobeSlot::Mask: noun = "Mask"; break;
+        case WardrobeSlot::Accessory: noun = "Accessory"; break;
+        case WardrobeSlot::Earring: noun = "Earrings"; break;
+        case WardrobeSlot::Underwear: noun = "Underwear"; break;
+        case WardrobeSlot::Hair: noun = "Hairstyle"; break;
+        case WardrobeSlot::Count: break;
     }
-    return std::string(part_name);
+
+    auto is_all_digits = [](const std::string& s) -> bool {
+        if (s.empty()) return false;
+        for (unsigned char c : s) {
+            if (!std::isdigit(c)) return false;
+        }
+        return true;
+    };
+    auto strip_leading_zeros = [](const std::string& s) -> std::string {
+        size_t i = 0;
+        while (i + 1 < s.size() && s[i] == '0') ++i;
+        return s.substr(i);
+    };
+
+    // Extract primary numeric ID and optional trailing variant number (e.g. ..._0008_01 -> #8 (Style 1)).
+    std::string primary_id;
+    std::string variant_id;
+    int primary_idx = -1;
+    for (int i = static_cast<int>(toks.size()) - 1; i >= 0; --i) {
+        const std::string& t = toks[static_cast<size_t>(i)];
+        if (is_all_digits(t)) {
+            if (primary_id.empty()) {
+                primary_id = strip_leading_zeros(t);
+                primary_idx = i;
+            } else if (t.size() >= 3u) {
+                // Previous shorter number was a sub-variant (e.g. 0008_01 -> primary=8, variant=1).
+                variant_id = primary_id;
+                primary_id = strip_leading_zeros(t);
+                primary_idx = i;
+                break;
+            } else {
+                break;
+            }
+        } else if (!primary_id.empty()) {
+            break;
+        }
+    }
+
+    // Preserve any trailing non-numeric suffix tokens after primary_id (e.g. _black, _red, _a) so variants stay distinct.
+    std::vector<std::string> extras;
+    if (!variant_id.empty()) {
+        extras.push_back("Style " + variant_id);
+    }
+    if (primary_idx >= 0) {
+        for (size_t i = static_cast<size_t>(primary_idx) + 1u; i < toks.size(); ++i) {
+            const std::string& t = toks[i];
+            if (t.empty() || is_all_digits(t)) continue;
+            std::string pretty = t;
+            pretty[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(pretty[0])));
+            extras.push_back(std::move(pretty));
+        }
+    }
+
+    std::string label = style + " " + noun;
+    if (!primary_id.empty()) {
+        label += " #" + primary_id;
+    }
+    if (!extras.empty()) {
+        label += " (";
+        for (size_t i = 0; i < extras.size(); ++i) {
+            if (i > 0) label += ", ";
+            label += extras[i];
+        }
+        label += ")";
+    }
+    return label;
+}
+
+bool natural_less_part_label(std::string_view a, std::string_view b) noexcept {
+    size_t ia = 0;
+    size_t ib = 0;
+    while (ia < a.size() && ib < b.size()) {
+        const unsigned char ca = static_cast<unsigned char>(a[ia]);
+        const unsigned char cb = static_cast<unsigned char>(b[ib]);
+        if (std::isdigit(ca) && std::isdigit(cb)) {
+            uint64_t na = 0;
+            uint64_t nb = 0;
+            while (ia < a.size() && std::isdigit(static_cast<unsigned char>(a[ia]))) {
+                na = na * 10u + static_cast<uint64_t>(a[ia] - '0');
+                ++ia;
+            }
+            while (ib < b.size() && std::isdigit(static_cast<unsigned char>(b[ib]))) {
+                nb = nb * 10u + static_cast<uint64_t>(b[ib] - '0');
+                ++ib;
+            }
+            if (na != nb) return na < nb;
+        } else {
+            const int la = std::tolower(ca);
+            const int lb = std::tolower(cb);
+            if (la != lb) return la < lb;
+            ++ia;
+            ++ib;
+        }
+    }
+    if (ia != a.size() || ib != b.size()) {
+        return ia == a.size();
+    }
+    return false;
 }
 
 const SpouseOutfitPreset* WardrobeOutfitStore::find_for_spouse(uint16_t char_idx) const noexcept {

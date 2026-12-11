@@ -1,12 +1,14 @@
 #pragma once
 
 #include "sj_config.h"
+#include "sj_icon_loader.h"
 #include "sj_wardrobe.h"
 
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nax::sj {
@@ -91,6 +93,7 @@ public:
     void update_snapshot(const WardrobeUiSnapshot& snap);
     std::vector<WardrobeUiCommand> drain_commands();
     void on_wm_paint();
+    bool is_stop_requested() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
 
 private:
     static unsigned long __stdcall thread_entry(void* param);
@@ -106,6 +109,8 @@ private:
     void pick_random_slot_item();
     void apply_toggle_chip(int toggle_id);
     void apply_stepper(int stepper_id, int delta);
+    void* get_or_load_icon_bmp(const std::string& icon_key, int size);
+    void clear_icon_cache() noexcept;
 
     struct HitRect {
         enum class Kind : uint8_t {
@@ -138,10 +143,14 @@ private:
 
     void* thread_handle_ = nullptr;
     std::atomic<void*> hwnd_{nullptr};
+    void* return_hwnd_ = nullptr;
     void* font_title_ = nullptr;
     void* font_bold_ = nullptr;
     void* font_norm_ = nullptr;
     void* font_small_ = nullptr;
+
+    WardrobeIconArchive icon_archive_{};
+    std::unordered_map<std::string, void*> icon_bmp_cache_;
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> visible_{false};

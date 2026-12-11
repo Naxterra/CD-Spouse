@@ -5266,6 +5266,8 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
         [](const WardrobePartItem& a, const WardrobePartItem& b) {
             if (a.slot != b.slot) return a.slot < b.slot;
             if (a.gender != b.gender) return a.gender < b.gender;
+            if (natural_less_part_label(a.label, b.label)) return true;
+            if (natural_less_part_label(b.label, a.label)) return false;
             return a.name < b.name;
         });
     wardrobe_by_name_.reserve(wardrobe_catalog_.size());

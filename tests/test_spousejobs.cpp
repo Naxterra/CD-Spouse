@@ -1,5 +1,6 @@
 #include "sj_banter.h"
 #include "sj_config.h"
+#include "sj_icon_loader.h"
 #include "sj_model.h"
 #include "sj_wardrobe.h"
 
@@ -829,6 +830,70 @@ TEST_CASE(hub_delta_commands_toggle_step_and_hotkey_assign_preserve_concurrent_s
     REQUIRE(cfg.hotkey_menu == ctrl_f2);
     REQUIRE(cfg.hotkey_wardrobe == 0u); // deduped against restored Ctrl+F2
     REQUIRE(cfg.hotkey_summon == ctrl_del); // unrelated binding untouched
+}
+
+TEST_CASE(wardrobe_label_formatting_and_natural_sort_produce_clean_names) {
+    REQUIRE(nax::sj::format_part_prefab_label("cd_nhw_de_ub_0001", nax::sj::WardrobeSlot::UpperBody) ==
+        "Demeniss Outfit #1");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_nhw_so_cloak_0004", nax::sj::WardrobeSlot::Cloak) ==
+        "Southern Cloak #4");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_hair_00_0008_01", nax::sj::WardrobeSlot::Hair) ==
+        "Heroine Hairstyle #8 (Style 1)");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_nhw_00_foot_0012", nax::sj::WardrobeSlot::Boots) ==
+        "Classic Boots #12");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_nhw_de_ub_0001_black", nax::sj::WardrobeSlot::UpperBody) ==
+        "Demeniss Outfit #1 (Black)");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_hair_00_0008_01_a", nax::sj::WardrobeSlot::Hair) ==
+        "Heroine Hairstyle #8 (Style 1, A)");
+
+    REQUIRE(nax::sj::natural_less_part_label("Demeniss Outfit #2", "Demeniss Outfit #10"));
+    REQUIRE(nax::sj::natural_less_part_label("Demeniss Outfit #3", "Demeniss Outfit #26"));
+    REQUIRE(!nax::sj::natural_less_part_label("Demeniss Outfit #26", "Demeniss Outfit #3"));
+    // Verify strict weak ordering even with leading zeros of different byte lengths.
+    REQUIRE(nax::sj::natural_less_part_label("A 0001", "A 0001 a"));
+    REQUIRE(nax::sj::natural_less_part_label("A 0001 a", "A 1 b"));
+    REQUIRE(nax::sj::natural_less_part_label("A 0001", "A 1 b"));
+    REQUIRE(!nax::sj::natural_less_part_label("A 1 b", "A 0001"));
+}
+
+TEST_CASE(dds_dxt1_and_dxt5_icon_decoder_and_premul_downsample) {
+    auto write_u32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+
+    // Valid 4x4 DXT5 DDS: pure red (RGB565 0xF800) with alpha 0x80 across all 16 pixels.
+    std::vector<uint8_t> dds(128 + 16, 0u);
+    std::memcpy(dds.data(), "DDS ", 4);
+    write_u32(dds, 4, 124u);
+    write_u32(dds, 12, 4u);
+    write_u32(dds, 16, 4u);
+    std::memcpy(dds.data() + 84, "DXT5", 4);
+    dds[128 + 0] = 0x80u; // a0
+    dds[128 + 1] = 0x40u; // a1 (indices all 0 -> a0 = 0x80)
+    dds[128 + 8] = 0x00u; // c0 low
+    dds[128 + 9] = 0xF8u; // c0 high (pure red)
+    dds[128 + 10] = 0x00u;
+    dds[128 + 11] = 0x00u;
+
+    int w = 0, h = 0;
+    std::vector<uint8_t> bgra;
+    REQUIRE(nax::sj::decode_dds_dxt_to_bgra(dds.data(), dds.size(), w, h, bgra));
+    REQUIRE(w == 4 && h == 4 && bgra.size() == 64u);
+    REQUIRE(bgra[0] == 0u && bgra[1] == 0u && bgra[2] == 255u && bgra[3] == 0x80u);
+
+    std::vector<uint8_t> small;
+    REQUIRE(nax::sj::downsample_bgra_premul(bgra.data(), w, h, 2, small));
+    REQUIRE(small.size() == 16u);
+    REQUIRE(small[3] == 0x80u);
+    REQUIRE(small[2] == 0x80u); // premultiplied red: 255 * 128 / 255 == 128
+
+    // Truncated or invalid magic must fail cleanly.
+    dds[0] = 'X';
+    REQUIRE(!nax::sj::decode_dds_dxt_to_bgra(dds.data(), dds.size(), w, h, bgra));
+    REQUIRE(!nax::sj::decode_dds_dxt_to_bgra(dds.data(), 16u, w, h, bgra));
 }
 
 } // namespace

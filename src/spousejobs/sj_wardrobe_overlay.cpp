@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 
 namespace nax::sj {
@@ -19,9 +20,9 @@ constexpr int kWinH = 600;
 constexpr int kHeaderH = 46;
 constexpr int kTabBarH = 36;
 constexpr int kPad = 12;
-constexpr int kSidebarW = 192;
-constexpr int kVisibleRows = 12;
-constexpr int kRowH = 29;
+constexpr int kSidebarW = 196;
+constexpr int kVisibleRows = 10;
+constexpr int kRowH = 35;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -117,6 +118,41 @@ bool is_process_foreground() noexcept {
     return pid == GetCurrentProcessId();
 }
 
+std::wstring detect_game_root_from_exe() {
+    wchar_t exe_path[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
+    if (len == 0 || len >= std::size(exe_path)) {
+        return {};
+    }
+    std::wstring p(exe_path, len);
+    const size_t slash1 = p.find_last_of(L"\\/");
+    if (slash1 == std::wstring::npos) return {};
+    const std::wstring dir1 = p.substr(0, slash1);
+    const size_t slash2 = dir1.find_last_of(L"\\/");
+    if (slash2 != std::wstring::npos) {
+        const std::wstring leaf = dir1.substr(slash2 + 1);
+        if (_wcsicmp(leaf.c_str(), L"bin64") == 0) {
+            return dir1.substr(0, slash2);
+        }
+    }
+    return dir1;
+}
+
+void draw_icon_bmp(HDC dst, HBITMAP bmp, int x, int y, int size) {
+    if (!dst || !bmp || size <= 0) return;
+    HDC src_dc = CreateCompatibleDC(dst);
+    if (!src_dc) return;
+    HGDIOBJ old = SelectObject(src_dc, bmp);
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(dst, x, y, size, size, src_dc, 0, 0, size, size, bf);
+    SelectObject(src_dc, old);
+    DeleteDC(src_dc);
+}
+
 uint32_t get_hotkey_by_slot(const SpouseJobsConfig& cfg, int slot) noexcept {
     switch (slot) {
         case 0: return cfg.hotkey_menu;
@@ -149,9 +185,6 @@ LRESULT CALLBACK hub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
-
         case WM_NCHITTEST: {
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             ScreenToClient(hwnd, &pt);
@@ -171,6 +204,15 @@ LRESULT CALLBACK hub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             self->on_wm_paint();
             return 0;
         }
+
+        case WM_CLOSE:
+            if (!self->is_stop_requested()) {
+                self->set_visible(false);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            PostQuitMessage(0);
+            return 0;
 
         default:
             break;
@@ -314,7 +356,8 @@ void SpouseWardrobeOverlay::position_window() {
         const int max_x = std::max(min_x, static_cast<int>(work.right) - kWinW - 16);
         const int min_y = static_cast<int>(work.top) + 16;
         const int max_y = std::max(min_y, static_cast<int>(work.bottom) - kWinH - 16);
-        const int gx = std::clamp(static_cast<int>(grc.right) - kWinW - 36, min_x, max_x);
+        // Dock to the left side of the game viewport so the player's spouse remains visible in 3D while browsing.
+        const int gx = std::clamp(static_cast<int>(grc.left) + 28, min_x, max_x);
         const int gy = std::clamp(
             static_cast<int>(grc.top) + (static_cast<int>(grc.bottom - grc.top) - kWinH) / 2,
             min_y,
@@ -322,11 +365,57 @@ void SpouseWardrobeOverlay::position_window() {
         SetWindowPos(h, HWND_TOPMOST, gx, gy, kWinW, kWinH,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     } else {
-        const int sw = GetSystemMetrics(SM_CXSCREEN);
         const int sh = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(h, HWND_TOPMOST, std::max(16, sw - kWinW - 48), std::max(16, (sh - kWinH) / 2),
+        SetWindowPos(h, HWND_TOPMOST, 28, std::max(16, (sh - kWinH) / 2),
             kWinW, kWinH, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
+}
+
+void* SpouseWardrobeOverlay::get_or_load_icon_bmp(const std::string& icon_key, int size) {
+    if (icon_key.empty() || size <= 0 || !icon_archive_.is_open()) {
+        return nullptr;
+    }
+    const std::string cache_key = icon_key + "@" + std::to_string(size);
+    const auto it = icon_bmp_cache_.find(cache_key);
+    if (it != icon_bmp_cache_.end()) {
+        return it->second;
+    }
+    if (icon_bmp_cache_.size() >= 256u) {
+        clear_icon_cache();
+    }
+    std::vector<uint8_t> bgra;
+    if (!icon_archive_.decode_icon_bgra32(icon_key, size, bgra) ||
+        bgra.size() != static_cast<size_t>(size) * static_cast<size_t>(size) * 4u) {
+        icon_bmp_cache_.emplace(cache_key, nullptr);
+        return nullptr;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        icon_bmp_cache_.emplace(cache_key, nullptr);
+        return nullptr;
+    }
+    std::memcpy(bits, bgra.data(), bgra.size());
+    icon_bmp_cache_.emplace(cache_key, bmp);
+    return bmp;
+}
+
+void SpouseWardrobeOverlay::clear_icon_cache() noexcept {
+    for (auto& kv : icon_bmp_cache_) {
+        if (kv.second) {
+            DeleteObject(reinterpret_cast<HBITMAP>(kv.second));
+            kv.second = nullptr;
+        }
+    }
+    icon_bmp_cache_.clear();
 }
 
 void SpouseWardrobeOverlay::run_ui_loop() {
@@ -341,7 +430,7 @@ void SpouseWardrobeOverlay::run_ui_loop() {
     RegisterClassExW(&wc);
 
     HWND h = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kWardrobeWndClass,
         L"Nax-SpouseJobs Hub",
         WS_POPUP,
@@ -351,6 +440,12 @@ void SpouseWardrobeOverlay::run_ui_loop() {
         return;
     }
     hwnd_.store(h, std::memory_order_release);
+
+    // Index Crimson Desert's 0012/0.pamt UI icon archive read-only on the UI thread for real DDS icons.
+    const std::wstring game_root = detect_game_root_from_exe();
+    if (!game_root.empty()) {
+        icon_archive_.open_from_game_root(game_root);
+    }
 
     font_title_ = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
@@ -370,11 +465,23 @@ void SpouseWardrobeOverlay::run_ui_loop() {
             if (msg.message == kMsgSetVisible) {
                 const bool show = (msg.wParam != 0);
                 if (show) {
+                    HWND fg = GetForegroundWindow();
+                    if (fg && fg != h) {
+                        return_hwnd_ = fg;
+                    }
                     position_window();
-                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                    ClipCursor(nullptr);
+                    ShowWindow(h, SW_SHOW);
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(h);
+                    SetFocus(h);
                     handle_paint();
                 } else {
                     ShowWindow(h, SW_HIDE);
+                    HWND ret = reinterpret_cast<HWND>(return_hwnd_);
+                    if (ret && IsWindow(ret) && ret != h) {
+                        SetForegroundWindow(ret);
+                    }
                 }
                 continue;
             }
@@ -401,7 +508,10 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                         capture_hotkey_slot_.store(-1, std::memory_order_release);
                         if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
                     } else if (!IsWindowVisible(h)) {
-                        ShowWindow(h, SW_SHOWNOACTIVATE);
+                        ClipCursor(nullptr);
+                        ShowWindow(h, SW_SHOW);
+                        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                        SetForegroundWindow(h);
                         handle_paint();
                     }
                 } else if (IsWindowVisible(h)) {
@@ -424,6 +534,7 @@ void SpouseWardrobeOverlay::run_ui_loop() {
         DestroyWindow(h);
     }
 
+    clear_icon_cache();
     if (font_title_) { DeleteObject(reinterpret_cast<HFONT>(font_title_)); font_title_ = nullptr; }
     if (font_bold_) { DeleteObject(reinterpret_cast<HFONT>(font_bold_)); font_bold_ = nullptr; }
     if (font_norm_) { DeleteObject(reinterpret_cast<HFONT>(font_norm_)); font_norm_ = nullptr; }
@@ -728,39 +839,71 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
         hit_rects_.push_back(HitRect{rc.left, rc.top, rc.right, rc.bottom, kind, idx});
     };
 
-    // Left sidebar: 15 outfit slots.
+    // Left sidebar: show only populated outfit slots (or slots with an active override) with real DDS category icons.
     RECT side_rc{kPad, body_top, kPad + kSidebarW, body_bot};
     draw_round_box(mem, side_rc, kColPanel, kColBorder, 6);
 
-    const int tab_h = (body_bot - body_top - 12) / static_cast<int>(kWardrobeSlotCount);
+    std::vector<size_t> visible_slots;
+    visible_slots.reserve(kWardrobeSlotCount);
     for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
+        if (!snap.items_by_slot[i].empty() || snap.active_preset.slots[i].mode != WardrobeSlotMode::Vanilla) {
+            visible_slots.push_back(i);
+        }
+    }
+    if (visible_slots.empty()) {
+        for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
+            visible_slots.push_back(i);
+        }
+    } else {
+        const size_t cur_sidx = static_cast<size_t>(selected_slot_);
+        if (std::find(visible_slots.begin(), visible_slots.end(), cur_sidx) == visible_slots.end()) {
+            selected_slot_ = static_cast<WardrobeSlot>(visible_slots.front());
+            scroll_offset_ = 0;
+        }
+    }
+
+    const int tab_h = std::min(40, (body_bot - body_top - 12) / std::max(1, static_cast<int>(visible_slots.size())));
+    for (size_t vi = 0; vi < visible_slots.size(); ++vi) {
+        const size_t i = visible_slots[vi];
         const auto s = static_cast<WardrobeSlot>(i);
         const bool sel = (s == selected_slot_);
         const auto mode = snap.active_preset.slots[i].mode;
         const size_t cnt = snap.items_by_slot[i].size();
 
-        RECT tr{side_rc.left + 6, body_top + 6 + static_cast<int>(i) * tab_h,
-                side_rc.right - 6, body_top + 6 + static_cast<int>(i + 1) * tab_h - 3};
+        RECT tr{side_rc.left + 6, body_top + 6 + static_cast<int>(vi) * tab_h,
+                side_rc.right - 6, body_top + 6 + static_cast<int>(vi + 1) * tab_h - 4};
         draw_round_box(mem, tr, sel ? kColRowActive : kColCard, sel ? kColAccent : kColBorder, 4);
 
+        const int icon_sz = std::min(22, std::max(16, static_cast<int>(tr.bottom - tr.top) - 6));
+        const int icon_y = (tr.top + tr.bottom - icon_sz) / 2;
+        std::string cat_key;
+        HBITMAP cat_bmp = nullptr;
+        if (icon_archive_.resolve_slot_category_icon(s, cat_key)) {
+            cat_bmp = reinterpret_cast<HBITMAP>(get_or_load_icon_bmp(cat_key, icon_sz));
+        }
+        if (cat_bmp) {
+            draw_icon_bmp(mem, cat_bmp, tr.left + 6, icon_y, icon_sz);
+        }
+
         if (mode != WardrobeSlotMode::Vanilla) {
-            RECT dot{tr.left + 7, (tr.top + tr.bottom) / 2 - 3, tr.left + 13, (tr.top + tr.bottom) / 2 + 3};
+            RECT dot{tr.left + 4, tr.top + 4, tr.left + 10, tr.top + 10};
             fill_rect_solid(mem, dot, (mode == WardrobeSlotMode::Custom) ? kColGreen : kColGold);
         }
 
+        const int text_left = cat_bmp ? (tr.left + 10 + icon_sz) : (tr.left + 14);
         const std::wstring sname = utf8_to_wide(wardrobe_slot_display_name(s));
-        draw_text_line(mem, sel ? f_bold : f_norm, RECT{tr.left + 18, tr.top, tr.right - 38, tr.bottom},
+        draw_text_line(mem, sel ? f_bold : f_norm, RECT{text_left, tr.top, tr.right - 36, tr.bottom},
             sname, sel ? kColText : kColMuted);
 
         wchar_t cnt_buf[16]{};
         swprintf_s(cnt_buf, L"%zu", cnt);
-        draw_text_line(mem, f_small, RECT{tr.right - 38, tr.top, tr.right - 6, tr.bottom},
+        draw_text_line(mem, f_small, RECT{tr.right - 36, tr.top, tr.right - 6, tr.bottom},
             cnt_buf, kColMuted, DT_RIGHT);
 
         push_hit(tr, HitRect::Kind::SlotTab, static_cast<int>(i));
     }
 
-    // Right pane: active slot card + toolbar + scrollable PartPrefab list.
+    // Right pane: active slot card + toolbar + scrollable outfit list with real DDS icons.
     const int rx = side_rc.right + kPad;
     const int rw = kWinW - rx - kPad;
     const size_t sidx = static_cast<size_t>(selected_slot_);
@@ -770,6 +913,26 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
     RECT info_rc{rx, body_top, rx + rw, body_top + 56};
     draw_round_box(mem, info_rc, kColPanel, kColBorder, 6);
 
+    const int hero_icon_sz = 40;
+    RECT hero_box{info_rc.left + 8, info_rc.top + 8, info_rc.left + 8 + hero_icon_sz, info_rc.top + 8 + hero_icon_sz};
+    draw_round_box(mem, hero_box, RGB(16, 18, 24), kColBorder, 5);
+    {
+        std::string hero_key;
+        bool hero_exact = false;
+        const std::string& ref_part = (active_choice.mode == WardrobeSlotMode::Custom && !active_choice.part_name.empty())
+            ? active_choice.part_name
+            : snap.live_attached_part[sidx];
+        if (!ref_part.empty()) {
+            icon_archive_.resolve_icon_for_part(ref_part, selected_slot_, hero_key, hero_exact);
+        } else {
+            icon_archive_.resolve_slot_category_icon(selected_slot_, hero_key);
+        }
+        if (HBITMAP hbmp = reinterpret_cast<HBITMAP>(get_or_load_icon_bmp(hero_key, hero_icon_sz - 4))) {
+            draw_icon_bmp(mem, hbmp, hero_box.left + 2, hero_box.top + 2, hero_icon_sz - 4);
+        }
+    }
+
+    const int info_text_x = hero_box.right + 10;
     std::wstring slot_hdr = utf8_to_wide(wardrobe_slot_display_name(selected_slot_)) + L"  -  ";
     COLORREF mode_col = kColMuted;
     if (!snap.config.enabled) {
@@ -779,7 +942,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
         slot_hdr += L"Wardrobe Disabled (enable in Companion tab)";
         mode_col = kColAccent;
     } else if (active_choice.mode == WardrobeSlotMode::Custom) {
-        slot_hdr += L"Custom: " + utf8_to_wide(active_choice.part_name);
+        slot_hdr += utf8_to_wide(format_part_prefab_label(active_choice.part_name, selected_slot_));
         mode_col = kColGreen;
     } else if (active_choice.mode == WardrobeSlotMode::Hidden) {
         slot_hdr += L"Hidden (Slot Removed)";
@@ -787,14 +950,14 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
     } else {
         slot_hdr += L"Vanilla Default";
     }
-    draw_text_line(mem, f_bold, RECT{info_rc.left + 12, info_rc.top + 6, info_rc.right - 12, info_rc.top + 28},
+    draw_text_line(mem, f_bold, RECT{info_text_x, info_rc.top + 6, info_rc.right - 12, info_rc.top + 28},
         slot_hdr, mode_col);
 
     const std::string& live_mesh = snap.live_attached_part[sidx];
     const std::wstring live_txt = live_mesh.empty()
-        ? L"Currently equipped mesh: (none / default body)"
-        : (L"Currently equipped mesh: " + utf8_to_wide(live_mesh));
-    draw_text_line(mem, f_small, RECT{info_rc.left + 12, info_rc.top + 29, info_rc.right - 12, info_rc.bottom - 5},
+        ? L"Currently wearing: Default outfit"
+        : (L"Currently wearing: " + utf8_to_wide(format_part_prefab_label(live_mesh, selected_slot_)));
+    draw_text_line(mem, f_small, RECT{info_text_x, info_rc.top + 29, info_rc.right - 12, info_rc.bottom - 5},
         live_txt, kColMuted);
 
     // Toolbar buttons.
@@ -858,11 +1021,23 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
             draw_round_box(mem, rr, is_selected ? kColRowActive : kColCard,
                 is_selected ? kColGreen : kColBorder, 4);
 
+            const int row_icon_sz = 26;
+            RECT ibox{rr.left + 5, (rr.top + rr.bottom - row_icon_sz) / 2,
+                      rr.left + 5 + row_icon_sz, (rr.top + rr.bottom + row_icon_sz) / 2};
+            draw_round_box(mem, ibox, RGB(16, 18, 24), is_selected ? kColGreen : kColBorder, 4);
+            std::string row_icon_key;
+            bool is_exact_icon = false;
+            if (icon_archive_.resolve_icon_for_part(item.name, selected_slot_, row_icon_key, is_exact_icon)) {
+                if (HBITMAP rbmp = reinterpret_cast<HBITMAP>(get_or_load_icon_bmp(row_icon_key, row_icon_sz - 2))) {
+                    draw_icon_bmp(mem, rbmp, ibox.left + 1, ibox.top + 1, row_icon_sz - 2);
+                }
+            }
+
             wchar_t idx_buf[24]{};
             swprintf_s(idx_buf, L"%d.", idx + 1);
-            draw_text_line(mem, f_small, RECT{rr.left + 8, rr.top, rr.left + 44, rr.bottom}, idx_buf, kColMuted);
-            draw_text_line(mem, is_selected ? f_bold : f_norm, RECT{rr.left + 46, rr.top, rr.right - 10, rr.bottom},
-                utf8_to_wide(item.label), is_selected ? kColText : kColMuted);
+            draw_text_line(mem, f_small, RECT{ibox.right + 8, rr.top, ibox.right + 44, rr.bottom}, idx_buf, kColMuted);
+            draw_text_line(mem, is_selected ? f_bold : f_norm, RECT{ibox.right + 44, rr.top, rr.right - 10, rr.bottom},
+                utf8_to_wide(item.label), kColText);
             push_hit(rr, HitRect::Kind::PartRow, idx);
         }
     }
@@ -1107,8 +1282,8 @@ void SpouseWardrobeOverlay::handle_paint() {
     RECT acc_line{1, kHeaderH - 2, kWinW - 1, kHeaderH};
     fill_rect_solid(mem, acc_line, kColAccent);
 
-    draw_text_line(mem, f_title, RECT{kPad + 4, 4, 340, kHeaderH - 4},
-        L"Nax-SpouseJobs v1.6.1  |  Spouse Hub", kColText);
+    draw_text_line(mem, f_title, RECT{kPad + 4, 4, 330, kHeaderH - 4},
+        L"Nax-SpouseJobs v1.6.2  |  Spouse Hub", kColText);
 
     std::wstring status_pill;
     COLORREF status_col = kColMuted;
@@ -1116,14 +1291,14 @@ void SpouseWardrobeOverlay::handle_paint() {
         status_pill = L"Plugin Paused (Enabled=0)";
         status_col = kColAccent;
     } else if (!snap.has_live_spouse) {
-        status_pill = L"No Married Spouse Nearby (Click Companion -> Summon)";
+        status_pill = L"No Spouse Nearby - Open Tab 2 to Summon";
         status_col = kColGold;
     } else {
         const wchar_t* gtxt = (snap.spouse_gender == NpcGender::Male) ? L"Male" : L"Female";
         status_pill = utf8_to_wide(snap.spouse_name) + L"  (" + gtxt + L")";
         status_col = kColGreen;
     }
-    draw_text_line(mem, f_bold, RECT{345, 4, kWinW - 48, kHeaderH - 4}, status_pill, status_col, DT_RIGHT);
+    draw_text_line(mem, f_bold, RECT{335, 4, kWinW - 44, kHeaderH - 4}, status_pill, status_col, DT_RIGHT);
 
     RECT close_rc{kWinW - 36, 9, kWinW - 10, 35};
     draw_round_box(mem, close_rc, kColBtn, kColBorder, 5);
