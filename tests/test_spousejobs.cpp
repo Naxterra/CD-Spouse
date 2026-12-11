@@ -1,6 +1,7 @@
 #include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_model.h"
+#include "sj_wardrobe.h"
 
 #include <windows.h>
 
@@ -600,6 +601,148 @@ TEST_CASE(combat_and_mount_config_roundtrip_clamping_and_hotkey_dedup) {
     bad.spouse_weapon_item_key = 0xFFFFFFFFu;
     const auto clamped = nax::sj::clamp_config(bad);
     REQUIRE(clamped.spouse_weapon_item_key == 0u);
+}
+
+TEST_CASE(wardrobe_classifier_accepts_all_wearable_slots_and_separates_gender) {
+    struct Case {
+        const char* name;
+        nax::sj::WardrobeSlot slot;
+        nax::sj::NpcGender gender;
+    };
+    const Case cases[] = {
+        {"cd_phw_00_ub_0002", nax::sj::WardrobeSlot::UpperBody, nax::sj::NpcGender::Female},
+        {"cd_phw_00_lb_0005", nax::sj::WardrobeSlot::LowerBody, nax::sj::NpcGender::Female},
+        {"cd_phw_00_hand_0002", nax::sj::WardrobeSlot::Gloves, nax::sj::NpcGender::Female},
+        {"cd_phw_00_foot_0003", nax::sj::WardrobeSlot::Boots, nax::sj::NpcGender::Female},
+        {"cd_nhw_00_hel_0010", nax::sj::WardrobeSlot::Helm, nax::sj::NpcGender::Female},
+        {"cd_nhw_00_cloak_0010", nax::sj::WardrobeSlot::Cloak, nax::sj::NpcGender::Female},
+        {"cd_phw_00_jacket_0005", nax::sj::WardrobeSlot::Jacket, nax::sj::NpcGender::Female},
+        {"cd_nhw_00_vest_belt_0010", nax::sj::WardrobeSlot::Vest, nax::sj::NpcGender::Female},
+        {"cd_phw_00_sho_0002", nax::sj::WardrobeSlot::Shoulder, nax::sj::NpcGender::Female},
+        {"cd_phw_00_belt_0002", nax::sj::WardrobeSlot::Belt, nax::sj::NpcGender::Female},
+        {"cd_nhw_00_mask_0010", nax::sj::WardrobeSlot::Mask, nax::sj::NpcGender::Female},
+        {"cd_phw_00_acc_0005", nax::sj::WardrobeSlot::Accessory, nax::sj::NpcGender::Female},
+        {"cd_phw_00_earring_0001", nax::sj::WardrobeSlot::Earring, nax::sj::NpcGender::Female},
+        {"cd_phw_00_uw_02_0001", nax::sj::WardrobeSlot::Underwear, nax::sj::NpcGender::Female},
+        {"pgw_00_hair_acc_00_0001", nax::sj::WardrobeSlot::Hair, nax::sj::NpcGender::Female},
+        {"cd_phm_00_ub_0012", nax::sj::WardrobeSlot::UpperBody, nax::sj::NpcGender::Male},
+        {"cd_nhm_00_cloak_0003", nax::sj::WardrobeSlot::Cloak, nax::sj::NpcGender::Male},
+    };
+    for (const auto& c : cases) {
+        nax::sj::WardrobeSlot slot = nax::sj::WardrobeSlot::Count;
+        nax::sj::NpcGender gender = nax::sj::NpcGender::Unknown;
+        REQUIRE(nax::sj::classify_part_prefab_name(c.name, slot, gender));
+        REQUIRE(slot == c.slot);
+        REQUIRE(gender == c.gender);
+        const std::string lbl = nax::sj::format_part_prefab_label(c.name, slot);
+        REQUIRE(!lbl.empty());
+    }
+}
+
+TEST_CASE(wardrobe_classifier_rejects_monsters_children_nude_heads_and_weapons) {
+    const char* rejected[] = {
+        "",
+        "cd_m0001_00_de_phw_lb_21001",
+        "phw_00_nude_00_0001",
+        "phw_00_nude_40_6001",
+        "cd_phw_child_ub_0001",
+        "cd_phw_girl_ub_0002",
+        "phw_00_head_00_0001",
+        "p8_phw_00_head_sub_00_0001",
+        "phw_00_tooth_0001",
+        "phw_00_fuzz_00_0001",
+        "cd_phw_01_gauntlet_0001",
+        "cd_phw_02_sword_0001",
+        "cd_phw_03_shield_0131",
+        "cd_t0253_phw_hand_rope_0001",
+        "bad name with spaces",
+        "cd_phw_00_ub_0001=evil",
+    };
+    for (const char* name : rejected) {
+        nax::sj::WardrobeSlot slot = nax::sj::WardrobeSlot::Count;
+        nax::sj::NpcGender gender = nax::sj::NpcGender::Unknown;
+        REQUIRE(!nax::sj::classify_part_prefab_name(name, slot, gender));
+    }
+}
+
+TEST_CASE(wardrobe_outfits_ini_roundtrip_custom_hidden_vanilla_and_reset) {
+    const std::string ini =
+        "[Default]\n"
+        "Cloak=NONE\n"
+        "\n"
+        "[CharIdx_412]\n"
+        "UpperBody=cd_phw_00_ub_0009\n"
+        "LowerBody=cd_phw_00_lb_0005\n"
+        "Helm=HIDE\n"
+        "Boots=Vanilla\n"
+        "Hair=pgw_00_hair_acc_00_0001\n";
+
+    auto store = nax::sj::parse_wardrobe_outfits_text(ini);
+    const auto* sp = store.find_for_spouse(412);
+    REQUIRE(sp != nullptr);
+    REQUIRE(sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::UpperBody)].mode == nax::sj::WardrobeSlotMode::Custom);
+    REQUIRE(sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::UpperBody)].part_name == "cd_phw_00_ub_0009");
+    REQUIRE(sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Helm)].mode == nax::sj::WardrobeSlotMode::Hidden);
+    REQUIRE(sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Boots)].mode == nax::sj::WardrobeSlotMode::Vanilla);
+    REQUIRE(sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Hair)].part_name == "pgw_00_hair_acc_00_0001");
+
+    // Unlisted spouse falls back to [Default].
+    const auto* fallback = store.find_for_spouse(999);
+    REQUIRE(fallback != nullptr);
+    REQUIRE(fallback->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Cloak)].mode == nax::sj::WardrobeSlotMode::Hidden);
+
+    // Serialize and re-parse cleanly.
+    const auto rt = nax::sj::parse_wardrobe_outfits_text(nax::sj::serialize_wardrobe_outfits(store));
+    const auto* sp_rt = rt.find_for_spouse(412);
+    REQUIRE(sp_rt != nullptr);
+    REQUIRE(sp_rt->slots[static_cast<size_t>(nax::sj::WardrobeSlot::UpperBody)].part_name == "cd_phw_00_ub_0009");
+    REQUIRE(sp_rt->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Helm)].mode == nax::sj::WardrobeSlotMode::Hidden);
+
+    // Resetting spouse when [Default] has overrides keeps an explicit all-Vanilla entry so [Default] does not resurrect.
+    store.reset_spouse(412);
+    const auto* after_reset = store.find_for_spouse(412);
+    REQUIRE(after_reset != nullptr);
+    REQUIRE(!after_reset->has_any_override());
+    const auto reset_rt = nax::sj::parse_wardrobe_outfits_text(nax::sj::serialize_wardrobe_outfits(store));
+    const auto* reset_sp = reset_rt.find_for_spouse(412);
+    REQUIRE(reset_sp != nullptr);
+    REQUIRE(reset_sp->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Cloak)].mode == nax::sj::WardrobeSlotMode::Vanilla);
+
+    // Editing one slot on a spouse who inherited [Default] preserves the inherited [Default] slots.
+    store.set_slot_choice(777, nax::sj::WardrobeSlot::LowerBody,
+        nax::sj::WardrobeSlotChoice{nax::sj::WardrobeSlotMode::Custom, "cd_phw_00_lb_0005"});
+    const auto* sp777 = store.find_for_spouse(777);
+    REQUIRE(sp777 != nullptr);
+    REQUIRE(sp777->slots[static_cast<size_t>(nax::sj::WardrobeSlot::Cloak)].mode == nax::sj::WardrobeSlotMode::Hidden);
+    REQUIRE(sp777->slots[static_cast<size_t>(nax::sj::WardrobeSlot::LowerBody)].part_name == "cd_phw_00_lb_0005");
+}
+
+TEST_CASE(wardrobe_config_section_and_hotkey_dedup_roundtrip) {
+    const auto def = nax::sj::default_config();
+    REQUIRE(def.enable_spouse_wardrobe);
+    REQUIRE(def.auto_apply_saved_outfit);
+    REQUIRE(def.hotkey_wardrobe == 0u);
+
+    const std::string ini =
+        "[Wardrobe]\n"
+        "EnableSpouseWardrobe=0\n"
+        "AutoApplySavedOutfit=0\n"
+        "[Hotkeys]\n"
+        "ToggleSpouseRide=Alt+M\n"
+        "ToggleSpouseWardrobe=Alt+M\n";
+    const auto cfg = nax::sj::parse_config_text(ini);
+    REQUIRE(!cfg.enable_spouse_wardrobe);
+    REQUIRE(!cfg.auto_apply_saved_outfit);
+    REQUIRE(cfg.hotkey_toggle_ride == nax::sj::parse_hotkey_value("Alt+M", 0));
+    REQUIRE(cfg.hotkey_wardrobe == 0u); // duplicate with ToggleSpouseRide rejected
+
+    auto cfg2 = cfg;
+    cfg2.enable_spouse_wardrobe = true;
+    cfg2.hotkey_wardrobe = nax::sj::parse_hotkey_value("Alt+W", 0);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg2));
+    REQUIRE(rt.enable_spouse_wardrobe);
+    REQUIRE(!rt.auto_apply_saved_outfit);
+    REQUIRE(rt.hotkey_wardrobe == cfg2.hotkey_wardrobe);
 }
 
 } // namespace

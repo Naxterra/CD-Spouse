@@ -44,6 +44,10 @@ struct SpouseJobsConfig {
     bool enable_ride_together = true;
     bool auto_ride_with_player = true;
 
+    // v1.6.0 Spouse Wardrobe & Outfit Customization
+    bool enable_spouse_wardrobe = true;
+    bool auto_apply_saved_outfit = true;
+
     uint32_t hotkey_toggle = 0;             // None by default (no collision with sibling plugins)
     uint32_t hotkey_dump = 0;               // None by default
     uint32_t hotkey_summon = 0;             // None by default (no collision with sibling plugins)
@@ -52,6 +56,7 @@ struct SpouseJobsConfig {
     uint32_t hotkey_toggle_combat_mode = 0; // None by default (toggles Fight Together / Stay Out of Fights)
     uint32_t hotkey_equip_weapon = 0;       // None by default (equips configured SpouseWeaponItemKey onto spouse)
     uint32_t hotkey_toggle_ride = 0;        // None by default (mounts/dismounts spouse on player's Horse or Wyvern)
+    uint32_t hotkey_wardrobe = 0;           // None by default (opens Dark-Mode Spouse Wardrobe outfit overlay)
 };
 
 enum class ConfigLoadStatus {

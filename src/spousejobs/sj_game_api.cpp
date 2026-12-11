@@ -65,6 +65,46 @@ using FnRideOnInit = void(__fastcall*)(void* ctx_out, void* rider_actor, void* v
 using FnRideOnExecute = uint32_t*(__fastcall*)(void* ctx, uint32_t* out_err);
 using FnVehicleRideOff = void(__fastcall*)(void* vehicle_comp, uint32_t* out_err, const uint32_t* rider_actor_key, uint32_t flags);
 
+// v1.6.0 Native CharacterPartManager::changePartPrefabs (verified at 0x30F6280, 0x30FED57, 0x30FEA90 on v1.0.0.4014).
+struct EngineRemovePartEntry {
+    void* part_name_pa_str = nullptr; // +0x00: engine-owned PAStringPayload*
+    uint64_t pad = 0;                 // +0x08
+};
+static_assert(sizeof(EngineRemovePartEntry) == 0x10, "EngineRemovePartEntry must match 0x10-byte stride");
+
+struct EngineAddPartEntry {
+    void* part_name_pa_str = nullptr; // +0x00: engine-owned PAStringPayload*
+    uint8_t flag_08 = 0x00;           // +0x08
+    uint8_t flag_09 = 0xFF;           // +0x09 (0xFF00 word init at 0x30FED61)
+    uint8_t flag_0a = 0x00;           // +0x0A
+    uint8_t pad_0b = 0x00;            // +0x0B
+    uint32_t field_0c = 0;            // +0x0C
+    void* ref_10 = nullptr;           // +0x10
+    void* ref_18 = nullptr;           // +0x18
+    uint64_t vec_20[2] = {0, 0};      // +0x20..+0x2F
+    uint64_t vec_30[2] = {0, 0};      // +0x30..+0x3F
+    void* str_40 = nullptr;           // +0x40: g_empty_pa_string_sentinel
+    uint8_t flags_48[3] = {0, 0, 0};  // +0x48..+0x4A
+    uint8_t pad_4b[5] = {};           // +0x4B..+0x4F
+    uint64_t vec_50[2] = {0, 0};      // +0x50..+0x5F
+    void* ref_60 = nullptr;           // +0x60
+    void* opt_vt_68 = nullptr;        // +0x68: g_empty_part_opt_sentinel
+    int32_t opt_id_70 = -1;           // +0x70: -1
+    int32_t pad_74 = 0;               // +0x74
+};
+static_assert(sizeof(EngineAddPartEntry) == 0x78, "EngineAddPartEntry must match 0x78-byte stride");
+
+struct EnginePartSpan {
+    const void* data = nullptr;
+    uint32_t count = 0;
+    uint32_t pad = 0;
+};
+using FnChangePartPrefabs = void(__fastcall*)(
+    void* part_mgr,
+    const EnginePartSpan* remove_parts,
+    const EnginePartSpan* add_parts,
+    uint8_t flag);
+
 // Native voiced AI dialog lookup & playback (verified in CrimsonDesert.exe v1.0.0.3999: 0x291EA80 and 0x6416C0).
 struct AiDialogEntryVec {
     const uint8_t* data;
@@ -2293,8 +2333,38 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 20. Optional v1.6.0 AppearanceTableLoader manager singleton (g_appearance_mgr 0x70A6A28 at 0x30FEA90).
+    if (find_unique_pat("g_appearance_mgr",
+            "40 56 41 56 48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 8B F2 4C 8B F1 4C 8B 00 48 8B 06 49 8B 90 68 00 04 00",
+            hit) && hit + 0x0F <= code_sec.size) {
+        uintptr_t app_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x08, code_va + hit + 0x08, kMovRaxRip, 3, 3, 7, app_mgr) &&
+            is_in_module(app_mgr, module_base, image_size)) {
+            syms_.g_appearance_mgr = reinterpret_cast<void**>(app_mgr);
+        }
+    }
+
+    // 21. Optional v1.6.0 CharacterPartManager::changePartPrefabs (0x30F6280).
+    if (find_unique_pat("fn_change_part_prefabs",
+            "48 89 5C 24 10 44 88 4C 24 20 4C 89 44 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 90 E2 FF FF B8 70 1E 00 00 E8 ?? ?? ?? ?? 48 2B E0 4D 8B E8 4C",
+            hit)) {
+        syms_.fn_change_part_prefabs = code_va + hit;
+    }
+
+    // 22. Optional v1.6.0 Empty optional PartPrefab sentinel vtable (g_empty_part_opt_sentinel 0x6EB7FF8 at 0x30FED17).
+    if (find_unique_pat("g_empty_part_opt_sentinel",
+            "48 C1 E6 04 48 03 F7 48 3B FE 0F 84 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 8D 1D ?? ?? ?? ?? 66 90 48 8B 4F 08 48 8B 41 40",
+            hit) && hit + 0x1E <= code_sec.size) {
+        static constexpr uint8_t kLeaRbxRip[3] = {0x48, 0x8D, 0x1D};
+        uintptr_t opt_sentinel = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x17, code_va + hit + 0x17, kLeaRbxRip, 3, 3, 7, opt_sentinel) &&
+            is_in_module(opt_sentinel, module_base, image_size)) {
+            syms_.g_empty_part_opt_sentinel = opt_sentinel;
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -2304,6 +2374,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_equip_spouse_weapon() ? 1 : 0,
         syms_.can_control_spouse_combat() ? 1 : 0,
         syms_.can_ride_together() ? 1 : 0,
+        syms_.can_customize_spouse_wardrobe() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -2322,6 +2393,7 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
     banter_overlay_.request_stop_async();
+    wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
     for (auto& slot : g_server_cmd_slots) {
@@ -2332,6 +2404,17 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 
 void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
+    wardrobe_overlay_.set_visible(false);
+    wardrobe_auto_applied_actor_key_ = 0;
+    wardrobe_reconcile_all_slots_ = false;
+    wardrobe_outfits_dirty_for_ui_ = false;
+    wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
+    wardrobe_last_spouse_actor_key_ = 0;
+    wardrobe_last_spouse_name_.clear();
+    for (auto& s : wardrobe_last_live_parts_) {
+        s.clear();
+    }
+    last_wardrobe_snapshot_ms_ = 0;
     banter_scheduler_.reset();
     native_dialog_pool_ = NativeDialogTypePool{};
     spouse_was_near_for_greeting_ = false;
@@ -4774,6 +4857,766 @@ void SpouseJobsBridge::update_banter(const SpouseJobsConfig& cfg, uint64_t now_m
 
 bool SpouseJobsBridge::trigger_manual_banter(const SpouseJobsConfig& cfg, uint64_t now_ms) {
     return fire_spouse_banter(BanterEvent::ManualBanter, cfg, now_ms, true);
+}
+
+// ============================================================================
+// v1.6.0 Native Spouse Wardrobe & Outfit Customization (zero code patches)
+// ============================================================================
+namespace {
+
+bool seh_read_pa_payload_cstr(const uint8_t* payload, char* buf, size_t buf_cap, size_t& out_len) noexcept {
+    out_len = 0;
+    if (!payload || !buf || buf_cap < 2) {
+        return false;
+    }
+    buf[0] = '\0';
+    __try {
+        if (reinterpret_cast<uintptr_t>(payload) < 0x10000u) {
+            return false;
+        }
+        const char* p = *reinterpret_cast<const char* const*>(payload + 0x00);
+        if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u) {
+            return false;
+        }
+        const uint32_t raw_len = *reinterpret_cast<const uint32_t*>(payload + 0x08);
+        size_t len = 0;
+        if (raw_len == 0xFFFFFFFFu) {
+            while (len + 1 < buf_cap && len < 256u && p[len] != '\0') {
+                ++len;
+            }
+        } else {
+            if (raw_len == 0 || raw_len > 512u) {
+                return false;
+            }
+            len = (raw_len < buf_cap - 1) ? static_cast<size_t>(raw_len) : (buf_cap - 1);
+        }
+        if (len == 0) {
+            return false;
+        }
+        std::memcpy(buf, p, len);
+        buf[len] = '\0';
+        out_len = len;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        buf[0] = '\0';
+        out_len = 0;
+        return false;
+    }
+}
+
+bool seh_resolve_actor_part_mgr(const void* client_actor, void*& out_part_mgr) noexcept {
+    out_part_mgr = nullptr;
+    if (!client_actor) {
+        return false;
+    }
+    __try {
+        const auto* actor = reinterpret_cast<const uint8_t*>(client_actor);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x40);
+        if (!scene_comp || reinterpret_cast<uintptr_t>(scene_comp) < 0x10000u) return false;
+        const auto* scene_wrap = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x130);
+        if (!scene_wrap || reinterpret_cast<uintptr_t>(scene_wrap) < 0x10000u) return false;
+        const auto* scene_ptr = *reinterpret_cast<const uint8_t* const*>(scene_wrap);
+        if (!scene_ptr || reinterpret_cast<uintptr_t>(scene_ptr) < 0x10000u) return false;
+        const auto* scene_obj = *reinterpret_cast<const uint8_t* const*>(scene_ptr + 0x08);
+        if (!scene_obj || reinterpret_cast<uintptr_t>(scene_obj) < 0x10000u) return false;
+        void* part_mgr = *reinterpret_cast<void* const*>(scene_obj + 0xB0);
+        if (!part_mgr || reinterpret_cast<uintptr_t>(part_mgr) < 0x10000u) return false;
+        out_part_mgr = part_mgr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_part_mgr = nullptr;
+        return false;
+    }
+}
+
+struct RawAttachedPart {
+    void* pa_str = nullptr;
+    char name[160] = {};
+};
+
+constexpr size_t kMaxAttachedPartsRead = 128u;
+
+bool seh_read_attached_parts(const void* part_mgr, RawAttachedPart* out_arr, size_t max_arr, size_t& out_count) noexcept {
+    out_count = 0;
+    if (!part_mgr || !out_arr || max_arr == 0) {
+        return false;
+    }
+    __try {
+        const auto* pm = reinterpret_cast<const uint8_t*>(part_mgr);
+        const auto* arr = *reinterpret_cast<const uint8_t* const*>(pm + 0x58);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(pm + 0x60);
+        if (!arr || cnt == 0 || cnt > 256u) {
+            return (cnt == 0);
+        }
+        for (uint32_t i = 0; i < cnt && out_count < max_arr; ++i) {
+            const uint8_t* slot = arr + static_cast<size_t>(i) * 0x10u;
+            const auto* attached = *reinterpret_cast<const uint8_t* const*>(slot + 0x08);
+            if (!attached || reinterpret_cast<uintptr_t>(attached) < 0x10000u) continue;
+            const auto* pa_str = *reinterpret_cast<const uint8_t* const*>(attached + 0x40);
+            if (!pa_str || reinterpret_cast<uintptr_t>(pa_str) < 0x10000u) continue;
+            size_t len = 0;
+            RawAttachedPart item{};
+            if (seh_read_pa_payload_cstr(pa_str, item.name, sizeof(item.name), len) && len > 0) {
+                item.pa_str = const_cast<uint8_t*>(pa_str);
+                out_arr[out_count++] = item;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_count = 0;
+        return false;
+    }
+}
+
+struct RawAppearanceMapHeader {
+    uint32_t bucket_count = 0;
+    uint32_t entry_count = 0;
+    const uint8_t* buckets = nullptr;
+    const uint8_t* const* entries = nullptr;
+};
+
+bool seh_read_appearance_part_map(const ResolvedSpouseSymbols& syms, RawAppearanceMapHeader& out) noexcept {
+    out = RawAppearanceMapHeader{};
+    if (!syms.g_appearance_mgr) {
+        return false;
+    }
+    __try {
+        // Verified at 0x30FEA98: mov rax,[g_appearance_mgr]; mov r8,[rax]; mov rdx,[r8+0x40068]; lea rcx,[rdx+0x50].
+        const auto* mgr_holder = reinterpret_cast<const uint8_t* const*>(*syms.g_appearance_mgr);
+        if (!mgr_holder || reinterpret_cast<uintptr_t>(mgr_holder) < 0x10000u) return false;
+        const auto* app_inst = *mgr_holder;
+        if (!app_inst || reinterpret_cast<uintptr_t>(app_inst) < 0x10000u) return false;
+        const auto* loader = *reinterpret_cast<const uint8_t* const*>(app_inst + 0x40068);
+        if (!loader || reinterpret_cast<uintptr_t>(loader) < 0x10000u) return false;
+        const uint8_t* map = loader + 0x50;
+        const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(map + 0x00);
+        const uint32_t ecnt = *reinterpret_cast<const uint32_t*>(map + 0x04);
+        const auto* buckets = *reinterpret_cast<const uint8_t* const*>(map + 0x10);
+        const auto* entries = *reinterpret_cast<const uint8_t* const* const*>(map + 0x18);
+        if (bcnt == 0 || bcnt > 262144u || ecnt == 0 || ecnt > 131072u || !buckets || !entries) {
+            return false;
+        }
+        out.bucket_count = bcnt;
+        out.entry_count = ecnt;
+        out.buckets = buckets;
+        out.entries = entries;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = RawAppearanceMapHeader{};
+        return false;
+    }
+}
+
+bool seh_read_part_map_entry(
+    const RawAppearanceMapHeader& map,
+    uint32_t bucket_idx,
+    uint32_t sub_idx,
+    uint32_t& out_bucket_len,
+    void*& out_pa_str,
+    char* out_name,
+    size_t out_name_cap) noexcept {
+    out_bucket_len = 0;
+    out_pa_str = nullptr;
+    if (out_name && out_name_cap > 0) out_name[0] = '\0';
+    __try {
+        const uint8_t* bucket = map.buckets + static_cast<size_t>(bucket_idx) * 0x100u;
+        const uint32_t len = *reinterpret_cast<const uint32_t*>(bucket + 0x00);
+        if (len > 31u) return false;
+        out_bucket_len = len;
+        if (sub_idx >= len) return false;
+        const uint32_t entry_idx = *reinterpret_cast<const uint32_t*>(bucket + 0x08 + static_cast<size_t>(sub_idx) * 8u + 0x04);
+        if (entry_idx >= map.entry_count) return false;
+        const uint8_t* node = map.entries[entry_idx];
+        if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000u) return false;
+        const auto* pa_str = *reinterpret_cast<const uint8_t* const*>(node + 0x08);
+        if (!pa_str || reinterpret_cast<uintptr_t>(pa_str) < 0x10000u) return false;
+        size_t slen = 0;
+        if (!seh_read_pa_payload_cstr(pa_str, out_name, out_name_cap, slen) || slen == 0) {
+            return false;
+        }
+        out_pa_str = const_cast<uint8_t*>(pa_str);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_bucket_len = 0;
+        out_pa_str = nullptr;
+        if (out_name && out_name_cap > 0) out_name[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_call_change_part_prefabs(
+    const ResolvedSpouseSymbols& syms,
+    void* part_mgr,
+    const EngineRemovePartEntry* remove_arr,
+    uint32_t remove_cnt,
+    const EngineAddPartEntry* add_arr,
+    uint32_t add_cnt) noexcept {
+    if (!part_mgr || syms.fn_change_part_prefabs == 0 || !has_valid_engine_tls()) {
+        return false;
+    }
+    if (remove_cnt == 0 && add_cnt == 0) {
+        return true;
+    }
+    __try {
+        EnginePartSpan rem{};
+        rem.data = (remove_cnt > 0) ? remove_arr : nullptr;
+        rem.count = remove_cnt;
+        EnginePartSpan add{};
+        add.data = (add_cnt > 0) ? add_arr : nullptr;
+        add.count = add_cnt;
+        reinterpret_cast<FnChangePartPrefabs>(syms.fn_change_part_prefabs)(part_mgr, &rem, &add, 0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_char_gender_and_name(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t char_idx,
+    NpcGender& out_gender,
+    char* out_name,
+    size_t out_name_cap) noexcept {
+    out_gender = NpcGender::Female;
+    if (out_name && out_name_cap > 0) out_name[0] = '\0';
+    if (char_idx == kInvalidIndex16 || !syms.g_char_info_mgr) {
+        return false;
+    }
+    __try {
+        InfoMgrView cview{};
+        if (!seh_get_info_mgr_view(syms.g_char_info_mgr, cview) || char_idx >= cview.count) {
+            return false;
+        }
+        uint32_t key = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* ci = nullptr;
+        if (!seh_read_info_entry(cview, char_idx, key, nm_obj, ci) || !ci) {
+            return false;
+        }
+        const uint8_t g = ci[0x53];
+        if (g == 1u) out_gender = NpcGender::Male;
+        else if (g == 2u) out_gender = NpcGender::Female;
+        else out_gender = NpcGender::Unknown;
+        size_t len = 0;
+        if (nm_obj && out_name && out_name_cap > 0) {
+            seh_read_pa_string(nm_obj, out_name, out_name_cap, len);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool get_wardrobe_file_mtime(const std::wstring& path, FILETIME& out_ft) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    out_ft = fad.ftLastWriteTime;
+    return true;
+}
+
+} // namespace
+
+void SpouseJobsBridge::init_wardrobe(const std::wstring& outfits_ini_path) {
+    wardrobe_ini_path_ = outfits_ini_path;
+    wardrobe_ini_mtime_ = FILETIME{};
+    if (!wardrobe_ini_path_.empty() && load_wardrobe_outfits_file(wardrobe_ini_path_, wardrobe_outfits_)) {
+        get_wardrobe_file_mtime(wardrobe_ini_path_, wardrobe_ini_mtime_);
+        nax::Logger::instance().info(
+            "Wardrobe ready: loaded saved spouse outfits from NaxSpouseOutfits.ini (%zu spouse profile(s)).",
+            wardrobe_outfits_.by_char_idx.size());
+    } else {
+        nax::Logger::instance().info("Wardrobe ready: no saved NaxSpouseOutfits.ini yet (will be created on first change).");
+    }
+    wardrobe_overlay_.start();
+}
+
+void SpouseJobsBridge::shutdown_wardrobe_ui() noexcept {
+    wardrobe_overlay_.stop();
+}
+
+void SpouseJobsBridge::toggle_wardrobe_overlay(const SpouseJobsConfig& cfg) {
+    if (!cfg.enabled || !cfg.enable_spouse_wardrobe) {
+        wardrobe_overlay_.set_visible(false);
+        return;
+    }
+    if (!wardrobe_catalog_built_) {
+        build_wardrobe_catalog_once();
+    }
+    publish_wardrobe_snapshot(cfg, true);
+    wardrobe_overlay_.toggle_visible();
+}
+
+void SpouseJobsBridge::hide_wardrobe_overlay() noexcept {
+    wardrobe_overlay_.set_visible(false);
+}
+
+void SpouseJobsBridge::reload_wardrobe_outfits_if_changed(uint64_t now_ms) {
+    if (wardrobe_ini_path_.empty()) {
+        return;
+    }
+    if (now_ms >= last_wardrobe_reload_check_ms_ && (now_ms - last_wardrobe_reload_check_ms_) < 1500u) {
+        return;
+    }
+    last_wardrobe_reload_check_ms_ = now_ms;
+    FILETIME ft{};
+    if (!get_wardrobe_file_mtime(wardrobe_ini_path_, ft)) {
+        return;
+    }
+    if (ft.dwLowDateTime == wardrobe_ini_mtime_.dwLowDateTime &&
+        ft.dwHighDateTime == wardrobe_ini_mtime_.dwHighDateTime) {
+        return;
+    }
+    WardrobeOutfitStore reloaded{};
+    if (load_wardrobe_outfits_file(wardrobe_ini_path_, reloaded)) {
+        wardrobe_ini_mtime_ = ft;
+        wardrobe_outfits_ = std::move(reloaded);
+        wardrobe_auto_applied_actor_key_ = 0; // Reconcile all slots including reverts to vanilla.
+        wardrobe_reconcile_all_slots_ = true;
+        wardrobe_outfits_dirty_for_ui_ = true;
+        nax::Logger::instance().info(
+            "Hot-reloaded NaxSpouseOutfits.ini (%zu spouse profile(s)).",
+            wardrobe_outfits_.by_char_idx.size());
+    }
+}
+
+bool SpouseJobsBridge::build_wardrobe_catalog_once() {
+    if (wardrobe_catalog_built_) {
+        return true;
+    }
+    if (!syms_.can_customize_spouse_wardrobe()) {
+        return false;
+    }
+    RawAppearanceMapHeader map{};
+    if (!seh_read_appearance_part_map(syms_, map)) {
+        return false;
+    }
+
+    wardrobe_catalog_.clear();
+    wardrobe_by_name_.clear();
+
+    char name_buf[160] = {};
+    std::unordered_set<std::string> seen;
+    seen.reserve(4096);
+
+    for (uint32_t b = 0; b < map.bucket_count; ++b) {
+        uint32_t blen = 0;
+        void* pa_str = nullptr;
+        // Probe slot 0 first to get bucket length cheaply.
+        if (!seh_read_part_map_entry(map, b, 0u, blen, pa_str, name_buf, sizeof(name_buf))) {
+            if (blen == 0) {
+                continue;
+            }
+        } else if (pa_str && name_buf[0] != '\0') {
+            WardrobeSlot slot = WardrobeSlot::UpperBody;
+            NpcGender gender = NpcGender::Unknown;
+            if (classify_part_prefab_name(name_buf, slot, gender) && seen.insert(name_buf).second) {
+                WardrobePartItem item{};
+                item.name = name_buf;
+                item.label = format_part_prefab_label(name_buf, slot);
+                item.slot = slot;
+                item.gender = gender;
+                item.engine_pa_str = pa_str;
+                wardrobe_catalog_.push_back(std::move(item));
+            }
+        }
+        for (uint32_t s = 1u; s < blen; ++s) {
+            uint32_t dummy_len = 0;
+            pa_str = nullptr;
+            if (!seh_read_part_map_entry(map, b, s, dummy_len, pa_str, name_buf, sizeof(name_buf))) {
+                continue;
+            }
+            if (!pa_str || name_buf[0] == '\0') {
+                continue;
+            }
+            WardrobeSlot slot = WardrobeSlot::UpperBody;
+            NpcGender gender = NpcGender::Unknown;
+            if (classify_part_prefab_name(name_buf, slot, gender) && seen.insert(name_buf).second) {
+                WardrobePartItem item{};
+                item.name = name_buf;
+                item.label = format_part_prefab_label(name_buf, slot);
+                item.slot = slot;
+                item.gender = gender;
+                item.engine_pa_str = pa_str;
+                wardrobe_catalog_.push_back(std::move(item));
+            }
+        }
+    }
+
+    if (wardrobe_catalog_.empty()) {
+        return false;
+    }
+
+    std::sort(wardrobe_catalog_.begin(), wardrobe_catalog_.end(),
+        [](const WardrobePartItem& a, const WardrobePartItem& b) {
+            if (a.slot != b.slot) return a.slot < b.slot;
+            if (a.gender != b.gender) return a.gender < b.gender;
+            return a.name < b.name;
+        });
+    wardrobe_by_name_.reserve(wardrobe_catalog_.size());
+    size_t female_cnt = 0;
+    size_t male_cnt = 0;
+    for (size_t i = 0; i < wardrobe_catalog_.size(); ++i) {
+        wardrobe_by_name_[wardrobe_catalog_[i].name] = i;
+        if (wardrobe_catalog_[i].gender == NpcGender::Female) ++female_cnt;
+        else if (wardrobe_catalog_[i].gender == NpcGender::Male) ++male_cnt;
+    }
+
+    wardrobe_catalog_built_ = true;
+    nax::Logger::instance().info(
+        "Wardrobe catalog built from AppearanceTableLoader: %zu wearable PartPrefabs (%zu female, %zu male; map entries=%u).",
+        wardrobe_catalog_.size(),
+        female_cnt,
+        male_cnt,
+        map.entry_count);
+    return true;
+}
+
+void SpouseJobsBridge::snapshot_spouse_vanilla_parts_once(void* part_mgr, uint16_t spouse_char_idx) {
+    if (!part_mgr || spouse_char_idx == kInvalidIndex16) {
+        return;
+    }
+    if (vanilla_parts_by_char_idx_.find(spouse_char_idx) != vanilla_parts_by_char_idx_.end()) {
+        return;
+    }
+    RawAttachedPart attached[kMaxAttachedPartsRead]{};
+    size_t attached_cnt = 0;
+    if (!seh_read_attached_parts(part_mgr, attached, kMaxAttachedPartsRead, attached_cnt) || attached_cnt == 0) {
+        return;
+    }
+    std::array<std::vector<std::string>, kWardrobeSlotCount> snap{};
+    size_t tracked = 0;
+    for (size_t i = 0; i < attached_cnt; ++i) {
+        WardrobeSlot slot = WardrobeSlot::UpperBody;
+        NpcGender gender = NpcGender::Unknown;
+        if (classify_part_prefab_name(attached[i].name, slot, gender)) {
+            snap[static_cast<size_t>(slot)].emplace_back(attached[i].name);
+            ++tracked;
+        }
+    }
+    vanilla_parts_by_char_idx_[spouse_char_idx] = std::move(snap);
+    nax::Logger::instance().info(
+        "Wardrobe: snapshotted %zu vanilla outfit part(s) across %zu attached mesh(es) for spouse charIdx=%u.",
+        tracked,
+        attached_cnt,
+        static_cast<unsigned>(spouse_char_idx));
+}
+
+bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
+    void* part_mgr,
+    uint16_t spouse_char_idx,
+    WardrobeSlot slot,
+    const WardrobeSlotChoice& choice) {
+    if (!part_mgr || !syms_.can_customize_spouse_wardrobe()) {
+        return false;
+    }
+    if (!wardrobe_catalog_built_ && !build_wardrobe_catalog_once()) {
+        return false;
+    }
+
+    // 1. Collect currently attached PartPrefabs on this spouse that belong to `slot` so they are cleanly removed.
+    RawAttachedPart attached[kMaxAttachedPartsRead]{};
+    size_t attached_cnt = 0;
+    seh_read_attached_parts(part_mgr, attached, kMaxAttachedPartsRead, attached_cnt);
+
+    std::vector<EngineRemovePartEntry> removes;
+    std::vector<std::string> attached_slot_names;
+    for (size_t i = 0; i < attached_cnt; ++i) {
+        WardrobeSlot pslot = WardrobeSlot::UpperBody;
+        NpcGender pgender = NpcGender::Unknown;
+        if (classify_part_prefab_name(attached[i].name, pslot, pgender) && pslot == slot && attached[i].pa_str) {
+            EngineRemovePartEntry re{};
+            re.part_name_pa_str = attached[i].pa_str;
+            removes.push_back(re);
+            attached_slot_names.emplace_back(attached[i].name);
+        }
+    }
+
+    if (choice.mode == WardrobeSlotMode::Custom &&
+        attached_slot_names.size() == 1u &&
+        attached_slot_names[0] == choice.part_name) {
+        return true;
+    }
+    if (choice.mode == WardrobeSlotMode::Hidden && removes.empty()) {
+        return true;
+    }
+
+    // 2. Build the replacement AddPartEntry list (empty for Hide, snapshotted vanilla for Vanilla, selected item for Custom).
+    std::vector<EngineAddPartEntry> adds;
+    auto push_add_by_name = [&](const std::string& part_name) -> bool {
+        const auto it = wardrobe_by_name_.find(part_name);
+        if (it == wardrobe_by_name_.end()) {
+            return false;
+        }
+        const auto& item = wardrobe_catalog_[it->second];
+        if (!item.engine_pa_str) {
+            return false;
+        }
+        EngineAddPartEntry ae{};
+        ae.part_name_pa_str = item.engine_pa_str;
+        ae.flag_08 = 0x00u;
+        ae.flag_09 = 0xFFu;
+        ae.flag_0a = 0x00u;
+        ae.str_40 = reinterpret_cast<void*>(syms_.g_empty_pa_string_sentinel);
+        ae.opt_vt_68 = reinterpret_cast<void*>(syms_.g_empty_part_opt_sentinel);
+        ae.opt_id_70 = -1;
+        adds.push_back(ae);
+        return true;
+    };
+
+    if (choice.mode == WardrobeSlotMode::Custom) {
+        if (!push_add_by_name(choice.part_name)) {
+            nax::Logger::instance().warn(
+                "Wardrobe: PartPrefab '%s' not found in live AppearanceTableLoader catalog.",
+                choice.part_name.c_str());
+            return false;
+        }
+    } else if (choice.mode == WardrobeSlotMode::Vanilla) {
+        const auto vit = vanilla_parts_by_char_idx_.find(spouse_char_idx);
+        if (vit == vanilla_parts_by_char_idx_.end()) {
+            // Never strip parts without a recorded vanilla snapshot for this spouse.
+            return false;
+        }
+        const auto& vanilla_list = vit->second[static_cast<size_t>(slot)];
+        // Skip engine calls if the spouse already wears her exact snapshotted vanilla parts for this slot.
+        if (attached_slot_names.size() == vanilla_list.size()) {
+            auto cur_sorted = attached_slot_names;
+            auto van_sorted = vanilla_list;
+            std::sort(cur_sorted.begin(), cur_sorted.end());
+            std::sort(van_sorted.begin(), van_sorted.end());
+            if (cur_sorted == van_sorted) {
+                return true;
+            }
+        }
+        // Fail closed if any required vanilla PartPrefab is absent from the catalog, avoiding stripping her mesh.
+        for (const auto& vname : vanilla_list) {
+            if (!push_add_by_name(vname)) {
+                nax::Logger::instance().warn(
+                    "Wardrobe: cannot restore vanilla PartPrefab '%s' (missing from catalog); leaving slot unchanged.",
+                    vname.c_str());
+                return false;
+            }
+        }
+    }
+
+    if (removes.empty() && adds.empty()) {
+        return true;
+    }
+
+    return seh_call_change_part_prefabs(
+        syms_,
+        part_mgr,
+        removes.empty() ? nullptr : removes.data(),
+        static_cast<uint32_t>(removes.size()),
+        adds.empty() ? nullptr : adds.data(),
+        static_cast<uint32_t>(adds.size()));
+}
+
+void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bool world_ready) {
+    WardrobeUiSnapshot snap{};
+    snap.world_ready = world_ready;
+    snap.wardrobe_api_ready = syms_.can_customize_spouse_wardrobe();
+    snap.has_live_spouse = (wardrobe_last_spouse_actor_key_ != 0 && wardrobe_last_spouse_char_idx_ != kInvalidIndex16);
+    snap.spouse_char_idx = wardrobe_last_spouse_char_idx_;
+    snap.spouse_actor_key = wardrobe_last_spouse_actor_key_;
+    snap.spouse_gender = wardrobe_last_spouse_gender_;
+    snap.spouse_name = wardrobe_last_spouse_name_;
+    snap.total_catalog_parts = wardrobe_catalog_.size();
+    snap.toggle_hotkey = cfg.hotkey_wardrobe;
+    snap.live_attached_part = wardrobe_last_live_parts_;
+
+    if (snap.has_live_spouse) {
+        if (const auto* preset = wardrobe_outfits_.find_for_spouse(snap.spouse_char_idx)) {
+            snap.active_preset = *preset;
+        }
+    }
+
+    const NpcGender target_gender = (snap.spouse_gender == NpcGender::Male) ? NpcGender::Male : NpcGender::Female;
+    for (const auto& item : wardrobe_catalog_) {
+        if (item.gender != target_gender) {
+            continue;
+        }
+        const size_t sidx = static_cast<size_t>(item.slot);
+        if (sidx < kWardrobeSlotCount) {
+            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, item.label});
+        }
+    }
+
+    wardrobe_overlay_.update_snapshot(snap);
+}
+
+void SpouseJobsBridge::update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_spouse_wardrobe || !syms_.can_customize_spouse_wardrobe()) {
+        if (wardrobe_overlay_.is_visible()) {
+            wardrobe_overlay_.set_visible(false);
+        }
+        return;
+    }
+
+    if (!wardrobe_catalog_built_) {
+        build_wardrobe_catalog_once();
+    }
+    reload_wardrobe_outfits_if_changed(now_ms);
+
+    // 1. Locate nearby spawned married spouse (up to 60m) and resolve her CharacterPartManager.
+    LiveMarriedSpouseInfo spouse{};
+    void* part_mgr = nullptr;
+    const bool found_spouse = seh_find_live_married_spouse(syms_, 6000.0f * 6000.0f, spouse) &&
+        seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
+
+    bool snapshot_needs_push = wardrobe_outfits_dirty_for_ui_;
+    wardrobe_outfits_dirty_for_ui_ = false;
+
+    if (!found_spouse) {
+        if (wardrobe_last_spouse_actor_key_ != 0) {
+            wardrobe_last_spouse_actor_key_ = 0;
+            wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
+            wardrobe_last_spouse_name_.clear();
+            for (auto& s : wardrobe_last_live_parts_) s.clear();
+            snapshot_needs_push = true;
+        }
+        // Drain and ignore stale commands while no spouse is spawned.
+        (void)wardrobe_overlay_.drain_commands();
+        if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 1000u)) {
+            last_wardrobe_snapshot_ms_ = now_ms;
+            publish_wardrobe_snapshot(cfg, true);
+        }
+        return;
+    }
+
+    // 2. Track active spouse metadata and snapshot her vanilla parts before any mutation.
+    if (wardrobe_last_spouse_actor_key_ != spouse.spouse_actor_key ||
+        wardrobe_last_spouse_char_idx_ != spouse.spouse_char_idx) {
+        wardrobe_last_spouse_actor_key_ = spouse.spouse_actor_key;
+        wardrobe_last_spouse_char_idx_ = spouse.spouse_char_idx;
+        char cname[160] = {};
+        NpcGender g = NpcGender::Female;
+        seh_read_char_gender_and_name(syms_, spouse.spouse_char_idx, g, cname, sizeof(cname));
+        wardrobe_last_spouse_gender_ = (g == NpcGender::Male) ? NpcGender::Male : NpcGender::Female;
+        wardrobe_last_spouse_name_ = (cname[0] != '\0') ? std::string(cname) : std::string("Married Spouse");
+        snapshot_needs_push = true;
+    }
+
+    snapshot_spouse_vanilla_parts_once(part_mgr, spouse.spouse_char_idx);
+    const bool has_vanilla_snapshot =
+        (vanilla_parts_by_char_idx_.find(spouse.spouse_char_idx) != vanilla_parts_by_char_idx_.end());
+
+    // 3. Auto-apply saved outfit once per spouse spawn (or reconcile all slots after a hot-reload),
+    // strictly after both the PartPrefab catalog and this spouse's vanilla snapshot are ready.
+    if (wardrobe_catalog_built_ && has_vanilla_snapshot &&
+        ((cfg.auto_apply_saved_outfit && wardrobe_auto_applied_actor_key_ != spouse.spouse_actor_key) ||
+         wardrobe_reconcile_all_slots_)) {
+        const bool reconcile_all = wardrobe_reconcile_all_slots_;
+        wardrobe_auto_applied_actor_key_ = spouse.spouse_actor_key;
+        wardrobe_reconcile_all_slots_ = false;
+        const SpouseOutfitPreset empty_vanilla{};
+        const SpouseOutfitPreset* preset = wardrobe_outfits_.find_for_spouse(spouse.spouse_char_idx);
+        const SpouseOutfitPreset& effective = preset ? *preset : empty_vanilla;
+        size_t applied = 0;
+        for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
+            if (!reconcile_all && effective.slots[i].mode == WardrobeSlotMode::Vanilla) {
+                continue;
+            }
+            if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx,
+                    static_cast<WardrobeSlot>(i), effective.slots[i])) {
+                if (effective.slots[i].mode != WardrobeSlotMode::Vanilla) {
+                    ++applied;
+                }
+            }
+        }
+        if (applied > 0 || reconcile_all) {
+            nax::Logger::instance().info(
+                "Wardrobe: %s %zu custom outfit slot(s) onto '%s' (charIdx=%u actorKey=0x%X).",
+                reconcile_all ? "reconciled" : "auto-applied",
+                applied,
+                wardrobe_last_spouse_name_.c_str(),
+                static_cast<unsigned>(spouse.spouse_char_idx),
+                spouse.spouse_actor_key);
+            snapshot_needs_push = true;
+        }
+    }
+
+    // 4. Execute any interactive commands queued from the Dark-Mode Wardrobe overlay on the simulation thread,
+    // strictly after the catalog and vanilla snapshot are ready so vanilla parts can never be poisoned.
+    const auto cmds = (wardrobe_catalog_built_ && has_vanilla_snapshot)
+        ? wardrobe_overlay_.drain_commands()
+        : std::vector<WardrobeUiCommand>{};
+    bool outfits_modified = false;
+    for (const auto& cmd : cmds) {
+        if (cmd.kind == WardrobeUiCommand::Kind::ResetAll) {
+            WardrobeSlotChoice vanilla{};
+            bool all_ok = true;
+            for (size_t i = 0; i < kWardrobeSlotCount; ++i) {
+                if (!apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx,
+                        static_cast<WardrobeSlot>(i), vanilla)) {
+                    all_ok = false;
+                }
+            }
+            if (all_ok) {
+                wardrobe_outfits_.reset_spouse(spouse.spouse_char_idx);
+                outfits_modified = true;
+                nax::Logger::instance().info(
+                    "Wardrobe: reset all outfit slots to vanilla on '%s' (charIdx=%u).",
+                    wardrobe_last_spouse_name_.c_str(),
+                    static_cast<unsigned>(spouse.spouse_char_idx));
+            } else {
+                nax::Logger::instance().warn(
+                    "Wardrobe: one or more slots failed to restore vanilla on '%s' (charIdx=%u).",
+                    wardrobe_last_spouse_name_.c_str(),
+                    static_cast<unsigned>(spouse.spouse_char_idx));
+                snapshot_needs_push = true;
+            }
+        } else {
+            WardrobeSlotChoice choice{};
+            if (cmd.kind == WardrobeUiCommand::Kind::HideSlot) {
+                choice.mode = WardrobeSlotMode::Hidden;
+            } else if (cmd.kind == WardrobeUiCommand::Kind::SelectPart) {
+                choice.mode = WardrobeSlotMode::Custom;
+                choice.part_name = cmd.part_name;
+            } else {
+                choice.mode = WardrobeSlotMode::Vanilla;
+            }
+            if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, cmd.slot, choice)) {
+                wardrobe_outfits_.set_slot_choice(spouse.spouse_char_idx, cmd.slot, choice);
+                outfits_modified = true;
+            } else {
+                snapshot_needs_push = true;
+            }
+        }
+    }
+
+    if (outfits_modified) {
+        if (!wardrobe_ini_path_.empty() && save_wardrobe_outfits_file(wardrobe_ini_path_, wardrobe_outfits_)) {
+            get_wardrobe_file_mtime(wardrobe_ini_path_, wardrobe_ini_mtime_);
+        }
+        snapshot_needs_push = true;
+    }
+
+    // 5. Refresh live attached parts snapshot when overlay is open or state changed.
+    if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 500u)) {
+        for (auto& s : wardrobe_last_live_parts_) {
+            s.clear();
+        }
+        RawAttachedPart attached[kMaxAttachedPartsRead]{};
+        size_t attached_cnt = 0;
+        if (seh_read_attached_parts(part_mgr, attached, kMaxAttachedPartsRead, attached_cnt)) {
+            for (size_t i = 0; i < attached_cnt; ++i) {
+                WardrobeSlot pslot = WardrobeSlot::UpperBody;
+                NpcGender pgender = NpcGender::Unknown;
+                if (classify_part_prefab_name(attached[i].name, pslot, pgender)) {
+                    auto& dst = wardrobe_last_live_parts_[static_cast<size_t>(pslot)];
+                    if (dst.empty()) {
+                        dst = attached[i].name;
+                    }
+                }
+            }
+        }
+        last_wardrobe_snapshot_ms_ = now_ms;
+        publish_wardrobe_snapshot(cfg, true);
+    }
 }
 
 } // namespace nax::sj

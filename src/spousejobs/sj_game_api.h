@@ -4,6 +4,8 @@
 #include "sj_config.h"
 #include "sj_model.h"
 #include "sj_subtitle_overlay.h"
+#include "sj_wardrobe.h"
+#include "sj_wardrobe_overlay.h"
 
 #include <atomic>
 #include <cstdint>
@@ -70,6 +72,11 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_ride_on_init = 0;
     uintptr_t fn_ride_on_execute = 0;
     uintptr_t fn_vehicle_ride_off = 0;
+
+    // Optional v1.6.0 Spouse Wardrobe (AppearanceTableLoader + CharacterPartManager::changePartPrefabs, zero code patches).
+    void** g_appearance_mgr = nullptr;
+    uintptr_t fn_change_part_prefabs = 0;
+    uintptr_t g_empty_part_opt_sentinel = 0;
 
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
@@ -146,6 +153,17 @@ struct ResolvedSpouseSymbols {
                fn_ride_on_init != 0 &&
                fn_ride_on_execute != 0 &&
                fn_vehicle_ride_off != 0;
+    }
+
+    bool can_customize_spouse_wardrobe() const noexcept {
+        return g_game_client != nullptr &&
+               g_char_info_mgr != nullptr &&
+               g_appearance_mgr != nullptr &&
+               fn_change_part_prefabs != 0 &&
+               g_empty_pa_string_sentinel != 0 &&
+               g_empty_part_opt_sentinel != 0 &&
+               fn_actor_read_lock != 0 &&
+               fn_get_living_together_entry != 0;
     }
 };
 
@@ -225,6 +243,14 @@ public:
     bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_toggle_spouse_ride(uint64_t now_ms);
 
+    // v1.6.0: Live Spouse Wardrobe & Outfit Customization (zero code patches).
+    void init_wardrobe(const std::wstring& outfits_ini_path);
+    void shutdown_wardrobe_ui() noexcept;
+    void toggle_wardrobe_overlay(const SpouseJobsConfig& cfg);
+    void hide_wardrobe_overlay() noexcept;
+    bool is_wardrobe_overlay_visible() const noexcept { return wardrobe_overlay_.is_visible(); }
+    void update_wardrobe(const SpouseJobsConfig& cfg, uint64_t now_ms);
+
     // Dynamically updates singular gender-neutral NPC chat prompts in g_l10n_mgr's heap string pool
     // to match the closest living NPC's gender (CharacterInfo + 0x53: 1=Male, 2=Female), restoring originals on disable/exit.
     void update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t now_ms);
@@ -237,6 +263,15 @@ public:
 
 private:
     bool build_static_catalog_once();
+    bool build_wardrobe_catalog_once();
+    void reload_wardrobe_outfits_if_changed(uint64_t now_ms);
+    void publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bool world_ready);
+    bool apply_wardrobe_slot_to_part_mgr(
+        void* part_mgr,
+        uint16_t spouse_char_idx,
+        WardrobeSlot slot,
+        const WardrobeSlotChoice& choice);
+    void snapshot_spouse_vanilla_parts_once(void* part_mgr, uint16_t spouse_char_idx);
     void reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool allow_pointer_restore);
     void restore_all_vehicle_seats_quiesced() noexcept;
     uint16_t resolve_item_idx_by_key(uint32_t item_key);
@@ -332,6 +367,27 @@ private:
     bool pending_summon_banter_ = false;
     uint64_t pending_summon_banter_after_ms_ = 0;
     uint64_t banter_rng_counter_ = 1;
+
+    // v1.6.0 Spouse Wardrobe state (simulation thread + Dark-Mode interactive overlay).
+    std::wstring wardrobe_ini_path_;
+    FILETIME wardrobe_ini_mtime_{};
+    uint64_t last_wardrobe_reload_check_ms_ = 0;
+    bool wardrobe_catalog_built_ = false;
+    std::vector<WardrobePartItem> wardrobe_catalog_;
+    std::unordered_map<std::string, size_t> wardrobe_by_name_;
+    WardrobeOutfitStore wardrobe_outfits_{};
+    // Maps spouse char_idx -> per-slot vanilla PartPrefab names snapshotted before any custom swap.
+    std::unordered_map<uint16_t, std::array<std::vector<std::string>, kWardrobeSlotCount>> vanilla_parts_by_char_idx_;
+    uint32_t wardrobe_auto_applied_actor_key_ = 0;
+    bool wardrobe_reconcile_all_slots_ = false;
+    bool wardrobe_outfits_dirty_for_ui_ = false;
+    uint16_t wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
+    uint32_t wardrobe_last_spouse_actor_key_ = 0;
+    NpcGender wardrobe_last_spouse_gender_ = NpcGender::Female;
+    std::string wardrobe_last_spouse_name_;
+    std::array<std::string, kWardrobeSlotCount> wardrobe_last_live_parts_{};
+    uint64_t last_wardrobe_snapshot_ms_ = 0;
+    SpouseWardrobeOverlay wardrobe_overlay_{};
 };
 
 } // namespace nax::sj

@@ -289,6 +289,27 @@ def run_all(exe_path: str) -> int:
         assert code[o_off - 0x97 : o_off - 0x92] == bytes.fromhex("44 89 4C 24 20")
         assert_in_code(cva + o_off - 0x97, "fn_vehicle_ride_off")
 
+    def test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely():
+        o_app = find_unique(
+            code, cva,
+            "40 56 41 56 48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 8B F2 4C 8B F1 4C 8B 00 48 8B 06 49 8B 90 68 00 04 00"
+        )
+        assert code[o_app + 0x08 : o_app + 0x0B] == bytes.fromhex("48 8B 05")
+        assert_writable(rip_rel(code, cva, o_app + 0x08, 3, 7), "g_appearance_mgr")
+
+        o_chg = find_unique(
+            code, cva,
+            "48 89 5C 24 10 44 88 4C 24 20 4C 89 44 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 90 E2 FF FF B8 70 1E 00 00 E8 ?? ?? ?? ?? 48 2B E0 4D 8B E8 4C"
+        )
+        assert_in_code(cva + o_chg, "fn_change_part_prefabs")
+
+        o_opt = find_unique(
+            code, cva,
+            "48 C1 E6 04 48 03 F7 48 3B FE 0F 84 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 8D 1D ?? ?? ?? ?? 66 90 48 8B 4F 08 48 8B 41 40"
+        )
+        assert code[o_opt + 0x17 : o_opt + 0x1A] == bytes.fromhex("48 8D 1D")
+        assert_in_module(rip_rel(code, cva, o_opt + 0x17, 3, 7), "g_empty_part_opt_sentinel")
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -342,6 +363,7 @@ def run_all(exe_path: str) -> int:
     check("romance_summon_and_affection_buff_aobs_resolve_uniquely", test_romance_summon_and_affection_buff_aobs_resolve_uniquely)
     check("native_banter_dialog_aobs_resolve_uniquely", test_native_banter_dialog_aobs_resolve_uniquely)
     check("combat_equip_and_ride_together_aobs_resolve_uniquely", test_combat_equip_and_ride_together_aobs_resolve_uniquely)
+    check("spouse_wardrobe_part_prefab_aobs_resolve_uniquely", test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

@@ -37,6 +37,8 @@ bool g_prev_banter_down = false;
 bool g_prev_combat_mode_down = false;
 bool g_prev_equip_weapon_down = false;
 bool g_prev_ride_down = false;
+bool g_prev_wardrobe_down = false;
+bool g_prev_esc_down = false;
 
 std::wstring to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
@@ -96,6 +98,8 @@ void sync_hotkeys() noexcept {
     g_prev_combat_mode_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_combat_mode);
     g_prev_equip_weapon_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_equip_weapon);
     g_prev_ride_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_ride);
+    g_prev_wardrobe_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_wardrobe);
+    g_prev_esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 }
 
 bool consume_rising_edge(uint32_t chord, bool& prev_down) noexcept {
@@ -169,6 +173,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool combat_mode_pressed = false;
     bool equip_weapon_pressed = false;
     bool ride_pressed = false;
+    bool wardrobe_pressed = false;
     if (is_current_process_foreground()) {
         if (consume_rising_edge(g_cfg.hotkey_toggle, g_prev_toggle_down)) {
             g_cfg.enabled = !g_cfg.enabled;
@@ -204,6 +209,14 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         if (consume_rising_edge(g_cfg.hotkey_toggle_ride, g_prev_ride_down)) {
             ride_pressed = true;
         }
+        if (consume_rising_edge(g_cfg.hotkey_wardrobe, g_prev_wardrobe_down)) {
+            wardrobe_pressed = true;
+        }
+        const bool esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if (esc_down && !g_prev_esc_down && g_bridge.is_wardrobe_overlay_visible()) {
+            g_bridge.hide_wardrobe_overlay();
+        }
+        g_prev_esc_down = esc_down;
     } else {
         sync_hotkeys();
     }
@@ -237,6 +250,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     // 6. Run periodic Tier 1 live guard, Summon/Follow/Banter hotkeys, and ambient banter only while world is settled.
     if (!world_ready || active == 0) {
         g_bridge.clear_banter_overlay();
+        g_bridge.hide_wardrobe_overlay();
         return;
     }
     if (summon_pressed && g_cfg.enabled) {
@@ -277,6 +291,17 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             nax::play_ui_sound_async(nax::UiSoundKind::ToggleOn);
         }
     }
+    if (wardrobe_pressed && g_cfg.enabled && g_cfg.enable_spouse_wardrobe) {
+        g_bridge.toggle_wardrobe_overlay(g_cfg);
+        if (g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    static uint64_t g_last_wardrobe_ms = 0;
+    if (g_last_wardrobe_ms == 0 || (now_ms >= g_last_wardrobe_ms && (now_ms - g_last_wardrobe_ms) >= 50u)) {
+        g_last_wardrobe_ms = now_ms;
+        g_bridge.update_wardrobe(g_cfg, now_ms);
+    }
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -305,7 +330,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.5.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.6.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -330,7 +355,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         Sleep(100);
     }
     if (g_stop_requested.load(std::memory_order_acquire)) {
-        g_bridge.shutdown_banter_ui();
+        g_bridge.shutdown_wardrobe_ui();
+    g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
@@ -341,7 +367,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const uintptr_t exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_bridge.initialize(exe_base)) {
         nax::Logger::instance().error("Symbol resolution failed; Nax-SpouseJobs remains idle.");
-        g_bridge.shutdown_banter_ui();
+        g_bridge.shutdown_wardrobe_ui();
+    g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
@@ -356,7 +383,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
             reinterpret_cast<LPCWSTR>(&nax_sj_simulation_tick_hook),
             &pinned_mod)) {
         nax::Logger::instance().error("Failed to pin NaxSpouseJobs.asi before hooking (err=%lu).", GetLastError());
-        g_bridge.shutdown_banter_ui();
+        g_bridge.shutdown_wardrobe_ui();
+    g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
             FreeLibraryAndExitThread(thread_ref, 0);
@@ -366,6 +394,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
 
     sync_hotkeys();
     g_bridge.init_banter(dir + L"\\NaxSpouseBanter.ini");
+    g_bridge.init_wardrobe(dir + L"\\NaxSpouseOutfits.ini");
 
     bool logged_ready = false;
     while (!g_stop_requested.load(std::memory_order_acquire)) {
@@ -383,6 +412,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         }
     }
 
+    g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
     if (thread_ref) {

@@ -176,6 +176,7 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
         &cfg.hotkey_toggle_combat_mode,
         &cfg.hotkey_equip_weapon,
         &cfg.hotkey_toggle_ride,
+        &cfg.hotkey_wardrobe,
     };
     for (size_t i = 0; i < std::size(hotkeys); ++i) {
         uint32_t& hk = *hotkeys[i];
@@ -272,6 +273,9 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
         } else if (section == "mount" || section == "riding") {
             if (key == "enableridetogether") cfg.enable_ride_together = parse_bool(val, cfg.enable_ride_together);
             else if (key == "autoridewithplayer") cfg.auto_ride_with_player = parse_bool(val, cfg.auto_ride_with_player);
+        } else if (section == "wardrobe" || section == "outfit" || section == "outfits") {
+            if (key == "enablespousewardrobe") cfg.enable_spouse_wardrobe = parse_bool(val, cfg.enable_spouse_wardrobe);
+            else if (key == "autoapplysavedoutfit") cfg.auto_apply_saved_outfit = parse_bool(val, cfg.auto_apply_saved_outfit);
         } else if (section == "hotkeys") {
             if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
             else if (key == "dumpspousestatus") cfg.hotkey_dump = parse_hotkey_value(val, cfg.hotkey_dump);
@@ -281,6 +285,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "togglespousecombatmode") cfg.hotkey_toggle_combat_mode = parse_hotkey_value(val, cfg.hotkey_toggle_combat_mode);
             else if (key == "equipspouseweapon") cfg.hotkey_equip_weapon = parse_hotkey_value(val, cfg.hotkey_equip_weapon);
             else if (key == "togglespouseride") cfg.hotkey_toggle_ride = parse_hotkey_value(val, cfg.hotkey_toggle_ride);
+            else if (key == "togglespousewardrobe") cfg.hotkey_wardrobe = parse_hotkey_value(val, cfg.hotkey_wardrobe);
         }
     }
 
@@ -342,6 +347,11 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableRideTogether=" << (cfg.enable_ride_together ? 1 : 0) << "\n";
     out << "; Automatically mount your following married spouse onto seat 1 when you mount a Horse or Wyvern, and dismount her when you dismount.\n";
     out << "AutoRideWithPlayer=" << (cfg.auto_ride_with_player ? 1 : 0) << "\n\n";
+    out << "[Wardrobe]\n";
+    out << "; Master toggle for live Spouse Wardrobe outfit customization (zero code patches, browses live engine PartPrefabs).\n";
+    out << "EnableSpouseWardrobe=" << (cfg.enable_spouse_wardrobe ? 1 : 0) << "\n";
+    out << "; Automatically re-apply your spouse's saved outfit from NaxSpouseOutfits.ini whenever she spawns or reloads.\n";
+    out << "AutoApplySavedOutfit=" << (cfg.auto_apply_saved_outfit ? 1 : 0) << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Optional hotkeys (set to None by default so they never collide with sibling plugins).\n";
     out << "ToggleEnabled=" << hotkey_name(cfg.hotkey_toggle) << "\n";
@@ -352,6 +362,7 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "ToggleSpouseCombatMode=" << hotkey_name(cfg.hotkey_toggle_combat_mode) << "\n";
     out << "EquipSpouseWeapon=" << hotkey_name(cfg.hotkey_equip_weapon) << "\n";
     out << "ToggleSpouseRide=" << hotkey_name(cfg.hotkey_toggle_ride) << "\n";
+    out << "ToggleSpouseWardrobe=" << hotkey_name(cfg.hotkey_wardrobe) << "\n";
     return out.str();
 }
 

@@ -35,6 +35,7 @@ add_library(nax_spousejobs_core STATIC
     src/spousejobs/sj_banter.cpp
     src/spousejobs/sj_config.cpp
     src/spousejobs/sj_model.cpp
+    src/spousejobs/sj_wardrobe.cpp
 )
 target_include_directories(nax_spousejobs_core PUBLIC src/spousejobs src/common)
 
@@ -42,6 +43,7 @@ target_include_directories(nax_spousejobs_core PUBLIC src/spousejobs src/common)
 add_library(NaxSpouseJobs SHARED
     src/spousejobs/sj_game_api.cpp
     src/spousejobs/sj_subtitle_overlay.cpp
+    src/spousejobs/sj_wardrobe_overlay.cpp
     src/spousejobs/sj_dllmain.cpp
 )
 target_link_libraries(NaxSpouseJobs PRIVATE nax_spousejobs_core user32 gdi32)
