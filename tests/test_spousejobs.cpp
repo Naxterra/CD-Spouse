@@ -845,6 +845,10 @@ TEST_CASE(wardrobe_label_formatting_and_natural_sort_produce_clean_names) {
         "Demeniss Outfit #1 (Black)");
     REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_hair_00_0008_01_a", nax::sj::WardrobeSlot::Hair) ==
         "Heroine Hairstyle #8 (Style 1, A)");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_01_hand_0001", nax::sj::WardrobeSlot::Gloves) ==
+        "Heroine Gloves #1 (Set 1)");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_02_hand_0001", nax::sj::WardrobeSlot::Gloves) ==
+        "Heroine Gloves #1 (Set 2)");
 
     REQUIRE(nax::sj::natural_less_part_label("Demeniss Outfit #2", "Demeniss Outfit #10"));
     REQUIRE(nax::sj::natural_less_part_label("Demeniss Outfit #3", "Demeniss Outfit #26"));

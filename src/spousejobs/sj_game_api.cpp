@@ -5270,6 +5270,23 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
             if (natural_less_part_label(b.label, a.label)) return false;
             return a.name < b.name;
         });
+
+    // Disambiguate any remaining identical labels within the same (slot, gender) bucket so no two rows look identical.
+    for (size_t i = 0; i < wardrobe_catalog_.size(); ) {
+        size_t j = i + 1;
+        while (j < wardrobe_catalog_.size() &&
+               wardrobe_catalog_[j].slot == wardrobe_catalog_[i].slot &&
+               wardrobe_catalog_[j].gender == wardrobe_catalog_[i].gender &&
+               wardrobe_catalog_[j].label == wardrobe_catalog_[i].label) {
+            ++j;
+        }
+        if (j - i > 1u) {
+            for (size_t k = i; k < j; ++k) {
+                wardrobe_catalog_[k].label += " [" + std::to_string(k - i + 1u) + "]";
+            }
+        }
+        i = j;
+    }
     wardrobe_by_name_.reserve(wardrobe_catalog_.size());
     size_t female_cnt = 0;
     size_t male_cnt = 0;

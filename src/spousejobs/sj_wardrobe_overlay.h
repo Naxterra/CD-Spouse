@@ -103,7 +103,12 @@ private:
     void paint_companion_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
     void paint_hotkeys_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
     void handle_lbutton_down(int x, int y);
+    void handle_mouse_move(int x, int y);
+    void handle_lbutton_up();
     void handle_mouse_wheel(int delta);
+    void handle_char(wchar_t ch);
+    void handle_keydown(unsigned int vk);
+    std::vector<int> build_filtered_indices(const std::vector<WardrobeUiItem>& items) const;
     void position_window();
     void step_slot_item(int delta);
     void pick_random_slot_item();
@@ -126,6 +131,10 @@ private:
             BtnResetAll,
             ScrollUp,
             ScrollDown,
+            ScrollTrack,
+            ScrollThumb,
+            SearchBox,
+            SearchClear,
             ActionBtn,
             ToggleChip,
             StepperMinus,
@@ -165,6 +174,14 @@ private:
 
     WardrobeSlot selected_slot_ = WardrobeSlot::UpperBody;
     int scroll_offset_ = 0;
+    std::string search_query_;
+    bool search_focused_ = false;
+    bool dragging_scroll_ = false;
+    int scroll_track_top_ = 0;
+    int scroll_track_bot_ = 0;
+    int scroll_thumb_h_ = 24;
+    int scroll_drag_offset_ = 0;
+    int last_filtered_count_ = 0;
     uint32_t rng_state_ = 0x5A17C3E1u;
     std::vector<HitRect> hit_rects_;
 };

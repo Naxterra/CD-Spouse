@@ -21,7 +21,7 @@ constexpr int kHeaderH = 46;
 constexpr int kTabBarH = 36;
 constexpr int kPad = 12;
 constexpr int kSidebarW = 196;
-constexpr int kVisibleRows = 10;
+constexpr int kVisibleRows = 9;
 constexpr int kRowH = 35;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
@@ -477,6 +477,11 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                     SetFocus(h);
                     handle_paint();
                 } else {
+                    search_focused_ = false;
+                    if (dragging_scroll_) {
+                        dragging_scroll_ = false;
+                        ReleaseCapture();
+                    }
                     ShowWindow(h, SW_HIDE);
                     HWND ret = reinterpret_cast<HWND>(return_hwnd_);
                     if (ret && IsWindow(ret) && ret != h) {
@@ -497,9 +502,29 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                 handle_lbutton_down(x, y);
                 continue;
             }
+            if (msg.message == WM_MOUSEMOVE) {
+                if (dragging_scroll_) {
+                    const int x = static_cast<short>(LOWORD(msg.lParam));
+                    const int y = static_cast<short>(HIWORD(msg.lParam));
+                    handle_mouse_move(x, y);
+                }
+                continue;
+            }
+            if (msg.message == WM_LBUTTONUP) {
+                handle_lbutton_up();
+                continue;
+            }
             if (msg.message == WM_MOUSEWHEEL) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(msg.wParam);
                 handle_mouse_wheel(delta);
+                continue;
+            }
+            if (msg.message == WM_CHAR) {
+                handle_char(static_cast<wchar_t>(msg.wParam));
+                continue;
+            }
+            if (msg.message == WM_KEYDOWN) {
+                handle_keydown(static_cast<unsigned int>(msg.wParam));
                 continue;
             }
             if (msg.message == WM_TIMER && msg.wParam == kTimerGuardId) {
@@ -543,9 +568,12 @@ void SpouseWardrobeOverlay::run_ui_loop() {
 }
 
 void SpouseWardrobeOverlay::step_slot_item(int delta) {
+    bool blocked_audio = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!can_edit_wardrobe_locked(snap_)) return;
+        if (!can_edit_wardrobe_locked(snap_)) {
+            blocked_audio = snap_.config.audio_feedback;
+        } else {
         const size_t sidx = static_cast<size_t>(selected_slot_);
         const auto& items = snap_.items_by_slot[sidx];
         if (items.empty()) return;
@@ -576,14 +604,19 @@ void SpouseWardrobeOverlay::step_slot_item(int delta) {
         if (pending_cmds_.size() < 64u) {
             pending_cmds_.push_back(std::move(cmd));
         }
+        }
     }
+    if (blocked_audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
     handle_paint();
 }
 
 void SpouseWardrobeOverlay::pick_random_slot_item() {
+    bool blocked_audio = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!can_edit_wardrobe_locked(snap_)) return;
+        if (!can_edit_wardrobe_locked(snap_)) {
+            blocked_audio = snap_.config.audio_feedback;
+        } else {
         const size_t sidx = static_cast<size_t>(selected_slot_);
         const auto& items = snap_.items_by_slot[sidx];
         if (items.empty()) return;
@@ -603,7 +636,9 @@ void SpouseWardrobeOverlay::pick_random_slot_item() {
         if (pending_cmds_.size() < 64u) {
             pending_cmds_.push_back(std::move(cmd));
         }
+        }
     }
+    if (blocked_audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
     handle_paint();
 }
 
@@ -650,6 +685,79 @@ void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
     handle_paint();
 }
 
+std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector<WardrobeUiItem>& items) const {
+    std::vector<int> out;
+    out.reserve(items.size());
+    if (search_query_.empty()) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            out.push_back(static_cast<int>(i));
+        }
+        return out;
+    }
+    auto to_low = [](std::string_view sv) {
+        std::string r(sv.size(), '\0');
+        for (size_t i = 0; i < sv.size(); ++i) {
+            r[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
+        }
+        return r;
+    };
+    const std::string needle = to_low(search_query_);
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (to_low(items[i].label).find(needle) != std::string::npos ||
+            to_low(items[i].name).find(needle) != std::string::npos) {
+            out.push_back(static_cast<int>(i));
+        }
+    }
+    return out;
+}
+
+void SpouseWardrobeOverlay::handle_char(wchar_t ch) {
+    if (!search_focused_ || static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
+        return;
+    }
+    if (ch >= 0x20 && ch <= 0x7E && search_query_.size() < 40u) {
+        search_query_.push_back(static_cast<char>(ch));
+        scroll_offset_ = 0;
+        handle_paint();
+    }
+}
+
+void SpouseWardrobeOverlay::handle_keydown(unsigned int vk) {
+    if (!search_focused_ || static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
+        return;
+    }
+    if (vk == VK_BACK) {
+        if (!search_query_.empty()) {
+            search_query_.pop_back();
+            scroll_offset_ = 0;
+            handle_paint();
+        }
+    } else if (vk == VK_RETURN) {
+        search_focused_ = false;
+        handle_paint();
+    }
+}
+
+void SpouseWardrobeOverlay::handle_mouse_move(int /*x*/, int y) {
+    if (!dragging_scroll_) return;
+    const int max_scroll = std::max(0, last_filtered_count_ - kVisibleRows);
+    const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
+    const int rel = std::clamp(y - scroll_track_top_ - scroll_drag_offset_, 0, travel);
+    const int next_off = (max_scroll > 0) ? static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel) : 0;
+    if (next_off != scroll_offset_) {
+        scroll_offset_ = std::clamp(next_off, 0, max_scroll);
+        handle_paint();
+    }
+}
+
+void SpouseWardrobeOverlay::handle_lbutton_up() {
+    if (dragging_scroll_) {
+        dragging_scroll_ = false;
+        ReleaseCapture();
+        handle_paint();
+    }
+}
+
 void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
     if (static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
         return;
@@ -660,7 +768,8 @@ void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
         snap = snap_;
     }
     const size_t sidx = static_cast<size_t>(selected_slot_);
-    const int total = static_cast<int>(snap.items_by_slot[sidx].size());
+    const auto filtered = build_filtered_indices(snap.items_by_slot[sidx]);
+    const int total = static_cast<int>(filtered.size());
     const int max_scroll = std::max(0, total - kVisibleRows);
     const int step = (delta > 0) ? -3 : 3;
     scroll_offset_ = std::clamp(scroll_offset_ + step, 0, max_scroll);
@@ -668,13 +777,20 @@ void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
 }
 
 void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
+    bool hit_search = false;
     for (const auto& hr : hit_rects_) {
         if (x < hr.left || x > hr.right || y < hr.top || y > hr.bottom) {
             continue;
         }
+        if (hr.kind == HitRect::Kind::SearchBox) {
+            hit_search = true;
+        }
         // Clicking any other control cancels active hotkey capture cleanly.
         if (hr.kind != HitRect::Kind::HotkeyRow && capture_hotkey_slot_.load(std::memory_order_acquire) >= 0) {
             capture_hotkey_slot_.store(-1, std::memory_order_release);
+        }
+        if (!hit_search && search_focused_) {
+            search_focused_ = false;
         }
 
         switch (hr.kind) {
@@ -694,6 +810,35 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                     handle_paint();
                 }
                 return;
+            case HitRect::Kind::SearchBox:
+                search_focused_ = true;
+                handle_paint();
+                return;
+            case HitRect::Kind::SearchClear:
+                search_query_.clear();
+                search_focused_ = false;
+                scroll_offset_ = 0;
+                handle_paint();
+                return;
+            case HitRect::Kind::ScrollThumb: {
+                dragging_scroll_ = true;
+                scroll_drag_offset_ = y - hr.top;
+                if (HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire))) {
+                    SetCapture(h);
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::ScrollTrack: {
+                const int max_scroll = std::max(0, last_filtered_count_ - kVisibleRows);
+                const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
+                const int rel = std::clamp(y - scroll_track_top_ - scroll_thumb_h_ / 2, 0, travel);
+                scroll_offset_ = (max_scroll > 0)
+                    ? std::clamp(static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel), 0, max_scroll)
+                    : 0;
+                handle_paint();
+                return;
+            }
             case HitRect::Kind::BtnPrev:
                 step_slot_item(-1);
                 return;
@@ -704,47 +849,65 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 pick_random_slot_item();
                 return;
             case HitRect::Kind::BtnHide: {
+                bool audio = false;
+                bool allowed = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!can_edit_wardrobe_locked(snap_)) return;
-                    snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] =
-                        WardrobeSlotChoice{WardrobeSlotMode::Hidden, {}};
-                    WardrobeUiCommand cmd{};
-                    cmd.kind = WardrobeUiCommand::Kind::HideSlot;
-                    cmd.slot = selected_slot_;
-                    if (pending_cmds_.size() < 64u) {
-                        pending_cmds_.push_back(std::move(cmd));
+                    audio = snap_.config.audio_feedback;
+                    allowed = can_edit_wardrobe_locked(snap_);
+                    if (allowed) {
+                        snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] =
+                            WardrobeSlotChoice{WardrobeSlotMode::Hidden, {}};
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::HideSlot;
+                        cmd.slot = selected_slot_;
+                        if (pending_cmds_.size() < 64u) {
+                            pending_cmds_.push_back(std::move(cmd));
+                        }
                     }
                 }
+                if (!allowed && audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
                 handle_paint();
                 return;
             }
             case HitRect::Kind::BtnResetSlot: {
+                bool audio = false;
+                bool allowed = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!can_edit_wardrobe_locked(snap_)) return;
-                    snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] = WardrobeSlotChoice{};
-                    WardrobeUiCommand cmd{};
-                    cmd.kind = WardrobeUiCommand::Kind::ResetSlot;
-                    cmd.slot = selected_slot_;
-                    if (pending_cmds_.size() < 64u) {
-                        pending_cmds_.push_back(std::move(cmd));
+                    audio = snap_.config.audio_feedback;
+                    allowed = can_edit_wardrobe_locked(snap_);
+                    if (allowed) {
+                        snap_.active_preset.slots[static_cast<size_t>(selected_slot_)] = WardrobeSlotChoice{};
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::ResetSlot;
+                        cmd.slot = selected_slot_;
+                        if (pending_cmds_.size() < 64u) {
+                            pending_cmds_.push_back(std::move(cmd));
+                        }
                     }
                 }
+                if (!allowed && audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
                 handle_paint();
                 return;
             }
             case HitRect::Kind::BtnResetAll: {
+                bool audio = false;
+                bool allowed = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (!can_edit_wardrobe_locked(snap_)) return;
-                    snap_.active_preset.reset_all();
-                    WardrobeUiCommand cmd{};
-                    cmd.kind = WardrobeUiCommand::Kind::ResetAll;
-                    if (pending_cmds_.size() < 64u) {
-                        pending_cmds_.push_back(std::move(cmd));
+                    audio = snap_.config.audio_feedback;
+                    allowed = can_edit_wardrobe_locked(snap_);
+                    if (allowed) {
+                        snap_.active_preset.reset_all();
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::ResetAll;
+                        if (pending_cmds_.size() < 64u) {
+                            pending_cmds_.push_back(std::move(cmd));
+                        }
                     }
                 }
+                if (!allowed && audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
                 handle_paint();
                 return;
             }
@@ -755,23 +918,27 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 handle_mouse_wheel(-120);
                 return;
             case HitRect::Kind::PartRow: {
+                bool audio = false;
+                bool allowed = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
+                    audio = snap_.config.audio_feedback;
                     const size_t sidx = static_cast<size_t>(selected_slot_);
-                    if (!can_edit_wardrobe_locked(snap_) || hr.index < 0 ||
-                        static_cast<size_t>(hr.index) >= snap_.items_by_slot[sidx].size()) {
-                        return;
-                    }
-                    const std::string& chosen = snap_.items_by_slot[sidx][static_cast<size_t>(hr.index)].name;
-                    snap_.active_preset.slots[sidx] = WardrobeSlotChoice{WardrobeSlotMode::Custom, chosen};
-                    WardrobeUiCommand cmd{};
-                    cmd.kind = WardrobeUiCommand::Kind::SelectPart;
-                    cmd.slot = selected_slot_;
-                    cmd.part_name = chosen;
-                    if (pending_cmds_.size() < 64u) {
-                        pending_cmds_.push_back(std::move(cmd));
+                    allowed = can_edit_wardrobe_locked(snap_) && hr.index >= 0 &&
+                        static_cast<size_t>(hr.index) < snap_.items_by_slot[sidx].size();
+                    if (allowed) {
+                        const std::string& chosen = snap_.items_by_slot[sidx][static_cast<size_t>(hr.index)].name;
+                        snap_.active_preset.slots[sidx] = WardrobeSlotChoice{WardrobeSlotMode::Custom, chosen};
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::SelectPart;
+                        cmd.slot = selected_slot_;
+                        cmd.part_name = chosen;
+                        if (pending_cmds_.size() < 64u) {
+                            pending_cmds_.push_back(std::move(cmd));
+                        }
                     }
                 }
+                if (!allowed && audio) nax::play_ui_sound_async(nax::UiSoundKind::ToggleOff);
                 handle_paint();
                 return;
             }
@@ -820,6 +987,10 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 return;
             }
         }
+    }
+    if (search_focused_) {
+        search_focused_ = false;
+        handle_paint();
     }
 }
 
@@ -950,17 +1121,26 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
     } else {
         slot_hdr += L"Vanilla Default";
     }
-    draw_text_line(mem, f_bold, RECT{info_text_x, info_rc.top + 6, info_rc.right - 12, info_rc.top + 28},
+    const bool can_edit = can_edit_wardrobe_locked(snap);
+    const int info_right_pad = (!snap.has_live_spouse && snap.config.enabled) ? 136 : 12;
+    draw_text_line(mem, f_bold, RECT{info_text_x, info_rc.top + 6, info_rc.right - info_right_pad, info_rc.top + 28},
         slot_hdr, mode_col);
 
     const std::string& live_mesh = snap.live_attached_part[sidx];
     const std::wstring live_txt = live_mesh.empty()
-        ? L"Currently wearing: Default outfit"
+        ? (snap.has_live_spouse ? L"Currently wearing: Default outfit" : L"Approach or summon your married spouse to preview outfits live")
         : (L"Currently wearing: " + utf8_to_wide(format_part_prefab_label(live_mesh, selected_slot_)));
-    draw_text_line(mem, f_small, RECT{info_text_x, info_rc.top + 29, info_rc.right - 12, info_rc.bottom - 5},
+    draw_text_line(mem, f_small, RECT{info_text_x, info_rc.top + 29, info_rc.right - info_right_pad, info_rc.bottom - 5},
         live_txt, kColMuted);
 
-    // Toolbar buttons.
+    if (!snap.has_live_spouse && snap.config.enabled) {
+        RECT sum_rc{info_rc.right - 126, info_rc.top + 13, info_rc.right - 10, info_rc.bottom - 13};
+        draw_round_box(mem, sum_rc, kColBtnAccent, kColAccent, 5);
+        draw_text_line(mem, f_bold, sum_rc, L"Summon Spouse", kColText, DT_CENTER);
+        push_hit(sum_rc, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse));
+    }
+
+    // Toolbar buttons (visibly dimmed when no married spouse is nearby or wardrobe is disabled).
     const int tb_y = info_rc.bottom + 8;
     const int tb_h = 28;
     const int gap = 6;
@@ -979,24 +1159,60 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
         {L"Reset Slot", HitRect::Kind::BtnResetSlot, kColBtn, kColBorder},
         {L"Reset All", HitRect::Kind::BtnResetAll, kColBtnAccent, kColAccent},
     };
+    constexpr COLORREF kColDisabledFill = RGB(26, 29, 38);
+    constexpr COLORREF kColDisabledBorder = RGB(42, 46, 58);
+    constexpr COLORREF kColDisabledText = RGB(95, 102, 118);
     for (int i = 0; i < 6; ++i) {
         RECT br{rx + i * (btn_w + gap), tb_y, rx + i * (btn_w + gap) + btn_w, tb_y + tb_h};
-        draw_round_box(mem, br, btns[i].fill, btns[i].border, 5);
-        draw_text_line(mem, f_bold, br, btns[i].text, kColText, DT_CENTER);
+        draw_round_box(mem, br,
+            can_edit ? btns[i].fill : kColDisabledFill,
+            can_edit ? btns[i].border : kColDisabledBorder, 5);
+        draw_text_line(mem, f_bold, br, btns[i].text, can_edit ? kColText : kColDisabledText, DT_CENTER);
         push_hit(br, btns[i].kind);
     }
 
-    // Scrollable list container.
-    const int list_top = tb_y + tb_h + 8;
+    // Live Search bar right above the list.
+    const auto filtered = build_filtered_indices(slot_items);
+    last_filtered_count_ = static_cast<int>(filtered.size());
+
+    const int search_y = tb_y + tb_h + 7;
+    const int search_h = 26;
+    RECT search_rc{rx, search_y, rx + rw, search_y + search_h};
+    draw_round_box(mem, search_rc, RGB(16, 18, 24), search_focused_ ? kColAccent : kColBorder, 5);
+    const int clear_w = search_query_.empty() ? 0 : 24;
+    RECT search_text_rc{search_rc.left + 10, search_rc.top, search_rc.right - 96 - clear_w, search_rc.bottom};
+    if (search_query_.empty() && !search_focused_) {
+        draw_text_line(mem, f_small, search_text_rc, L"Search outfits... (click and type, e.g. Demeniss, Southern, #12)", kColMuted);
+    } else {
+        std::wstring q = utf8_to_wide(search_query_);
+        if (search_focused_) q += L"|";
+        draw_text_line(mem, f_norm, search_text_rc, q, kColText);
+    }
+    wchar_t match_buf[32]{};
+    swprintf_s(match_buf, L"%zu / %zu", filtered.size(), slot_items.size());
+    draw_text_line(mem, f_small, RECT{search_rc.right - 92 - clear_w, search_rc.top, search_rc.right - 8 - clear_w, search_rc.bottom},
+        match_buf, kColMuted, DT_RIGHT);
+    if (!search_query_.empty()) {
+        RECT clr_rc{search_rc.right - 24, search_rc.top + 3, search_rc.right - 4, search_rc.bottom - 3};
+        draw_round_box(mem, clr_rc, kColBtn, kColBorder, 4);
+        draw_text_line(mem, f_bold, clr_rc, L"x", kColText, DT_CENTER);
+        push_hit(clr_rc, HitRect::Kind::SearchClear);
+    }
+    push_hit(RECT{search_rc.left, search_rc.top, search_rc.right - clear_w, search_rc.bottom}, HitRect::Kind::SearchBox);
+
+    // Scrollable list container with real draggable scrollbar track & proportional thumb.
+    const int list_top = search_rc.bottom + 6;
     RECT list_rc{rx, list_top, rx + rw, body_bot};
     draw_round_box(mem, list_rc, kColPanel, kColBorder, 6);
 
-    const int max_scroll = std::max(0, static_cast<int>(slot_items.size()) - kVisibleRows);
+    const int max_scroll = std::max(0, static_cast<int>(filtered.size()) - kVisibleRows);
     scroll_offset_ = std::clamp(scroll_offset_, 0, max_scroll);
 
-    const int scroll_col_w = 24;
-    RECT up_rc{list_rc.right - scroll_col_w - 4, list_rc.top + 6, list_rc.right - 4, list_rc.top + 30};
-    RECT dn_rc{list_rc.right - scroll_col_w - 4, list_rc.bottom - 30, list_rc.right - 4, list_rc.bottom - 6};
+    const int scroll_col_w = 22;
+    const int sb_left = list_rc.right - scroll_col_w - 5;
+    const int sb_right = list_rc.right - 5;
+    RECT up_rc{sb_left, list_rc.top + 6, sb_right, list_rc.top + 26};
+    RECT dn_rc{sb_left, list_rc.bottom - 26, sb_right, list_rc.bottom - 6};
     draw_round_box(mem, up_rc, kColBtn, kColBorder, 4);
     draw_text_line(mem, f_bold, up_rc, L"^", kColText, DT_CENTER);
     push_hit(up_rc, HitRect::Kind::ScrollUp);
@@ -1004,16 +1220,43 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
     draw_text_line(mem, f_bold, dn_rc, L"v", kColText, DT_CENTER);
     push_hit(dn_rc, HitRect::Kind::ScrollDown);
 
-    if (slot_items.empty()) {
+    scroll_track_top_ = up_rc.bottom + 4;
+    scroll_track_bot_ = dn_rc.top - 4;
+    RECT track_rc{sb_left + 3, scroll_track_top_, sb_right - 3, scroll_track_bot_};
+    draw_round_box(mem, track_rc, RGB(15, 17, 23), kColBorder, 4);
+    const int track_h = std::max(1, scroll_track_bot_ - scroll_track_top_);
+    if (max_scroll > 0) {
+        scroll_thumb_h_ = std::clamp(
+            static_cast<int>((static_cast<int64_t>(track_h) * kVisibleRows) / static_cast<int64_t>(filtered.size())),
+            24, track_h);
+        const int travel = std::max(0, track_h - scroll_thumb_h_);
+        const int thumb_top = scroll_track_top_ + (travel > 0
+            ? static_cast<int>((static_cast<int64_t>(scroll_offset_) * travel) / max_scroll)
+            : 0);
+        RECT thumb_rc{sb_left + 2, thumb_top, sb_right - 2, thumb_top + scroll_thumb_h_};
+        draw_round_box(mem, thumb_rc,
+            dragging_scroll_ ? kColAccent : RGB(78, 86, 108),
+            dragging_scroll_ ? kColAccent : RGB(104, 114, 140), 4);
+        push_hit(thumb_rc, HitRect::Kind::ScrollThumb);
+        push_hit(track_rc, HitRect::Kind::ScrollTrack);
+    } else {
+        scroll_thumb_h_ = track_h;
+    }
+
+    if (filtered.empty()) {
         draw_text_line(mem, f_norm, RECT{list_rc.left + 16, list_rc.top + 24, list_rc.right - 36, list_rc.top + 56},
-            L"No PartPrefabs loaded yet for this slot (approach or summon your married spouse).", kColMuted);
+            search_query_.empty()
+                ? L"No outfits loaded yet for this slot."
+                : L"No outfits match your search filter.",
+            kColMuted);
     } else {
         const int row_left = list_rc.left + 8;
-        const int row_right = list_rc.right - scroll_col_w - 10;
+        const int row_right = sb_left - 6;
         const int inner_top = list_rc.top + 6;
         for (int r = 0; r < kVisibleRows; ++r) {
-            const int idx = scroll_offset_ + r;
-            if (idx >= static_cast<int>(slot_items.size())) break;
+            const int fidx = scroll_offset_ + r;
+            if (fidx >= static_cast<int>(filtered.size())) break;
+            const int idx = filtered[static_cast<size_t>(fidx)];
             const auto& item = slot_items[static_cast<size_t>(idx)];
             const bool is_selected = (active_choice.mode == WardrobeSlotMode::Custom && active_choice.part_name == item.name);
             RECT rr{row_left, inner_top + r * kRowH, row_right, inner_top + (r + 1) * kRowH - 3};
@@ -1037,7 +1280,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSn
             swprintf_s(idx_buf, L"%d.", idx + 1);
             draw_text_line(mem, f_small, RECT{ibox.right + 8, rr.top, ibox.right + 44, rr.bottom}, idx_buf, kColMuted);
             draw_text_line(mem, is_selected ? f_bold : f_norm, RECT{ibox.right + 44, rr.top, rr.right - 10, rr.bottom},
-                utf8_to_wide(item.label), kColText);
+                utf8_to_wide(item.label), can_edit ? kColText : kColMuted);
             push_hit(rr, HitRect::Kind::PartRow, idx);
         }
     }
@@ -1283,7 +1526,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     fill_rect_solid(mem, acc_line, kColAccent);
 
     draw_text_line(mem, f_title, RECT{kPad + 4, 4, 330, kHeaderH - 4},
-        L"Nax-SpouseJobs v1.6.2  |  Spouse Hub", kColText);
+        L"Nax-SpouseJobs v1.6.3  |  Spouse Hub", kColText);
 
     std::wstring status_pill;
     COLORREF status_col = kColMuted;

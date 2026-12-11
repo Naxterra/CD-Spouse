@@ -371,8 +371,34 @@ std::string format_part_prefab_label(std::string_view part_name, WardrobeSlot sl
         }
     }
 
-    // Preserve any trailing non-numeric suffix tokens after primary_id (e.g. _black, _red, _a) so variants stay distinct.
+    // Preserve distinguishing series/tier/material tokens between the rig and primary ID (e.g. cd_phw_01_hand_0001 -> Set 1).
     std::vector<std::string> extras;
+    if (primary_idx >= 0) {
+        for (size_t i = 0; i < static_cast<size_t>(primary_idx); ++i) {
+            const std::string& t = toks[i];
+            if (t == "cd" || t == "phw" || t == "nhw" || t == "pgw" || t == "phm" || t == "nhm" || t == "pgm" ||
+                t == "ub" || t == "upperbody" || t == "lb" || t == "lowerbody" || t == "hand" || t == "glove" ||
+                t == "gloves" || t == "foot" || t == "boot" || t == "boots" || t == "shoe" || t == "hel" ||
+                t == "helm" || t == "helmet" || t == "hat" || t == "cloak" || t == "cape" || t == "jacket" ||
+                t == "coat" || t == "vest" || t == "sho" || t == "shoulder" || t == "belt" || t == "mask" ||
+                t == "earring" || t == "earrings" || t == "uw" || t == "underwear" || t == "acc" || t == "hair" ||
+                t == "de" || t == "dem" || t == "demeniss" || t == "he" || t == "her" || t == "hernand" ||
+                t == "pa" || t == "pai" || t == "pailune" || t == "cr" || t == "crim" || t == "crimson" ||
+                t == "so" || t == "south" || t == "no" || t == "north" || t == "ea" || t == "east" ||
+                t == "we" || t == "west" || t == "ak" || t == "akman" || t == "ca" || t == "ka" ||
+                t == "calphade" || t == "witch" || t == "royal" || t == "noble" || t == "knight" ||
+                t == "guard" || t == "merchant" || t == "00") {
+                continue;
+            }
+            if (is_all_digits(t)) {
+                extras.push_back("Set " + strip_leading_zeros(t));
+            } else if (t.size() >= 2u) {
+                std::string pretty = t;
+                pretty[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(pretty[0])));
+                extras.push_back(std::move(pretty));
+            }
+        }
+    }
     if (!variant_id.empty()) {
         extras.push_back("Style " + variant_id);
     }
