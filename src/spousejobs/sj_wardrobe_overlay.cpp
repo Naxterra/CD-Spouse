@@ -142,7 +142,7 @@ bool can_edit_wardrobe_locked(const WardrobeUiSnapshot& snap) noexcept {
     return snap.has_live_spouse && snap.config.enabled && snap.config.enable_spouse_wardrobe;
 }
 
-void draw_rrect(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br,
+void draw_rrect(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
     const D2D1_RECT_F& rc, float radius, const D2D1_COLOR_F& fill, const D2D1_COLOR_F& stroke, float stroke_w = 1.0f) {
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, radius, radius);
     br->SetColor(fill);
@@ -153,7 +153,7 @@ void draw_rrect(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br,
     }
 }
 
-void draw_text_d2d(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt,
+void draw_text_d2d(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt,
     const D2D1_RECT_F& rc, const std::wstring& text, const D2D1_COLOR_F& col,
     DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
     if (!fmt || text.empty()) return;
@@ -162,7 +162,7 @@ void draw_text_d2d(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br, IDWriteT
     rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, rc, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void draw_pill_switch_d2d(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br,
+void draw_pill_switch_d2d(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
     const D2D1_RECT_F& rc, bool on, bool hovered) {
     const float h = rc.bottom - rc.top;
     const float r = h * 0.5f;
@@ -375,7 +375,7 @@ void* SpouseWardrobeOverlay::get_or_load_d2d_icon(const std::string& icon_key, i
         icon_bmp_cache_[cache_key] = nullptr;
         return nullptr;
     }
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(d2d_rt_);
+    auto* rt = reinterpret_cast<ID2D1DCRenderTarget*>(d2d_rt_);
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     ID2D1Bitmap* bmp = nullptr;
@@ -436,15 +436,15 @@ bool SpouseWardrobeOverlay::ensure_d2d_resources(void* hwnd_ptr) {
     }
     if (!d2d_rt_) {
         auto* fac = reinterpret_cast<ID2D1Factory*>(d2d_factory_);
-        ID2D1HwndRenderTarget* rt = nullptr;
+        // Use ID2D1DCRenderTarget (software Direct2D + ClearType DirectWrite onto an offscreen HDC) so zero DXGI
+        // swapchain is created inside CrimsonDesert.exe, preventing ReShade/RTSS/overlays from hooking our Hub window.
+        ID2D1DCRenderTarget* rt = nullptr;
         D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
             96.0f,
             96.0f);
-        D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
-            h, D2D1::SizeU(static_cast<UINT32>(kWinW), static_cast<UINT32>(kWinH)));
-        if (FAILED(fac->CreateHwndRenderTarget(rt_props, hwnd_props, &rt)) || !rt) {
+        if (FAILED(fac->CreateDCRenderTarget(&rt_props, &rt)) || !rt) {
             return false;
         }
         rt->SetDpi(96.0f, 96.0f);
@@ -458,7 +458,7 @@ bool SpouseWardrobeOverlay::ensure_d2d_resources(void* hwnd_ptr) {
 void SpouseWardrobeOverlay::release_d2d_target_resources() noexcept {
     clear_icon_cache();
     if (d2d_rt_) {
-        reinterpret_cast<ID2D1HwndRenderTarget*>(d2d_rt_)->Release();
+        reinterpret_cast<ID2D1DCRenderTarget*>(d2d_rt_)->Release();
         d2d_rt_ = nullptr;
     }
 }
@@ -1174,7 +1174,7 @@ void SpouseWardrobeOverlay::on_wm_paint() {
 }
 
 void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(rt_ptr);
+    auto* rt = reinterpret_cast<ID2D1RenderTarget*>(rt_ptr);
     ID2D1SolidColorBrush* br = nullptr;
     if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
 
@@ -1285,7 +1285,7 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
 }
 
 void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(rt_ptr);
+    auto* rt = reinterpret_cast<ID2D1RenderTarget*>(rt_ptr);
     ID2D1SolidColorBrush* br = nullptr;
     if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
 
@@ -1520,7 +1520,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
 }
 
 void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(rt_ptr);
+    auto* rt = reinterpret_cast<ID2D1RenderTarget*>(rt_ptr);
     ID2D1SolidColorBrush* br = nullptr;
     if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
 
@@ -1639,7 +1639,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
 }
 
 void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(rt_ptr);
+    auto* rt = reinterpret_cast<ID2D1RenderTarget*>(rt_ptr);
     ID2D1SolidColorBrush* br = nullptr;
     if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
 
@@ -1717,9 +1717,35 @@ void SpouseWardrobeOverlay::handle_paint() {
         snap = snap_;
     }
 
-    auto* rt = reinterpret_cast<ID2D1HwndRenderTarget*>(d2d_rt_);
+    auto* rt = reinterpret_cast<ID2D1DCRenderTarget*>(d2d_rt_);
+    HDC screen_dc = GetDC(h);
+    if (!screen_dc) return;
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    HBITMAP mem_bmp = CreateCompatibleBitmap(screen_dc, kWinW, kWinH);
+    if (!mem_dc || !mem_bmp) {
+        if (mem_bmp) DeleteObject(mem_bmp);
+        if (mem_dc) DeleteDC(mem_dc);
+        ReleaseDC(h, screen_dc);
+        return;
+    }
+    HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+    RECT bind_rc{0, 0, kWinW, kWinH};
+    if (FAILED(rt->BindDC(mem_dc, &bind_rc))) {
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(h, screen_dc);
+        return;
+    }
+
     ID2D1SolidColorBrush* br = nullptr;
-    if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
+    if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) {
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(h, screen_dc);
+        return;
+    }
 
     hit_rects_.clear();
     auto push_hit = [&](const D2D1_RECT_F& rc, HitRect::Kind kind, int idx = 0) {
@@ -1837,6 +1863,13 @@ void SpouseWardrobeOverlay::handle_paint() {
 
     br->Release();
     const HRESULT hr = rt->EndDraw();
+    if (SUCCEEDED(hr)) {
+        BitBlt(screen_dc, 0, 0, kWinW, kWinH, mem_dc, 0, 0, SRCCOPY);
+    }
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp);
+    DeleteDC(mem_dc);
+    ReleaseDC(h, screen_dc);
     if (hr == D2DERR_RECREATE_TARGET) {
         release_d2d_target_resources();
         static uint64_t s_last_recreate_ms = 0;
