@@ -1198,6 +1198,10 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                             syms.fn_spawn_or_unspawn_living_together_npc);
                         uint32_t err = 0;
                         if (spawned_key != 0) {
+                            // Leave Party first: fn_spawn_or_unspawn_living_together_npc (0x2D055A7) silently skips
+                            // unspawning if the spouse is currently in a Party, leaving her stuck at her old spot.
+                            uint32_t leave_err = 0;
+                            seh_join_or_leave_spouse_party(syms, sp, spawned_key, false, leave_err);
                             fn_spawn(misc_comp, &err, 0u, cmd.self_char_idx, 1u);
                         }
                         err = 0;
@@ -5883,11 +5887,39 @@ void SpouseJobsBridge::update_wardrobe(
         wardrobe_outfits_dirty_for_ui_ = false;
     }
 
-    // 1. Locate nearby spawned married spouse (up to 60m) and resolve her CharacterPartManager.
+    // 1. Locate nearby spawned married spouse (up to 60m via proximity list, with direct actor_mgr fallback
+    // for freshly summoned spouses not yet sorted into ClientField's proximity list) and resolve CharacterPartManager.
     LiveMarriedSpouseInfo spouse{};
     void* part_mgr = nullptr;
-    const bool found_spouse = seh_find_live_married_spouse(syms_, 6000.0f * 6000.0f, spouse) &&
-        seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
+    bool found_spouse = seh_find_live_married_spouse(syms_, 6000.0f * 6000.0f, spouse);
+    if (!found_spouse) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
+            const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+            bool married = false;
+            uint32_t npc_id = 0;
+            uint32_t sp_key = 0;
+            if (misc_comp && seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+                    misc_comp, ps.self_char_idx, married, npc_id, sp_key) && married && sp_key != 0) {
+                uint8_t* const* actors = nullptr;
+                uint32_t actor_cnt = 0;
+                if (seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+                    const uint8_t* sp_actor = seh_find_client_actor_by_key(actors, actor_cnt, sp_key);
+                    uint16_t sp_cidx = kInvalidIndex16;
+                    if (sp_actor && seh_read_client_actor_char_idx(sp_actor, sp_cidx)) {
+                        spouse.self_player = ps.self_player;
+                        spouse.spouse_actor = sp_actor;
+                        spouse.spouse_actor_key = sp_key;
+                        spouse.spouse_char_idx = sp_cidx;
+                        found_spouse = true;
+                    }
+                }
+            }
+        }
+    }
+    if (found_spouse) {
+        found_spouse = seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
+    }
 
     if (!found_spouse) {
         if (wardrobe_last_spouse_actor_key_ != 0) {

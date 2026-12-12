@@ -1529,7 +1529,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     fill_rect_solid(mem, acc_line, kColAccent);
 
     draw_text_line(mem, f_title, RECT{kPad + 4, 4, 330, kHeaderH - 4},
-        L"Nax-SpouseJobs v1.7.0  |  Spouse Hub", kColText);
+        L"Nax-SpouseJobs v1.7.1  |  Spouse Hub", kColText);
 
     std::wstring status_pill;
     COLORREF status_col = kColMuted;
