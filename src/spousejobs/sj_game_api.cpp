@@ -4952,7 +4952,7 @@ bool seh_find_live_married_spouse(
             const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
             const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
             if (!(dist_sq >= 0.0f)) continue;
-            if (dist_sq > max_dist_sq) break;
+            if (dist_sq > max_dist_sq) continue;
             if (!actor || actor == ps.self_player) continue;
 
             const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
@@ -5252,9 +5252,41 @@ bool SpouseJobsBridge::fire_spouse_banter(
         return false;
     }
 
-    // Require married spouse to be alive and within 22 meters (2200 cm) of the player.
+    // Require married spouse to be alive and nearby (22m proximity list, with direct actor_mgr fallback
+    // matching update_wardrobe so freshly summoned or indoor spouses still respond to Speak Banter).
     LiveMarriedSpouseInfo spouse{};
-    if (!seh_find_live_married_spouse(syms_, 2200.0f * 2200.0f, spouse)) {
+    bool found_spouse = seh_find_live_married_spouse(syms_, 2200.0f * 2200.0f, spouse);
+    if (!found_spouse) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
+            const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+            bool married = false;
+            uint32_t npc_id = 0;
+            uint32_t sp_key = 0;
+            if (misc_comp && seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+                    misc_comp, ps.self_char_idx, married, npc_id, sp_key) && married && sp_key != 0) {
+                uint8_t* const* actors = nullptr;
+                uint32_t actor_cnt = 0;
+                if (seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+                    const uint8_t* sp_actor = seh_find_client_actor_by_key(actors, actor_cnt, sp_key);
+                    uint16_t sp_cidx = kInvalidIndex16;
+                    if (sp_actor && seh_read_client_actor_char_idx(sp_actor, sp_cidx)) {
+                        spouse.self_player = ps.self_player;
+                        spouse.spouse_actor = sp_actor;
+                        spouse.spouse_actor_key = sp_key;
+                        spouse.spouse_char_idx = sp_cidx;
+                        found_spouse = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!found_spouse) {
+        if (force_ignore_cooldown) {
+            nax::Logger::instance().info(
+                "SpouseBanter [%s]: no live married spouse found nearby or in actor_mgr.",
+                banter_event_key(ev));
+        }
         return false;
     }
 
