@@ -47,7 +47,7 @@ add_library(NaxSpouseJobs SHARED
     src/spousejobs/sj_wardrobe_overlay.cpp
     src/spousejobs/sj_dllmain.cpp
 )
-target_link_libraries(NaxSpouseJobs PRIVATE nax_spousejobs_core user32 gdi32 msimg32)
+target_link_libraries(NaxSpouseJobs PRIVATE nax_spousejobs_core user32 gdi32 msimg32 d2d1 dwrite)
 target_include_directories(NaxSpouseJobs PRIVATE src/spousejobs src/common)
 set_target_properties(NaxSpouseJobs PROPERTIES
     OUTPUT_NAME "NaxSpouseJobs"

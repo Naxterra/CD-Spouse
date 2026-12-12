@@ -387,6 +387,17 @@ private:
     WardrobeOutfitStore wardrobe_outfits_{};
     // Maps spouse char_idx -> per-slot vanilla PartPrefab names snapshotted before any custom swap.
     std::unordered_map<uint16_t, std::array<std::vector<std::string>, kWardrobeSlotCount>> vanilla_parts_by_char_idx_;
+    // Maps spouse char_idx -> (engine part_slot_id -> vanilla PartPrefab names), capturing unclassified unique NPC meshes too.
+    std::unordered_map<uint16_t, std::unordered_map<uint32_t, std::vector<std::string>>> vanilla_parts_by_slot_id_;
+    // Tracks which engine part_slot_ids were stripped by each UI WardrobeSlot so Reset Slot / Reset All always restores them even after HideSlot.
+    std::unordered_map<uint16_t, std::array<std::vector<uint32_t>, kWardrobeSlotCount>> overridden_slot_ids_by_char_idx_;
+    // Maps every PartPrefab name in AppearanceTableLoader (including unclassified unique NPC meshes) -> {pa_str, slot_id}.
+    struct RawCatalogPartRef {
+        void* pa_str = nullptr;
+        uint32_t engine_slot_id = 0xFFFFFFFFu;
+    };
+    std::unordered_map<std::string, RawCatalogPartRef> all_catalog_parts_by_name_;
+    bool interaction_check_probed_ = false;
     uint32_t wardrobe_auto_applied_actor_key_ = 0;
     bool wardrobe_reconcile_all_slots_ = false;
     bool wardrobe_outfits_dirty_for_ui_ = false;

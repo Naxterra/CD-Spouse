@@ -22,7 +22,8 @@ std::atomic<nax::sj::SimulationTickFn> g_orig_tick_fn{nullptr};
 std::wstring g_ini_path;
 FILETIME g_ini_mtime{};
 nax::sj::SpouseJobsConfig g_cfg{};
-nax::sj::SpouseJobsBridge g_bridge{};
+// Immortal heap singleton so ~SpouseJobsBridge() never calls WaitForSingleObject or destroys mutexes under Windows Loader Lock.
+nax::sj::SpouseJobsBridge& g_bridge = *new nax::sj::SpouseJobsBridge();
 
 uint64_t g_last_reload_check_ms = 0;
 uint64_t g_last_catalog_attempt_ms = 0;
@@ -479,7 +480,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.7.2 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.8.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -547,18 +548,19 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
 
     bool logged_ready = false;
     while (!g_stop_requested.load(std::memory_order_acquire)) {
-        if (g_bridge.ensure_tick_vtable_hook(&nax_sj_simulation_tick_hook, g_orig_tick_fn)) {
-            if (!logged_ready) {
+        if (!logged_ready) {
+            if (g_bridge.ensure_tick_vtable_hook(&nax_sj_simulation_tick_hook, g_orig_tick_fn)) {
                 logged_ready = true;
                 nax::Logger::instance().info("Nax-SpouseJobs active (zero code patches).");
                 nax::Logger::instance().flush();
+            } else {
+                nax::Logger::instance().flush_if_dirty();
+                Sleep(250);
+                continue;
             }
-            nax::Logger::instance().flush_if_dirty();
-            Sleep(1000);
-        } else {
-            nax::Logger::instance().flush_if_dirty();
-            Sleep(250);
         }
+        nax::Logger::instance().flush_if_dirty();
+        Sleep(1000);
     }
 
     g_bridge.shutdown_wardrobe_ui();

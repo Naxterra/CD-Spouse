@@ -69,6 +69,7 @@ struct WardrobePartItem {
     WardrobeSlot slot = WardrobeSlot::UpperBody;
     NpcGender gender = NpcGender::Unknown;
     void* engine_pa_str = nullptr; // Engine-owned PAString* from AppearanceTableLoader::_partPrefabMap
+    uint32_t engine_slot_id = 0xFFFFFFFFu; // Real engine part_slot_id from PartPrefab*+0x00 (verified at 0x30FEC0F)
 };
 
 struct WardrobeOutfitStore {

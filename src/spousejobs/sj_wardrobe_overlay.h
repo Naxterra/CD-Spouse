@@ -17,6 +17,7 @@ enum class HubTab : uint8_t {
     Wardrobe = 0,
     Companion = 1,
     Hotkeys = 2,
+    Settings = 3,
 };
 
 enum class HubActionId : uint8_t {
@@ -99,12 +100,19 @@ private:
     static unsigned long __stdcall thread_entry(void* param);
     void run_ui_loop();
     void handle_paint();
-    void paint_wardrobe_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
-    void paint_companion_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
-    void paint_hotkeys_tab(void* hdc_ptr, const WardrobeUiSnapshot& snap, int body_top, int body_bot);
+    void paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    void paint_companion_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    void paint_settings_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    void paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    bool ensure_d2d_resources(void* hwnd_ptr);
+    void release_d2d_target_resources() noexcept;
+    void release_d2d_all_resources() noexcept;
+    void* get_or_load_d2d_icon(const std::string& icon_key, int size);
     void handle_lbutton_down(int x, int y);
     void handle_mouse_move(int x, int y);
+    void handle_mouse_leave();
     void handle_lbutton_up();
+    void show_toast(const std::wstring& msg, bool warn = false) noexcept;
     void handle_mouse_wheel(int delta);
     void handle_char(wchar_t ch);
     void handle_keydown(unsigned int vk);
@@ -114,7 +122,6 @@ private:
     void pick_random_slot_item();
     void apply_toggle_chip(int toggle_id);
     void apply_stepper(int stepper_id, int delta);
-    void* get_or_load_icon_bmp(const std::string& icon_key, int size);
     void clear_icon_cache() noexcept;
 
     struct HitRect {
@@ -141,6 +148,7 @@ private:
             StepperPlus,
             HotkeyRow,
             HotkeyClear,
+            TitleBar,
         };
         int left = 0;
         int top = 0;
@@ -153,10 +161,15 @@ private:
     void* thread_handle_ = nullptr;
     std::atomic<void*> hwnd_{nullptr};
     void* return_hwnd_ = nullptr;
-    void* font_title_ = nullptr;
-    void* font_bold_ = nullptr;
-    void* font_norm_ = nullptr;
-    void* font_small_ = nullptr;
+    void* d2d_factory_ = nullptr;
+    void* d2d_rt_ = nullptr;
+    void* dwrite_factory_ = nullptr;
+    void* tf_serif_title_ = nullptr;
+    void* tf_serif_sub_ = nullptr;
+    void* tf_bold_ = nullptr;
+    void* tf_norm_ = nullptr;
+    void* tf_small_ = nullptr;
+    void* tf_tiny_ = nullptr;
 
     WardrobeIconArchive icon_archive_{};
     std::unordered_map<std::string, void*> icon_bmp_cache_;
@@ -164,7 +177,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> visible_{false};
     std::atomic<bool> snapshot_dirty_{false};
-    std::atomic<int> active_tab_{0};
+    std::atomic<int> active_tab_{static_cast<int>(HubTab::Companion)};
     std::atomic<int> capture_hotkey_slot_{-1};
     std::atomic<uint32_t> live_capture_mods_{0};
 
@@ -174,6 +187,7 @@ private:
 
     WardrobeSlot selected_slot_ = WardrobeSlot::UpperBody;
     int scroll_offset_ = 0;
+    int settings_scroll_ = 0;
     std::string search_query_;
     bool search_focused_ = false;
     bool dragging_scroll_ = false;
@@ -182,6 +196,17 @@ private:
     int scroll_thumb_h_ = 24;
     int scroll_drag_offset_ = 0;
     int last_filtered_count_ = 0;
+    int hover_hit_idx_ = -1;
+    bool mouse_tracking_ = false;
+    bool dragging_window_ = false;
+    bool user_positioned_ = false;
+    int drag_start_screen_x_ = 0;
+    int drag_start_screen_y_ = 0;
+    int drag_win_x_ = 0;
+    int drag_win_y_ = 0;
+    std::wstring toast_text_;
+    uint64_t toast_until_ms_ = 0;
+    bool toast_is_warn_ = false;
     uint32_t rng_state_ = 0x5A17C3E1u;
     std::vector<HitRect> hit_rects_;
 };
