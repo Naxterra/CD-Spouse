@@ -1775,9 +1775,9 @@ void SpouseWardrobeOverlay::handle_paint() {
     rt->DrawLine(D2D1::Point2F(kPad, kHeaderH), D2D1::Point2F(static_cast<float>(kWinW) - kPad, kHeaderH), br, 0.75f);
 
     const std::wstring title_str = snap.has_live_spouse
-        ? utf8_to_wide(snap.spouse_name)
-        : L"Spouse Hub";
-    draw_text_d2d(rt, br, f_title, D2D1::RectF(kPad, 6.0f, 320.0f, kHeaderH - 4.0f), title_str, kColText);
+        ? (L"Nax-SpouseJobs  |  " + utf8_to_wide(snap.spouse_name))
+        : L"Nax-SpouseJobs";
+    draw_text_d2d(rt, br, f_title, D2D1::RectF(kPad, 6.0f, static_cast<float>(kWinW) - 160.0f, kHeaderH - 4.0f), title_str, kColText);
 
     // Live status pill on right of header.
     std::wstring status_txt;
