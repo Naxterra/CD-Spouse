@@ -1197,15 +1197,12 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                         auto fn_spawn = reinterpret_cast<FnSpawnOrUnspawnLivingTogetherNpc>(
                             syms.fn_spawn_or_unspawn_living_together_npc);
                         uint32_t err = 0;
-                        if (spawned_key != 0) {
-                            // Leave Party first: fn_spawn_or_unspawn_living_together_npc (0x2D055A7) silently skips
-                            // unspawning if the spouse is currently in a Party, leaving her stuck at her old spot.
-                            uint32_t leave_err = 0;
-                            seh_join_or_leave_spouse_party(syms, sp, spawned_key, false, leave_err);
-                            fn_spawn(misc_comp, &err, 0u, cmd.self_char_idx, 1u);
+                        // Only invoke native spawn when spouse is not already spawned; tearing down and
+                        // recreating a live actor synchronously in one server tick can race client/server
+                        // actor destruction and crash.
+                        if (spawned_key == 0) {
+                            fn_spawn(misc_comp, &err, 1u, cmd.self_char_idx, 0u);
                         }
-                        err = 0;
-                        fn_spawn(misc_comp, &err, 1u, cmd.self_char_idx, 0u);
                         uint32_t new_key = spawned_key;
                         if (err == 0 && cmd.auto_follow != 0) {
                             bool m2 = false;
@@ -6032,7 +6029,21 @@ void SpouseJobsBridge::update_wardrobe(
                 if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, cmd.slot, choice)) {
                     wardrobe_outfits_.set_slot_choice(spouse.spouse_char_idx, cmd.slot, choice);
                     outfits_modified = true;
+                    nax::Logger::instance().info(
+                        "Wardrobe: applied slot=%s mode=%s part='%s' onto '%s' (charIdx=%u).",
+                        wardrobe_slot_key(cmd.slot),
+                        choice.mode == WardrobeSlotMode::Custom ? "Custom" :
+                            (choice.mode == WardrobeSlotMode::Hidden ? "Hidden" : "Vanilla"),
+                        choice.part_name.c_str(),
+                        wardrobe_last_spouse_name_.c_str(),
+                        static_cast<unsigned>(spouse.spouse_char_idx));
                 } else {
+                    nax::Logger::instance().warn(
+                        "Wardrobe: failed to apply slot=%s part='%s' onto '%s' (charIdx=%u).",
+                        wardrobe_slot_key(cmd.slot),
+                        choice.part_name.c_str(),
+                        wardrobe_last_spouse_name_.c_str(),
+                        static_cast<unsigned>(spouse.spouse_char_idx));
                     snapshot_needs_push = true;
                 }
             }

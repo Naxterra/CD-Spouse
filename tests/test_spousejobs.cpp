@@ -907,11 +907,14 @@ TEST_CASE(witch_school_classification_and_combat_skill_scoring_excludes_unsafe_s
     REQUIRE(nax::sj::classify_witch_school("NHW_Unique_Modesty_Witch_Store", "Store_Dem_Witch") == nax::sj::WitchSchool::Modesty);
     REQUIRE(nax::sj::classify_witch_school("NHW_Blacksmith_01", "Store_Blacksmith_01") == nax::sj::WitchSchool::None);
 
-    // Unsafe / instant-death / immune / passive skills must be strictly rejected.
+    // Unsafe / instant-death / immune / passive / non-combat skills must be strictly rejected.
     REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("InstantDeath_Ice"));
     REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("ABYSSIMMUNE"));
     REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Decrease_MpFireStat"));
     REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Debug_FirePillar"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Skill_Check_AbyssFalling"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Skill_Kliff_MpWind"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Active_RecoveryHp_Ship"));
     REQUIRE(nax::sj::is_safe_witch_combat_skill_name("Skill_FirePillar"));
 
     // Elemental school preference scoring.

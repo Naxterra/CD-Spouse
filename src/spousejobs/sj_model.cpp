@@ -84,7 +84,8 @@ bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept {
         contains_ci(s, "seq_") || contains_ci(s, "quest") || contains_ci(s, "dummy") ||
         contains_ci(s, "trap") || contains_ci(s, "decrease_mp") || contains_ci(s, "passive") ||
         contains_ci(s, "_gm_") || contains_ci(s, "_die_") || contains_ci(s, "suicide") ||
-        contains_ci(s, "bossphase")) {
+        contains_ci(s, "bossphase") || contains_ci(s, "check_") || contains_ci(s, "_ship") ||
+        contains_ci(s, "kliff_mp") || contains_ci(s, "falling")) {
         return false;
     }
     return true;
