@@ -167,6 +167,15 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.spouse_weapon_item_key > 99999999u) {
         cfg.spouse_weapon_item_key = 0u;
     }
+    if (cfg.witch_magic_cooldown_seconds < 3u) {
+        cfg.witch_magic_cooldown_seconds = 3u;
+    } else if (cfg.witch_magic_cooldown_seconds > 120u) {
+        cfg.witch_magic_cooldown_seconds = 120u;
+    }
+    if (cfg.witch_power_spell_key > 99999999u) cfg.witch_power_spell_key = 0u;
+    if (cfg.witch_wisdom_spell_key > 99999999u) cfg.witch_wisdom_spell_key = 0u;
+    if (cfg.witch_goodness_spell_key > 99999999u) cfg.witch_goodness_spell_key = 0u;
+    if (cfg.witch_modesty_spell_key > 99999999u) cfg.witch_modesty_spell_key = 0u;
     // Keep ToggleMenu always safely bindable so the user can never lock themselves out of the in-game Hub.
     constexpr uint32_t kDefaultMenuHotkey = nax::hk::make_chord(VK_F2, nax::hk::kModCtrl);
     if (cfg.hotkey_menu == 0u || !is_supported_hotkey(cfg.hotkey_menu)) {
@@ -226,6 +235,8 @@ bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
         case 17: cfg.enable_spouse_wardrobe = !cfg.enable_spouse_wardrobe; break;
         case 18: cfg.auto_apply_saved_outfit = !cfg.auto_apply_saved_outfit; break;
         case 19: cfg.audio_feedback = !cfg.audio_feedback; break;
+        case 20: cfg.enable_witch_combat_magic = !cfg.enable_witch_combat_magic; break;
+        case 21: cfg.witch_magic_blessing_player = !cfg.witch_magic_blessing_player; break;
         default: return false;
     }
     cfg = clamp_config(cfg);
@@ -250,6 +261,9 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
             break;
         case 2:
             cfg.affection_buff_cooldown_seconds = adjust_u32(cfg.affection_buff_cooldown_seconds, sign * 5, 1u, 600u);
+            break;
+        case 3:
+            cfg.witch_magic_cooldown_seconds = adjust_u32(cfg.witch_magic_cooldown_seconds, sign * 2, 3u, 120u);
             break;
         default:
             return false;
@@ -367,6 +381,13 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "autoequipweapon") cfg.auto_equip_weapon = parse_bool(val, cfg.auto_equip_weapon);
             else if (key == "spouseweaponitemkey") cfg.spouse_weapon_item_key = parse_u32(val, cfg.spouse_weapon_item_key);
             else if (key == "syncplayeraggroinfightmode") cfg.sync_player_aggro_in_fight_mode = parse_bool(val, cfg.sync_player_aggro_in_fight_mode);
+            else if (key == "enablewitchcombatmagic") cfg.enable_witch_combat_magic = parse_bool(val, cfg.enable_witch_combat_magic);
+            else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
+            else if (key == "witchmagiccooldownseconds") cfg.witch_magic_cooldown_seconds = parse_u32(val, cfg.witch_magic_cooldown_seconds);
+            else if (key == "witchpowerspellkey") cfg.witch_power_spell_key = parse_u32(val, cfg.witch_power_spell_key);
+            else if (key == "witchwisdomspellkey") cfg.witch_wisdom_spell_key = parse_u32(val, cfg.witch_wisdom_spell_key);
+            else if (key == "witchgoodnessspellkey") cfg.witch_goodness_spell_key = parse_u32(val, cfg.witch_goodness_spell_key);
+            else if (key == "witchmodestyspellkey") cfg.witch_modesty_spell_key = parse_u32(val, cfg.witch_modesty_spell_key);
         } else if (section == "mount" || section == "riding") {
             if (key == "enableridetogether") cfg.enable_ride_together = parse_bool(val, cfg.enable_ride_together);
             else if (key == "autoridewithplayer") cfg.auto_ride_with_player = parse_bool(val, cfg.auto_ride_with_player);
@@ -439,7 +460,17 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "; Optional vanilla ItemInfo key to equip onto your married spouse (0 = keep NPC's native weapon/skills).\n";
     out << "SpouseWeaponItemKey=" << cfg.spouse_weapon_item_key << "\n";
     out << "; Mirror your combat aggro onto your following spouse in Fight mode so civilian/witch spouses actively engage.\n";
-    out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n\n";
+    out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n";
+    out << "; Allow married Witch spouses (Power, Wisdom, Goodness, Modesty) to cast elemental magic at engaged enemies in Fight mode.\n";
+    out << "EnableWitchCombatMagic=" << (cfg.enable_witch_combat_magic ? 1 : 0) << "\n";
+    out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
+    out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";
+    out << "WitchMagicCooldownSeconds=" << cfg.witch_magic_cooldown_seconds << "\n";
+    out << "; Optional SkillInfo key overrides per Witch school (0 = auto-discover elemental spell from SkillInfo).\n";
+    out << "WitchPowerSpellKey=" << cfg.witch_power_spell_key << "\n";
+    out << "WitchWisdomSpellKey=" << cfg.witch_wisdom_spell_key << "\n";
+    out << "WitchGoodnessSpellKey=" << cfg.witch_goodness_spell_key << "\n";
+    out << "WitchModestySpellKey=" << cfg.witch_modesty_spell_key << "\n\n";
     out << "[Mount]\n";
     out << "; Master toggle for Horse and Wyvern co-riding (dynamically adds a passenger seat to single-seat mounts in RAM).\n";
     out << "EnableRideTogether=" << (cfg.enable_ride_together ? 1 : 0) << "\n";

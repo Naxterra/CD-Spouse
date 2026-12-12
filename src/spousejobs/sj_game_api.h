@@ -397,6 +397,20 @@ private:
     std::array<std::string, kWardrobeSlotCount> wardrobe_last_live_parts_{};
     uint64_t last_wardrobe_snapshot_ms_ = 0;
     SpouseWardrobeOverlay wardrobe_overlay_{};
+
+    // v1.7.0 Witch Spouse Elemental Combat Magic state (resolved dynamically from SkillInfoManager).
+    struct WitchSchoolSpells {
+        uint16_t offense_skill_idx = kInvalidIndex16;
+        uint32_t offense_skill_key = 0;
+        std::string offense_skill_name;
+        uint16_t blessing_skill_idx = kInvalidIndex16;
+        uint32_t blessing_skill_key = 0;
+        std::string blessing_skill_name;
+    };
+    std::array<WitchSchoolSpells, 5> witch_spells_{}; // indexed by WitchSchool (1..4)
+    uint64_t last_witch_magic_ms_ = 0;
+    void resolve_witch_magic_skills(const SpouseJobsConfig& cfg);
+    bool request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms);
 };
 
 } // namespace nax::sj

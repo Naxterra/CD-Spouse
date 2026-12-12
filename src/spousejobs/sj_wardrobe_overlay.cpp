@@ -1333,14 +1333,14 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* hdc_ptr, const WardrobeUiS
     }
     y = act_card.bottom + 10;
 
-    // 2. Feature Toggles (2 columns x 10 rows = 20 live switches, auto-saved to NaxSpouseJobs.ini).
+    // 2. Feature Toggles (2 columns x 11 rows = 22 live switches, auto-saved to NaxSpouseJobs.ini).
     const auto& c = snap.config;
     struct ToggleDef {
         int id;
         const wchar_t* label;
         bool on;
     };
-    const ToggleDef toggles[20] = {
+    const ToggleDef toggles[22] = {
         {0, L"Master Enabled (All Features)", c.enabled},
         {1, L"Preserve All 4 Witch Stores", c.preserve_witches},
         {2, L"Preserve All 171 Job NPCs", c.preserve_all_job_npcs},
@@ -1355,6 +1355,8 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* hdc_ptr, const WardrobeUiS
         {11, L"Custom Subtitle Banter Bar", c.enable_custom_banter},
         {12, L"Spouse Combat Control", c.enable_spouse_combat},
         {13, L"Mirror Player Aggro in Fight Mode", c.sync_player_aggro_in_fight_mode},
+        {20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic},
+        {21, L"Witch Combat Player Blessing", c.witch_magic_blessing_player},
         {14, L"Auto-Equip Configured Weapon", c.auto_equip_weapon},
         {15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together},
         {16, L"Auto-Ride When Mounting", c.auto_ride_with_player},
@@ -1365,25 +1367,25 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* hdc_ptr, const WardrobeUiS
 
     const int col_gap = 10;
     const int col_w = (content_w - col_gap) / 2;
-    const int row_h = 31;
-    for (int i = 0; i < 20; ++i) {
+    const int row_h = 28;
+    for (int i = 0; i < 22; ++i) {
         const int col = i % 2;
         const int row = i / 2;
         RECT r{kPad + col * (col_w + col_gap), y + row * row_h,
-               kPad + col * (col_w + col_gap) + col_w, y + row * row_h + 26};
+               kPad + col * (col_w + col_gap) + col_w, y + row * row_h + 24};
         draw_round_box(mem, r, toggles[i].on ? kColToggleOn : kColCard,
             toggles[i].on ? kColGreen : kColBorder, 5);
-        RECT badge{r.left + 8, r.top + 6, r.left + 20, r.bottom - 6};
+        RECT badge{r.left + 8, r.top + 6, r.left + 19, r.bottom - 6};
         draw_round_box(mem, badge, toggles[i].on ? kColGreen : kColBtn,
             toggles[i].on ? kColGreen : kColBorder, 3);
-        draw_text_line(mem, f_norm, RECT{r.left + 28, r.top, r.right - 8, r.bottom},
+        draw_text_line(mem, f_norm, RECT{r.left + 26, r.top, r.right - 8, r.bottom},
             toggles[i].label, toggles[i].on ? kColText : kColMuted);
         push_hit(r, HitRect::Kind::ToggleChip, toggles[i].id);
     }
-    y += 10 * row_h + 6;
+    y += 11 * row_h + 6;
 
     // 3. Compact timing steppers card at bottom of Companion tab.
-    if (y + 44 <= body_bot) {
+    if (y + 38 <= body_bot) {
         RECT st_card{kPad, y, kWinW - kPad, body_bot};
         draw_round_box(mem, st_card, kColPanel, kColBorder, 6);
         struct StepDef {
@@ -1391,26 +1393,27 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* hdc_ptr, const WardrobeUiS
             const wchar_t* label;
             uint32_t value;
         };
-        const StepDef steps[3] = {
-            {0, L"Banter Cooldown", c.banter_cooldown_seconds},
+        const StepDef steps[4] = {
+            {0, L"Banter CD", c.banter_cooldown_seconds},
             {1, L"Idle Banter", c.idle_banter_interval_seconds},
-            {2, L"Buff Cooldown", c.affection_buff_cooldown_seconds},
+            {2, L"Buff CD", c.affection_buff_cooldown_seconds},
+            {3, L"Magic CD", c.witch_magic_cooldown_seconds},
         };
-        const int sw = (content_w - 20 - 2 * 10) / 3;
+        const int sw = (content_w - 20 - 3 * 8) / 4;
         const int cy = (st_card.top + st_card.bottom) / 2;
-        for (int i = 0; i < 3; ++i) {
-            const int sx = st_card.left + 10 + i * (sw + 10);
-            draw_text_line(mem, f_small, RECT{sx, cy - 12, sx + 105, cy + 12}, steps[i].label, kColMuted);
-            RECT mrc{sx + 106, cy - 11, sx + 128, cy + 11};
+        for (int i = 0; i < 4; ++i) {
+            const int sx = st_card.left + 10 + i * (sw + 8);
+            draw_text_line(mem, f_small, RECT{sx, cy - 11, sx + 72, cy + 11}, steps[i].label, kColMuted);
+            RECT mrc{sx + 74, cy - 11, sx + 94, cy + 11};
             draw_round_box(mem, mrc, kColBtn, kColBorder, 4);
             draw_text_line(mem, f_bold, mrc, L"-", kColText, DT_CENTER);
             push_hit(mrc, HitRect::Kind::StepperMinus, steps[i].id);
 
             wchar_t vbuf[24]{};
             swprintf_s(vbuf, L"%us", steps[i].value);
-            draw_text_line(mem, f_bold, RECT{sx + 130, cy - 11, sx + sw - 26, cy + 11}, vbuf, kColGold, DT_CENTER);
+            draw_text_line(mem, f_bold, RECT{sx + 96, cy - 11, sx + sw - 24, cy + 11}, vbuf, kColGold, DT_CENTER);
 
-            RECT prc{sx + sw - 24, cy - 11, sx + sw - 2, cy + 11};
+            RECT prc{sx + sw - 22, cy - 11, sx + sw - 2, cy + 11};
             draw_round_box(mem, prc, kColBtn, kColBorder, 4);
             draw_text_line(mem, f_bold, prc, L"+", kColText, DT_CENTER);
             push_hit(prc, HitRect::Kind::StepperPlus, steps[i].id);
@@ -1526,7 +1529,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     fill_rect_solid(mem, acc_line, kColAccent);
 
     draw_text_line(mem, f_title, RECT{kPad + 4, 4, 330, kHeaderH - 4},
-        L"Nax-SpouseJobs v1.6.3  |  Spouse Hub", kColText);
+        L"Nax-SpouseJobs v1.7.0  |  Spouse Hub", kColText);
 
     std::wstring status_pill;
     COLORREF status_col = kColMuted;

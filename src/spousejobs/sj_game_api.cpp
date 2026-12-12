@@ -156,6 +156,7 @@ enum class ServerCmdKind : uint8_t {
     SyncSpouseCombat = 5,
     MountSpouseOnVehicle = 6,
     DismountSpouseFromVehicle = 7,
+    CastWitchMagic = 8,
 };
 
 enum class FeedbackKind : uint8_t {
@@ -166,6 +167,7 @@ enum class FeedbackKind : uint8_t {
     EquipWeapon = 4,
     SpouseCombat = 5,
     SpouseRide = 6,
+    WitchMagic = 7,
 };
 
 struct NaxServerSpouseCmd {
@@ -182,8 +184,12 @@ struct NaxServerSpouseCmd {
     uint16_t func_talk_360_idx = kInvalidIndex16;
     uint16_t item_idx = kInvalidIndex16;
     uint16_t vehicle_info_idx = kInvalidIndex16;
+    uint16_t witch_offense_skill_idx = kInvalidIndex16;
+    uint16_t witch_blessing_skill_idx = kInvalidIndex16;
     uint8_t combat_passive = 0;
     uint8_t sync_aggro = 0;
+    uint8_t witch_school = 0;
+    uint8_t witch_blessing_enabled = 0;
     uint32_t vehicle_actor_key = 0;
     uint16_t inject_keys[kMaxRomanceKeysPerCmd] = {};
 };
@@ -1368,6 +1374,153 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
     push_server_feedback(fb);
 }
 
+// v1.7.0: Casts the married Witch spouse's elemental combat spell onto the player's engaged hostile enemy
+// (read from player's ServerAggroActorComponent + 0x140/0x148 under read lock) and optionally applies her
+// elemental combat blessing to the player, using zero heap allocations on the 0x080E server worker shard.
+void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::WitchMagic);
+    fb.primary_key = cmd.witch_offense_skill_idx;
+    fb.new_count = cmd.witch_school;
+    fb.status = 3; // not in combat / no target
+
+    uint32_t enemy_keys[16] = {};
+    uint32_t enemy_cnt = 0;
+    uint32_t spouse_spawned_key = 0;
+    uint32_t self_actor_key = 0;
+    void* player_skill_comp = nullptr;
+    void* player_lock_obj = nullptr;
+    const uint8_t* sp_ptr = nullptr;
+
+    __try {
+        if (!server_self_player || !syms.fn_apply_self_skill || !syms.g_server_actor_mgr ||
+            !syms.fn_find_actor_by_key || !syms.fn_actor_read_lock ||
+            cmd.witch_offense_skill_idx == kInvalidIndex16) {
+            return;
+        }
+        const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+        sp_ptr = sp;
+        const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !comps) {
+            return;
+        }
+        self_actor_key = *reinterpret_cast<const uint32_t*>(sp + 0x20);
+        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+        const auto* misc_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x168);
+        const auto* aggro_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x90);
+        player_skill_comp = *reinterpret_cast<void* const*>(comps + 0xF0);
+        if (!status_comp || !misc_comp || !aggro_comp) {
+            return;
+        }
+        const uint16_t self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        bool married = false;
+        uint32_t npc_id = 0;
+        if (!seh_query_active_spouse_locked(syms, sp, misc_comp, self_char_idx, married, npc_id, spouse_spawned_key) ||
+            !married || spouse_spawned_key == 0) {
+            fb.status = 2;
+            return;
+        }
+
+        // Validate actor lock vtable and snapshot hostile enemy actor_keys from ServerAggroActorComponent + 0x140/0x148.
+        void* actor_lock = *reinterpret_cast<void* const*>(sp + 0x08);
+        if (actor_lock) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&player_lock_obj, actor_lock);
+                if (player_lock_obj) {
+                    const auto* keys_ptr = *reinterpret_cast<const uint32_t* const*>(aggro_comp + 0x140);
+                    const uint32_t raw_cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + 0x148);
+                    if (keys_ptr && raw_cnt > 0 && raw_cnt <= 256u) {
+                        const uint32_t take = (raw_cnt < 16u) ? raw_cnt : 16u;
+                        for (uint32_t i = 0; i < take; ++i) {
+                            const uint32_t ek = keys_ptr[i];
+                            if (ek != 0 && ek != self_actor_key && ek != spouse_spawned_key) {
+                                enemy_keys[enemy_cnt++] = ek;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4;
+    }
+
+    if (player_lock_obj) {
+        seh_release_actor_read_lock(player_lock_obj);
+    }
+
+    if (enemy_cnt == 0 || fb.status == 2 || fb.status == 4) {
+        if (fb.status == 4) {
+            push_server_feedback(fb);
+        }
+        return;
+    }
+
+    bool cast_ok = false;
+    bool cast_attempted = false;
+    for (uint32_t i = 0; i < enemy_cnt && !cast_ok; ++i) {
+        alignas(16) uint8_t enemy_ref[0x28] = {};
+        bool enemy_ref_acq = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, enemy_ref, enemy_keys[i]);
+                enemy_ref_acq = true;
+                if (enemy_ref[0x10] != 0) {
+                    const auto* enemy_actor = *reinterpret_cast<const uint8_t* const*>(enemy_ref + 0x08);
+                    const auto* einfo = enemy_actor ? *reinterpret_cast<const uint8_t* const*>(enemy_actor + 0x88) : nullptr;
+                    const auto* ecomps = enemy_actor ? *reinterpret_cast<const uint8_t* const*>(enemy_actor + 0x68) : nullptr;
+                    const auto* estatus = ecomps ? *reinterpret_cast<const uint8_t* const*>(ecomps + 0x20) : nullptr;
+                    void* enemy_skill_comp = ecomps ? *reinterpret_cast<void* const*>(ecomps + 0xF0) : nullptr;
+                    if (enemy_actor && enemy_actor != sp_ptr && einfo &&
+                        einfo[1] != 0 && einfo[1] != 1 && einfo[1] != kActorTypeGimmick &&
+                        enemy_actor[0x96] != 0 && estatus && estatus[0x293] == 0 && enemy_skill_comp) {
+                        uint32_t err = 0;
+                        const uint16_t sidx = cmd.witch_offense_skill_idx;
+                        reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
+                            enemy_skill_comp, &err, &sidx, 1u, 1u, 1u);
+                        cast_attempted = true;
+                        fb.actor_key = enemy_keys[i];
+                        fb.detail = err;
+                        if (err == 0) {
+                            fb.status = 1u;
+                            cast_ok = true;
+                        } else {
+                            fb.status = 4u;
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            cast_attempted = true;
+            fb.status = 4;
+        }
+        if (enemy_ref_acq) {
+            seh_release_actor_ref(syms, enemy_ref);
+        }
+    }
+
+    if (cast_ok && fb.status == 1 && cmd.witch_blessing_enabled != 0 &&
+        cmd.witch_blessing_skill_idx != kInvalidIndex16 && player_skill_comp) {
+        __try {
+            uint32_t berr = 0;
+            const uint16_t bidx = cmd.witch_blessing_skill_idx;
+            reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
+                player_skill_comp, &berr, &bidx, 1u, 1u, 1u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    if (cast_ok || cast_attempted) {
+        push_server_feedback(fb);
+    }
+}
+
 // v1.5.0: Mounts the player's spawned married spouse onto seat >= 1 of the player's Horse or Wyvern
 // via native RideOnContext::init (0x24432A0) + RideOnContext::execute (0x2443840).
 void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
@@ -1921,6 +2074,8 @@ uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out
             seh_execute_server_mount_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::DismountSpouseFromVehicle)) {
             seh_execute_server_dismount_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::CastWitchMagic)) {
+            seh_execute_server_witch_magic_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
             seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
         }
@@ -2972,6 +3127,22 @@ const uint8_t* seh_find_client_actor_by_key(uint8_t* const* actors, uint32_t act
     return nullptr;
 }
 
+bool seh_read_client_actor_char_idx(const uint8_t* actor, uint16_t& out_char_idx) noexcept {
+    out_char_idx = kInvalidIndex16;
+    if (!actor) return false;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* status = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+        if (!status || reinterpret_cast<uintptr_t>(status) < 0x10000u) return false;
+        out_char_idx = *reinterpret_cast<const uint16_t*>(status + 0x30);
+        return out_char_idx != kInvalidIndex16;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_char_idx = kInvalidIndex16;
+        return false;
+    }
+}
+
 } // namespace
 
 void SpouseJobsBridge::reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool allow_pointer_restore) {
@@ -3302,6 +3473,136 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
     if (buff_on) {
         ensure_do_step_vtable_hook_once();
     }
+
+    resolve_witch_magic_skills(cfg);
+}
+
+void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
+    witch_spells_ = {};
+    if (!cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic || !syms_.g_skill_info_mgr) {
+        return;
+    }
+    InfoMgrView sk_view{};
+    if (!seh_get_info_mgr_view(syms_.g_skill_info_mgr, sk_view)) {
+        return;
+    }
+    const uint32_t sk_limit = std::min<uint32_t>(sk_view.count, 0xFFFEu);
+    const uint32_t override_keys[5] = {
+        0u,
+        cfg.witch_power_spell_key,
+        cfg.witch_wisdom_spell_key,
+        cfg.witch_goodness_spell_key,
+        cfg.witch_modesty_spell_key,
+    };
+    int best_off_score[5] = {};
+    int best_bl_score[5] = {};
+
+    for (uint32_t i = 0; i < sk_limit; ++i) {
+        uint32_t skey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* sp = nullptr;
+        if (!seh_read_info_entry(sk_view, i, skey, nm_obj, sp)) continue;
+        const std::string sname = read_pa_str(nm_obj);
+        if (sname.empty()) continue;
+
+        for (int s = 1; s <= 4; ++s) {
+            const auto school = static_cast<WitchSchool>(s);
+            if (override_keys[s] != 0u && skey == override_keys[s]) {
+                witch_spells_[s].offense_skill_idx = static_cast<uint16_t>(i);
+                witch_spells_[s].offense_skill_key = skey;
+                witch_spells_[s].offense_skill_name = sname;
+                best_off_score[s] = 10000;
+            } else if (best_off_score[s] < 10000) {
+                const int sc = score_witch_offense_skill(school, sname);
+                if (sc > best_off_score[s]) {
+                    best_off_score[s] = sc;
+                    witch_spells_[s].offense_skill_idx = static_cast<uint16_t>(i);
+                    witch_spells_[s].offense_skill_key = skey;
+                    witch_spells_[s].offense_skill_name = sname;
+                }
+            }
+            const int bsc = score_witch_blessing_skill(school, sname);
+            if (bsc > best_bl_score[s]) {
+                best_bl_score[s] = bsc;
+                witch_spells_[s].blessing_skill_idx = static_cast<uint16_t>(i);
+                witch_spells_[s].blessing_skill_key = skey;
+                witch_spells_[s].blessing_skill_name = sname;
+            }
+        }
+    }
+
+    size_t ready_cnt = 0;
+    for (int s = 1; s <= 4; ++s) {
+        const auto& ws = witch_spells_[s];
+        if (ws.offense_skill_idx != kInvalidIndex16) {
+            ++ready_cnt;
+            nax::Logger::instance().info(
+                "WitchMagic [%s]: spell='%s' (idx=%u key=%u) blessing='%s' (idx=%u key=%u)",
+                witch_school_name(static_cast<WitchSchool>(s)),
+                ws.offense_skill_name.c_str(),
+                static_cast<unsigned>(ws.offense_skill_idx),
+                ws.offense_skill_key,
+                ws.blessing_skill_name.empty() ? "none" : ws.blessing_skill_name.c_str(),
+                static_cast<unsigned>(ws.blessing_skill_idx),
+                ws.blessing_skill_key);
+        }
+    }
+    if (ready_cnt == 0) {
+        nax::Logger::instance().warn("WitchMagic: no matching elemental combat skills resolved in SkillInfoManager.");
+    }
+}
+
+bool SpouseJobsBridge::request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms) {
+    const int sidx = static_cast<int>(school);
+    if (sidx < 1 || sidx > 4 || !syms_.can_dispatch_server_dynamic_guard() || !syms_.fn_apply_self_skill) {
+        return false;
+    }
+    const auto& ws = witch_spells_[sidx];
+    if (ws.offense_skill_idx == kInvalidIndex16) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing != 0) {
+        const uint64_t age = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (age != 0 && now_ms >= age && (now_ms - age) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::CastWitchMagic);
+    cmd.witch_offense_skill_idx = ws.offense_skill_idx;
+    cmd.witch_blessing_skill_idx = ws.blessing_skill_idx;
+    cmd.witch_school = static_cast<uint8_t>(school);
+    cmd.witch_blessing_enabled = cfg.witch_magic_blessing_player ? 1u : 0u;
+
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_witch_magic_ms_ = now_ms;
+    return true;
 }
 
 bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms) {
@@ -3655,6 +3956,33 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         const uint64_t interval_ms = is_passive ? 1500u : 2000u;
         if (want_sync && (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
             request_sync_spouse_combat(cfg, now_ms);
+        }
+    }
+
+    // 2b. v1.7.0 Witch Spouse Elemental Combat Magic: if married spouse is one of the 4 Witches in Fight mode,
+    // periodically cast her school's elemental spell on engaged hostile enemies on the server shard.
+    if (cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
+        cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.fn_apply_self_skill) {
+        const uint64_t cd_ms = static_cast<uint64_t>(cfg.witch_magic_cooldown_seconds) * 1000ull;
+        if (last_witch_magic_ms_ == 0 || (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms)) {
+            uint8_t* const* actors = nullptr;
+            uint32_t actor_cnt = 0;
+            if (seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+                const uint8_t* spouse_client = seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key);
+                uint16_t sp_char_idx = kInvalidIndex16;
+                if (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx)) {
+                    WitchSchool school = WitchSchool::None;
+                    for (const auto& rec : catalog_) {
+                        if (rec.char_idx == sp_char_idx) {
+                            school = classify_witch_school(rec.char_name, rec.store_name);
+                            break;
+                        }
+                    }
+                    if (school != WitchSchool::None) {
+                        request_cast_witch_magic(cfg, school, now_ms);
+                    }
+                }
+            }
         }
     }
 
@@ -4083,6 +4411,23 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().warn(
                     "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X).",
                     is_mount ? "mount" : "dismount", fb.new_count, fb.detail);
+            }
+            continue;
+        }
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::WitchMagic)) {
+            const int s = static_cast<int>(fb.new_count);
+            const char* sname = (s >= 1 && s <= 4) ? witch_school_name(static_cast<WitchSchool>(s)) : "Witch";
+            const char* sp_name = (s >= 1 && s <= 4 && !witch_spells_[s].offense_skill_name.empty())
+                ? witch_spells_[s].offense_skill_name.c_str()
+                : "ElementalSpell";
+            if (fb.status == 1) {
+                nax::Logger::instance().info(
+                    "WitchMagic [%s]: cast '%s' (idx=%u) on enemy actor=0x%X.",
+                    sname, sp_name, static_cast<unsigned>(fb.primary_key), fb.actor_key);
+            } else if (fb.status == 4) {
+                nax::Logger::instance().warn(
+                    "WitchMagic [%s]: spell '%s' failed on enemy actor=0x%X (err=0x%X).",
+                    sname, sp_name, fb.actor_key, fb.detail);
             }
             continue;
         }

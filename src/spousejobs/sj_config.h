@@ -40,6 +40,15 @@ struct SpouseJobsConfig {
     uint32_t spouse_weapon_item_key = 0u;
     bool sync_player_aggro_in_fight_mode = true;
 
+    // v1.7.0 Witch Spouse Elemental Combat Magic
+    bool enable_witch_combat_magic = true;
+    bool witch_magic_blessing_player = true;
+    uint32_t witch_magic_cooldown_seconds = 8u;
+    uint32_t witch_power_spell_key = 0u;    // 0 = auto-discover Fire spell from SkillInfo
+    uint32_t witch_wisdom_spell_key = 0u;   // 0 = auto-discover Frost/Lightning spell from SkillInfo
+    uint32_t witch_goodness_spell_key = 0u; // 0 = auto-discover Wind/Support spell from SkillInfo
+    uint32_t witch_modesty_spell_key = 0u;  // 0 = auto-discover Abyss/Shadow spell from SkillInfo
+
     // v1.5.0 Riding Together (Horse & Wyvern)
     bool enable_ride_together = true;
     bool auto_ride_with_player = true;

@@ -41,7 +41,22 @@ struct CharacterJobRecord {
     std::string store_name;
 };
 
+enum class WitchSchool : uint8_t {
+    None = 0u,
+    Power = 1u,    // Crimson Desert Witch of Power (Fire)
+    Wisdom = 2u,   // Hernand Witch of Wisdom (Frost & Lightning)
+    Goodness = 3u, // Pailune Witch of Goodness (Wind & Restoration)
+    Modesty = 4u,  // Demeniss Witch of Modesty (Abyss & Protection)
+};
+
 bool is_witch_store_character(const std::string& char_name, const std::string& store_name) noexcept;
+WitchSchool classify_witch_school(const std::string& char_name, const std::string& store_name) noexcept;
+const char* witch_school_name(WitchSchool school) noexcept;
+
+// Filters out unsafe, instant-death, debug, quest, or passive skills before dynamic Witch combat skill selection.
+bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept;
+int score_witch_offense_skill(WitchSchool school, std::string_view skill_name) noexcept;
+int score_witch_blessing_skill(WitchSchool school, std::string_view skill_name) noexcept;
 
 bool should_preserve_character_job(const CharacterJobRecord& rec, const SpouseJobsConfig& cfg) noexcept;
 

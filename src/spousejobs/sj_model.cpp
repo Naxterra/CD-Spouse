@@ -43,6 +43,126 @@ bool is_witch_store_character(const std::string& char_name, const std::string& s
     return false;
 }
 
+WitchSchool classify_witch_school(const std::string& char_name, const std::string& store_name) noexcept {
+    if (!is_witch_store_character(char_name, store_name) && !contains_ci(char_name, "witch")) {
+        return WitchSchool::None;
+    }
+    if (contains_ci(char_name, "power") || contains_ci(store_name, "crim")) {
+        return WitchSchool::Power;
+    }
+    if (contains_ci(char_name, "wisdom") || contains_ci(store_name, "her")) {
+        return WitchSchool::Wisdom;
+    }
+    if (contains_ci(char_name, "goodness") || contains_ci(store_name, "pai")) {
+        return WitchSchool::Goodness;
+    }
+    if (contains_ci(char_name, "modesty") || contains_ci(store_name, "dem")) {
+        return WitchSchool::Modesty;
+    }
+    return is_witch_store_character(char_name, store_name) ? WitchSchool::Power : WitchSchool::None;
+}
+
+const char* witch_school_name(WitchSchool school) noexcept {
+    switch (school) {
+        case WitchSchool::Power: return "Power (Fire)";
+        case WitchSchool::Wisdom: return "Wisdom (Frost/Lightning)";
+        case WitchSchool::Goodness: return "Goodness (Wind/Restoration)";
+        case WitchSchool::Modesty: return "Modesty (Abyss/Protection)";
+        case WitchSchool::None: break;
+    }
+    return "None";
+}
+
+bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept {
+    if (skill_name.size() < 4u || skill_name.size() > 96u) {
+        return false;
+    }
+    const std::string s(skill_name);
+    if (contains_ci(s, "instantdeath") || contains_ci(s, "oneshot") || contains_ci(s, "_kill_") ||
+        contains_ci(s, "instantkill") || contains_ci(s, "immune") || contains_ci(s, "resist") ||
+        contains_ci(s, "test") || contains_ci(s, "debug") || contains_ci(s, "cutscene") ||
+        contains_ci(s, "seq_") || contains_ci(s, "quest") || contains_ci(s, "dummy") ||
+        contains_ci(s, "trap") || contains_ci(s, "decrease_mp") || contains_ci(s, "passive") ||
+        contains_ci(s, "_gm_") || contains_ci(s, "_die_") || contains_ci(s, "suicide") ||
+        contains_ci(s, "bossphase")) {
+        return false;
+    }
+    return true;
+}
+
+int score_witch_offense_skill(WitchSchool school, std::string_view skill_name) noexcept {
+    if (school == WitchSchool::None || !is_safe_witch_combat_skill_name(skill_name)) {
+        return 0;
+    }
+    const std::string s(skill_name);
+    if (contains_ci(s, "buff") || contains_ci(s, "heal") || contains_ci(s, "recovery") || contains_ci(s, "shield")) {
+        return 0;
+    }
+    switch (school) {
+        case WitchSchool::Power:
+            if (contains_ci(s, "firepillar")) return 100;
+            if (contains_ci(s, "firefist")) return 90;
+            if (contains_ci(s, "firearrow")) return 85;
+            if (contains_ci(s, "flamethrower")) return 80;
+            if (contains_ci(s, "fire") || contains_ci(s, "flame")) return 60;
+            return 0;
+        case WitchSchool::Wisdom:
+            if (contains_ci(s, "icetornado")) return 100;
+            if (contains_ci(s, "icearea")) return 95;
+            if (contains_ci(s, "lightning")) return 90;
+            if (contains_ci(s, "icethrower")) return 85;
+            if (contains_ci(s, "hugeice")) return 80;
+            if (contains_ci(s, "ice") || contains_ci(s, "frost") || contains_ci(s, "shock")) return 60;
+            return 0;
+        case WitchSchool::Goodness:
+            if (contains_ci(s, "wind") && !contains_ci(s, "window")) return 95;
+            if (contains_ci(s, "lightning")) return 85;
+            if (contains_ci(s, "icetornado")) return 75;
+            if (contains_ci(s, "storm") || contains_ci(s, "shock")) return 65;
+            return 0;
+        case WitchSchool::Modesty:
+            if (contains_ci(s, "abyss") && !contains_ci(s, "abyssgear") && !contains_ci(s, "abysshp")) return 95;
+            if (contains_ci(s, "lightning")) return 85;
+            if (contains_ci(s, "icearea")) return 80;
+            if (contains_ci(s, "shadow") || contains_ci(s, "dark") || contains_ci(s, "curse")) return 70;
+            return 0;
+        case WitchSchool::None:
+            break;
+    }
+    return 0;
+}
+
+int score_witch_blessing_skill(WitchSchool school, std::string_view skill_name) noexcept {
+    if (school == WitchSchool::None || !is_safe_witch_combat_skill_name(skill_name)) {
+        return 0;
+    }
+    const std::string s(skill_name);
+    switch (school) {
+        case WitchSchool::Power:
+            if (contains_ci(s, "rushattackbuff")) return 100;
+            if (contains_ci(s, "attackbuff") || contains_ci(s, "powerbuff")) return 90;
+            return 0;
+        case WitchSchool::Wisdom:
+            if (contains_ci(s, "iceshield")) return 100;
+            if (contains_ci(s, "shield")) return 85;
+            if (contains_ci(s, "rushattackbuff")) return 70;
+            return 0;
+        case WitchSchool::Goodness:
+            if (contains_ci(s, "hprecovery") || contains_ci(s, "heal")) return 100;
+            if (contains_ci(s, "recovery")) return 85;
+            if (contains_ci(s, "rushattackbuff")) return 70;
+            return 0;
+        case WitchSchool::Modesty:
+            if (contains_ci(s, "iceshield")) return 95;
+            if (contains_ci(s, "defensebuff") || contains_ci(s, "shield")) return 90;
+            if (contains_ci(s, "rushattackbuff")) return 70;
+            return 0;
+        case WitchSchool::None:
+            break;
+    }
+    return 0;
+}
+
 bool should_preserve_character_job(const CharacterJobRecord& rec, const SpouseJobsConfig& cfg) noexcept {
     if (!cfg.enabled || !rec.is_marriageable || rec.npc_idx == kInvalidIndex16) {
         return false;

@@ -900,6 +900,68 @@ TEST_CASE(dds_dxt1_and_dxt5_icon_decoder_and_premul_downsample) {
     REQUIRE(!nax::sj::decode_dds_dxt_to_bgra(dds.data(), 16u, w, h, bgra));
 }
 
+TEST_CASE(witch_school_classification_and_combat_skill_scoring_excludes_unsafe_skills) {
+    REQUIRE(nax::sj::classify_witch_school("NHW_Unique_power_Witch_Store", "Store_Crim_Witch") == nax::sj::WitchSchool::Power);
+    REQUIRE(nax::sj::classify_witch_school("NHW_Unique_Wisdom_Witch_Store", "Store_Her_Witch") == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(nax::sj::classify_witch_school("NHW_Unique_Goodness_Witch_Store", "Store_Pai_Witch") == nax::sj::WitchSchool::Goodness);
+    REQUIRE(nax::sj::classify_witch_school("NHW_Unique_Modesty_Witch_Store", "Store_Dem_Witch") == nax::sj::WitchSchool::Modesty);
+    REQUIRE(nax::sj::classify_witch_school("NHW_Blacksmith_01", "Store_Blacksmith_01") == nax::sj::WitchSchool::None);
+
+    // Unsafe / instant-death / immune / passive skills must be strictly rejected.
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("InstantDeath_Ice"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("ABYSSIMMUNE"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Decrease_MpFireStat"));
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Debug_FirePillar"));
+    REQUIRE(nax::sj::is_safe_witch_combat_skill_name("Skill_FirePillar"));
+
+    // Elemental school preference scoring.
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Power, "FirePillar") >
+            nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Power, "FireArrow"));
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Wisdom, "IceTornado") >
+            nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Wisdom, "Lightning"));
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Goodness, "WindGust") > 0);
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Modesty, "AbyssBolt") > 0);
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Power, "InstantDeath_Fire") == 0);
+    REQUIRE(nax::sj::score_witch_blessing_skill(nax::sj::WitchSchool::Wisdom, "IceShield") > 0);
+    REQUIRE(nax::sj::score_witch_blessing_skill(nax::sj::WitchSchool::Goodness, "Skill_HpRecovery") > 0);
+}
+
+TEST_CASE(witch_magic_config_roundtrip_clamping_and_hub_delta_controls) {
+    const std::string ini =
+        "[Combat]\n"
+        "EnableWitchCombatMagic=0\n"
+        "WitchMagicBlessingPlayer=0\n"
+        "WitchMagicCooldownSeconds=1\n"
+        "WitchPowerSpellKey=12345\n"
+        "WitchWisdomSpellKey=23456\n"
+        "WitchGoodnessSpellKey=34567\n"
+        "WitchModestySpellKey=45678\n";
+    auto cfg = nax::sj::parse_config_text(ini);
+    REQUIRE(!cfg.enable_witch_combat_magic);
+    REQUIRE(!cfg.witch_magic_blessing_player);
+    REQUIRE(cfg.witch_magic_cooldown_seconds == 3u); // clamped up from 1
+    REQUIRE(cfg.witch_power_spell_key == 12345u);
+    REQUIRE(cfg.witch_wisdom_spell_key == 23456u);
+    REQUIRE(cfg.witch_goodness_spell_key == 34567u);
+    REQUIRE(cfg.witch_modesty_spell_key == 45678u);
+
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 20));
+    REQUIRE(cfg.enable_witch_combat_magic);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 21));
+    REQUIRE(cfg.witch_magic_blessing_player);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 3, +1));
+    REQUIRE(cfg.witch_magic_cooldown_seconds == 5u);
+
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.enable_witch_combat_magic == cfg.enable_witch_combat_magic);
+    REQUIRE(rt.witch_magic_blessing_player == cfg.witch_magic_blessing_player);
+    REQUIRE(rt.witch_magic_cooldown_seconds == cfg.witch_magic_cooldown_seconds);
+    REQUIRE(rt.witch_power_spell_key == cfg.witch_power_spell_key);
+    REQUIRE(rt.witch_wisdom_spell_key == cfg.witch_wisdom_spell_key);
+    REQUIRE(rt.witch_goodness_spell_key == cfg.witch_goodness_spell_key);
+    REQUIRE(rt.witch_modesty_spell_key == cfg.witch_modesty_spell_key);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
