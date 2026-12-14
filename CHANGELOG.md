@@ -1,0 +1,96 @@
+# Changelog
+
+All notable changes to `Nax-SpouseJobs` are documented in this file.
+
+## [2.0.0] - 2026-12-14
+
+### Added
+- Added Companion Mind AI (`[Mind]`, `NaxSpouseMind.ini`), a zero-code-patch emotional state, rolling memory, world-sensor, procedural facial expression, and autonomous Utility AI system for married spouses.
+- Added persistent per-spouse `Warmth`, `Mood`, `Tension`, `SocialNeed`, and `Personality` (`Balanced`, `Fierce`, `Analytical`, `Nurturing`, `Guarded`, mapped automatically from Witch school by default) stored atomically in `NaxSpouseMind.ini`.
+- Added read-only AOB-verified engine sensors for live player and spouse HP, actor weather bitmask, in-game 24-hour clock, and combat engagement.
+- Added subtle continuous procedural facial expressions (brows, cheeks, eyelids, lip corners, and head gaze) driven through a lock-free `IPoseModifier` seqlock that yields cleanly to active lip-kisses and voice lip-sync.
+- Added autonomous Utility AI decisions (`CastProtectiveBlessing`, `EquipCombatWeapon`, `HoldBackCombat`, `PressCombatAggro`, and `InitiateAffection`) with a 12-second tactical pullback grace window, user toggles, cooldown controls, and a live Companion Mind status strip in the Hub.
+- Upgraded the radial `Kiss` interaction into a 5-beat living lip-to-lip embrace choreography featuring rhythmic lip and lower-chin motion, coupled body sway, chest breathing rise, a tender mid-kiss breath pause with a smooth opposite-side head-tilt switch, caressing jawline and waist hand IK, active shoulder embrace from your spouse, and natural curling across all 24 finger phalanges.
+- Added a native custom `.wav` voice pack engine (`EnableCustomVoicePacks`, `CustomVoiceVolumePercent`) reading optional 16-bit PCM `.wav` clips from `bin64\NaxSpouseVoices\` via `System32\winmm.dll` with precomputed 50 Hz audio-amplitude lip-sync on your standing spouse.
+- Expanded `NaxSpouseBanter.ini` across 18 interactive, romantic, situational, and mood-qualified events (`CombatStart`, `CombatVictory`, `PlayerLowHp`, `WardrobeChange`, `RideStart`, `WeatherHarsh`, `Nightfall`, `ShopTease`, `AutonomousAction`, plus `<Event>.<Emotion>` variants) with non-destructive in-memory default fallback for existing user INI files.
+- Added canonical Witch display names (`Areciel`, `Elowen`, `Bari`, and `Lyseleah`) in the Hub header, subtitle speaker bar, and voice folder lookup.
+- Added `GameState` loading, menu, and logout suppression (`mode_mgr + 0x30`) to silence banter, voice playback, facial expressions, and active pose hooks during non-gameplay transitions with a brief settle grace window.
+
+### Fixed
+- Suppressed generic non-romantic native voice barks during `AffectionKiss` and deferred post-kiss romantic banter until lips part cleanly.
+- Gated `AutoRideWithPlayer` and periodic Fight-mode aggro mirroring on active follow state (`spouse_following_`) so non-following spouses never spam mount requests or ride banter after loading screens.
+- Stopped active kiss sequences immediately when `EnableRealLipKiss` is disabled mid-kiss while keeping Companion Mind expression and voice lip-sync hooks intact.
+- Ensured Companion Mind dispatches a throttled read-only aggro probe whenever periodic `SyncSpouseCombat` is inactive so combat detection works even with combat control disabled or while a spouse is not following.
+
+## [1.10.0 - 1.10.8] - 2026-12-14
+
+### Added
+- Added procedural real lip-to-lip kiss support via zero-code-patch `IPoseModifier` vtable hooks on Kliff and your married spouse (`EnableRealLipKiss`, `RelabelCheekKissPrompt`, `KissDurationSeconds`, `KissHeadTiltDegrees`, `KissSpouse`).
+- Injected `CheekKiss` into the married spouse radial menu (`InteractionGroup + 0xE8`), bypassed only `CheckBuffTag` while preserving marital checks, and relabeled the prompt cleanly to `Kiss`.
+
+### Fixed
+- Verified the `scene_obj + 0x50` to `CharacterScene` (`-0x28`) `PoseModifierManager` pointer chain and `TrocTrInteractionDoStepReq` (`0x0B3D`) payload offsets.
+- Tuned height-adaptive lip contact spacing, terrain slope clamping, torso straightening, head pitch/chin angles, and embrace arm IK targets across iterations `1.10.1` through `1.10.8`.
+
+## [1.9.0 - 1.9.12] - 2026-12-14
+
+### Added
+- Added direct native Buy Shop, Sell Shop, and Witch Abyss Gear Workshop (`Add Socket`, `Embed`, `Extract`) buttons inside the Hub Companion tab.
+- Enriched live Spouse Wardrobe entries with localized English item names and matching 2D DDS preview icons resolved from `ItemInfoManager`, `ItemPartManager`, and `IconInfoManager`, along with `Previews Only` and `All (+NPC)` filtering.
+
+### Fixed
+- Preserved native `CharacterInfo + 0x2E0` spouse chat options alongside preserved job interactions and bypassed non-married shop condition checks cleanly.
+- Restricted `InteractionInfo + 0x90` passenger-seat augmentation strictly to rideable mounts so chests, drawers, and puzzles are never modified.
+- Fixed Wardrobe search typing, overlapping banter subtitles, and Wyvern co-riding seat indices.
+
+## [1.8.0 - 1.8.1] - 2026-12-12
+
+### Added
+- Rebuilt the in-game Spouse Hub with Direct2D (`ID2D1DCRenderTarget`) for crisp Dark-Mode rendering without hooking DXGI swapchains or conflicting with ReShade.
+
+### Fixed
+- Fixed cross-map `SummonSpouse` teleportation, rapid-respawn stability, Witch Wardrobe multi-mesh slot replacement, exit hang cleanup, and silent `Speak Banter` fallback.
+
+## [1.7.0] - 2026-12-12
+
+### Added
+- Added Witch Spouse Elemental Combat Magic so all four married Witch spouses cast elemental spells on engaged hostile enemies and grant school blessings to the player in Fight mode.
+
+## [1.6.0 - 1.6.3] - 2026-12-11
+
+### Added
+- Added Live Spouse Wardrobe customization across 15 outfit slots backed by `AppearanceTableLoader` and `CharacterPartManager::changePartPrefabs` with persistent `NaxSpouseOutfits.ini` profiles.
+- Added the unified Dark-Mode Hub UI on `Ctrl+F2` with real Crimson Desert DDS clothing icons decoded read-only from `0012/0.pamt`, keyword search, draggable scrollbars, and click-to-rebind hotkeys.
+
+## [1.5.0] - 2026-12-11
+
+### Added
+- Added live `Fight` and `Passive` spouse combat stances, optional INI weapon equipping (`SpouseWeaponItemKey`), and Horse and Wyvern co-riding (`EnableRideTogether`, `AutoRideWithPlayer`).
+
+## [1.4.0] - 2026-12-10
+
+### Added
+- Added the situational Spouse Banter engine combining native `ClientAIDialogPlayer` voiced barks with customizable dark translucent subtitles from `NaxSpouseBanter.ini`.
+
+## [1.3.0 - 1.3.1] - 2026-12-10
+
+### Added
+- Added native Party follow and combat companion support (`AutoFollowOnSummon`, `ToggleSpouseFollow`) and injected `Npc_Order_Follow` and `Npc_Order_Follow_Defensive` onto married spouse radial menus.
+
+## [1.2.0 - 1.2.3] - 2026-12-09 to 2026-12-10
+
+### Added
+- Added the dynamic per-NPC pronoun fix (`FixNpcPronouns`) replacing singular `"them"` chat prompts with `"her"` or `"him"` based on the closest living NPC's gender.
+
+### Fixed
+- Updated AOB signatures, `CharacterInfo` offsets, and `DoStepReq` opcode for Crimson Desert `v1.0.0.3999` and restricted pronoun rewrites strictly to short singular UI prompts.
+
+## [1.1.0] - 2026-12-07
+
+### Added
+- Added regular romance and affection interactions on married spouses, the configurable timed affection buff via `TrocTrInteractionDoStepReq` (`0x0B3D`), and the optional `SummonSpouse` command.
+
+## [1.0.0] - 2026-12-03
+
+### Added
+- Initial standalone release of `Nax-SpouseJobs` (`NaxSpouseJobs.asi` + `winmm.dll` ASI loader) preserving Witch stores and all 171 marriageable job NPCs after marriage with zero executable code patching.
