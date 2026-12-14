@@ -228,7 +228,8 @@ void BanterSubtitleOverlay::show_line(
             show_start_ms_ = now;
             show_end_ms_ = now + std::clamp<uint32_t>(duration_ms, 2000u, 15000u);
             target_opacity_ = std::clamp<uint8_t>(opacity, 80u, 255u);
-            bottom_offset_px_ = std::clamp<uint32_t>(bottom_offset_px, 20u, 400u);
+            // Raise slightly above vanilla bottom subtitles so custom text never overlaps ambient dialogue.
+            bottom_offset_px_ = std::clamp<uint32_t>(bottom_offset_px + 68u, 88u, 420u);
             active_ = true;
             dirty_ = true;
         }

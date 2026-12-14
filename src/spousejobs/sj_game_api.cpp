@@ -6230,10 +6230,13 @@ void SpouseJobsBridge::update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t
     }
     if (desired != active_prompt_gender_) {
         apply_npc_pronoun_gender(desired);
-        const char* glabel = (desired == NpcGender::Female) ? "Female (her/she)" :
-                             (desired == NpcGender::Male) ? "Male (him/he)" : "Neutral (restored)";
-        nax::Logger::instance().info("Dynamic NPC pronouns switched to %s (charIdx=%u, %zu prompts).",
-            glabel, static_cast<unsigned>(char_idx), pronoun_slots_.size());
+        static bool s_logged_first_pronoun_switch = false;
+        if (!s_logged_first_pronoun_switch && desired != NpcGender::Unknown) {
+            s_logged_first_pronoun_switch = true;
+            const char* glabel = (desired == NpcGender::Female) ? "Female (her/she)" : "Male (him/he)";
+            nax::Logger::instance().info("Dynamic NPC pronouns active (first switch: %s, charIdx=%u, %zu prompts).",
+                glabel, static_cast<unsigned>(char_idx), pronoun_slots_.size());
+        }
     }
 }
 
@@ -6655,7 +6658,10 @@ bool SpouseJobsBridge::fire_spouse_banter(
     }
 
     // 2. Custom Panam-style situational banter line in click-through dark subtitle bar.
-    if (cfg.enable_custom_banter) {
+    // Suppress custom text whenever a native voiced bark played so two different dialogues never appear at once.
+    if (played_voice) {
+        banter_overlay_.clear();
+    } else if (cfg.enable_custom_banter) {
         const BanterSelection sel = banter_scheduler_.pick_line(
             ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed);
         if (sel.valid) {
@@ -7687,7 +7693,35 @@ void SpouseJobsBridge::update_wardrobe(
         NpcGender g = NpcGender::Female;
         seh_read_char_gender_and_name(syms_, spouse.spouse_char_idx, g, cname, sizeof(cname));
         wardrobe_last_spouse_gender_ = (g == NpcGender::Male) ? NpcGender::Male : NpcGender::Female;
-        wardrobe_last_spouse_name_ = (cname[0] != '\0') ? std::string(cname) : std::string("Married Spouse");
+        std::string pretty = (cname[0] != '\0') ? std::string(cname) : std::string("Married Spouse");
+        const auto cit_w = catalog_by_char_idx_.find(spouse.spouse_char_idx);
+        const std::string store_nm = (cit_w != catalog_by_char_idx_.end()) ? catalog_[cit_w->second].store_name : std::string();
+        const WitchSchool ws = classify_witch_school(pretty, store_nm);
+        if (ws == WitchSchool::Power) {
+            pretty = "Witch of Power";
+        } else if (ws == WitchSchool::Wisdom) {
+            pretty = "Elowen (Wisdom Witch)";
+        } else if (ws == WitchSchool::Goodness) {
+            pretty = "Bari (Goodness Witch)";
+        } else if (ws == WitchSchool::Modesty) {
+            pretty = "Witch of Modesty";
+        } else if (cname[0] != '\0') {
+            for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_"}) {
+                const size_t plen = std::strlen(pfx);
+                if (pretty.size() > plen && pretty.compare(0, plen, pfx) == 0) {
+                    pretty.erase(0, plen);
+                    break;
+                }
+            }
+            if (pretty.size() > 6 && pretty.compare(pretty.size() - 6, 6, "_Store") == 0) {
+                pretty.erase(pretty.size() - 6);
+            }
+            for (char& ch : pretty) {
+                if (ch == '_') ch = ' ';
+            }
+            if (pretty.empty()) pretty = "Married Spouse";
+        }
+        wardrobe_last_spouse_name_ = std::move(pretty);
         snapshot_needs_push = true;
     }
 
