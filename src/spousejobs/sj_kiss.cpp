@@ -559,9 +559,9 @@ KissAnchor compute_kiss_anchor(
 
     anchor.lip_contact_world = Vec3{anchor.mid_xz.x, contact_y, anchor.mid_xz.z};
 
-    // Keep 1.3cm center-to-center lip bone pivot spacing (6.5mm each side of contact plane) so outer lip
-    // skin surfaces touch directly with zero daylight gap while lifted chins keep foreheads and noses clear.
-    constexpr float kHalfLipThicknessM = 0.0065f;
+    // Keep 1.1cm center-to-center lip bone pivot spacing (5.5mm each side of contact plane) for snug direct
+    // skin-to-skin lip contact while keeping foreheads and noses cleanly separated.
+    constexpr float kHalfLipThicknessM = 0.0055f;
     anchor.player_target_lip = vec_sub(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
     anchor.spouse_target_lip = vec_add(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
 
@@ -580,11 +580,11 @@ void compute_kiss_face_basis(
     const Vec3 base_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
     const Vec3 target_lip = is_player ? anchor.spouse_target_lip : anchor.player_target_lip;
 
-    // Natural kissing chin-lift (+6 deg for Kliff, +9 deg for shorter spouse) plus height-adaptive pitch so
-    // lips meet dead-center and foreheads stay cleanly separated.
+    // Taller partner (Kliff) stays level (0 deg bias) while shorter partner lifts her chin (+9 deg bias)
+    // so both mouths meet dead-center instead of Kliff aiming above her upper lip.
     const float dy = target_lip.y - (own_head_world.y - 0.015f);
-    const float chin_bias = is_player ? 0.105f : 0.155f;
-    const float pitch_rad = std::clamp(dy * 1.10f + chin_bias, -0.10f, 0.36f);
+    const float chin_bias = is_player ? 0.0f : 0.16f;
+    const float pitch_rad = std::clamp(dy * 1.10f + chin_bias, -0.14f, 0.36f);
 
     const Vec3 world_up{0.0f, 1.0f, 0.0f};
     // Right-handed Y-up, -Z forward, +X left: Left = Fwd x Up, Up = Left x Fwd.

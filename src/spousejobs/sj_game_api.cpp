@@ -10471,8 +10471,8 @@ void seh_publish_and_apply_kiss_pose(
             target_lip.y += w.breath_m;
             Vec3 residual = vec_sub(target_lip, cur_lip_pos);
             Vec3 res_xz{residual.x, 0.0f, residual.z};
-            res_xz = vec_clamp_len(res_xz, 0.24f);
-            const float res_y = std::clamp(residual.y, -0.12f, 0.09f);
+            res_xz = vec_clamp_len(res_xz, 0.36f);
+            const float res_y = std::clamp(residual.y, -0.16f, 0.12f);
             const Vec3 clamped_res = vec_scale(Vec3{res_xz.x, res_y, res_xz.z}, w.kiss_w);
 
             if (bc.read_local(idx_bip01, bip01_local)) {
@@ -11294,7 +11294,7 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         const Vec3 dp = vec_sub(st.pelvis_world, pt.pelvis_world);
         const float horiz_sep = std::sqrt(dp.x * dp.x + dp.z * dp.z);
         const bool ready_to_lock = (snap.mode == KissSequenceMode::CheekKissOverride)
-            ? (elapsed >= 0.70f || (elapsed >= 0.25f && horiz_sep <= 0.90f))
+            ? (elapsed >= 1.00f || (elapsed >= 0.25f && horiz_sep <= 0.85f))
             : (elapsed >= 0.22f);
         if (ready_to_lock) {
             const KissAnchor anc = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
