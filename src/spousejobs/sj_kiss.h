@@ -46,6 +46,39 @@ constexpr std::array<uint32_t, 6> kUpperEyelidCrease = {
     0x4BFCEB0Du, // B_Eyeside_11_R
 };
 
+// Lower eyelid edge and upper cheek / malar bones (verified shared in phm_01.pab & phw_01.pab, child of B_face_com).
+constexpr std::array<uint32_t, 6> kLowerEyelid = {
+    0xD41799B0u, // B_Eyeside_05_L
+    0x5C237E8Du, // B_Eyeside_06_L
+    0xA969FF5Fu, // B_Eyeside_07_L
+    0xA6618F57u, // B_Eyeside_05_R
+    0x49061306u, // B_Eyeside_06_R
+    0x30825D39u, // B_Eyeside_07_R
+};
+constexpr std::array<uint32_t, 6> kUpperCheek = {
+    0x2135119Fu, // B_Eyeside_13_L
+    0xC6A0416Au, // B_Eyeside_14_L
+    0x918A86A2u, // B_Eyeside_15_L
+    0x9B2BC36Bu, // B_Eyeside_13_R
+    0x7152453Du, // B_Eyeside_14_R
+    0xA3193EF4u, // B_Eyeside_15_R
+};
+
+// Eyebrow arch and glabella bones (verified shared in phm_01.pab & phw_01.pab, child of B_face_com).
+constexpr std::array<uint32_t, 2> kBrowInner = {
+    0xBA1F1F61u, // B_Forehead2_00_L
+    0x68A5BFEAu, // B_Forehead2_00_R
+};
+constexpr std::array<uint32_t, 2> kBrowMid = {
+    0xFEE2DD4Du, // B_Forehead2_01_L
+    0xA951B226u, // B_Forehead2_01_R
+};
+constexpr std::array<uint32_t, 2> kBrowOuter = {
+    0x3A720B0Eu, // B_Forehead2_02_L
+    0x8403DCBBu, // B_Forehead2_02_R
+};
+constexpr uint32_t kBrowCenter = 0x1FAF8FC1u; // B_Forehead_02_C
+
 // Lip bones (child of B_face_com; +X = forward out of face, +Y = up, +Z = character left).
 constexpr uint32_t kLip00L = 0x845CBB9Du;
 constexpr uint32_t kLip00R = 0xE12AE49Bu;
@@ -61,6 +94,20 @@ constexpr std::array<uint32_t, 4> kLowerLipCenter = {
     0x3BF50462u, // B_Lip_05_L
     0xF9BA0E9Cu, // B_Lip_05_R
 };
+constexpr std::array<uint32_t, 5> kUpperInnerLip = {
+    0x4558C918u, // B_Lip_07_L
+    0xBE8FF16Bu, // B_Lip_07_R
+    0xD151BAA8u, // B_Lip_08_L
+    0x3E761ECBu, // B_Lip_08_R
+    0x3AE74F8Bu, // B_Forehead_09_C (upper midline lip crest)
+};
+constexpr std::array<uint32_t, 5> kLowerInnerLip = {
+    0x6412C1E3u, // B_Lip_12_L
+    0x9E7D0D26u, // B_Lip_12_R
+    0xF56AB164u, // B_Lip_13_L
+    0xE5C949EEu, // B_Lip_13_R
+    0x991E40A9u, // B_Forehead_12_C (lower midline lip crest)
+};
 constexpr std::array<uint32_t, 8> kInnerLipCenter = {
     0x4558C918u, // B_Lip_07_L
     0xBE8FF16Bu, // B_Lip_07_R
@@ -71,6 +118,20 @@ constexpr std::array<uint32_t, 8> kInnerLipCenter = {
     0xF56AB164u, // B_Lip_13_L
     0xE5C949EEu, // B_Lip_13_R
 };
+constexpr std::array<uint32_t, 12> kLowerChinCenter = {
+    0xDA1EFA4Fu, // B_Forehead_13_C (mentolabial fold)
+    0x0D1B24C3u, // B_Forehead_14_C (chin tip)
+    0x7462C09Bu, // B_Forehead_15_C (lower chin)
+    0x3735F282u, // B_Forehead_16_C (under chin)
+    0xB789AFD9u, // B_Chin_06_L
+    0x99223965u, // B_Chin_06_R
+    0xF6A56D98u, // B_Chin1_06_L
+    0xAD123067u, // B_Chin1_06_R
+    0xF491C709u, // B_Chin1_07_L
+    0x0FA726E4u, // B_Chin1_07_R
+    0xE6D9C4FAu, // B_Chin2_06_L
+    0xC326DAA9u, // B_Chin2_06_R
+};
 constexpr std::array<uint32_t, 3> kLipCornerL = {
     0x8D3370DBu, // B_Lip_02_L
     0x47365AFCu, // B_Lip_03_L
@@ -80,6 +141,44 @@ constexpr std::array<uint32_t, 3> kLipCornerR = {
     0xD38BD216u, // B_Lip_02_R
     0xC37BB2EAu, // B_Lip_03_R
     0x79DA9C9Bu, // B_Lip_04_R
+};
+
+// Finger phalanges (verified shared in phm_01.pab and phw_01.pab; local -Y rotation curls +r0 cleanly into palm +r2 on both L and R).
+constexpr std::array<uint32_t, 4> kLFingerProximal = {
+    0xFF435677u, // Bip01 L Finger1
+    0xD780C22Bu, // Bip01 L Finger2
+    0xCD7A4D5Du, // Bip01 L Finger3
+    0xFFCF4434u, // Bip01 L Finger4
+};
+constexpr std::array<uint32_t, 4> kLFingerMiddle = {
+    0xE5F3BBE4u, // Bip01 L Finger11
+    0x3D4324D1u, // Bip01 L Finger21
+    0x859BD7BCu, // Bip01 L Finger31
+    0x2C4D7C89u, // Bip01 L Finger41
+};
+constexpr std::array<uint32_t, 4> kLFingerDistal = {
+    0xEF6759BCu, // Bip01 L Finger12
+    0xCC54ABDBu, // Bip01 L Finger22
+    0x74A9127Fu, // Bip01 L Finger32
+    0xBC83E6E7u, // Bip01 L Finger42
+};
+constexpr std::array<uint32_t, 4> kRFingerProximal = {
+    0x2C4FAAD1u, // Bip01 R Finger1
+    0x5B093573u, // Bip01 R Finger2
+    0x49F9077Eu, // Bip01 R Finger3
+    0x5598B066u, // Bip01 R Finger4
+};
+constexpr std::array<uint32_t, 4> kRFingerMiddle = {
+    0xC512BD5Cu, // Bip01 R Finger11
+    0x62FF977Du, // Bip01 R Finger21
+    0x797742BBu, // Bip01 R Finger31
+    0x40D012CCu, // Bip01 R Finger41
+};
+constexpr std::array<uint32_t, 4> kRFingerDistal = {
+    0x931A9F0Du, // Bip01 R Finger12
+    0x0C799454u, // Bip01 R Finger22
+    0xAA3FFD3Bu, // Bip01 R Finger32
+    0x6AD5314Fu, // Bip01 R Finger42
 };
 } // namespace bone_hash
 
@@ -114,12 +213,25 @@ enum class KissSequenceMode : uint8_t {
 };
 
 struct KissPhaseWeights {
-    float body_w = 0.0f;   // Embrace + root glide + spine facing blend [0..1]
-    float kiss_w = 0.0f;   // Lip-to-lip contact + head aim + lip closure blend [0..1]
-    float eye_w = 0.0f;    // Eyelid closure blend [0..1] (closes slightly ahead of lip contact)
-    float lip_w = 0.0f;    // Soft lip shaping blend [0..1]
-    float sway_rad = 0.0f; // Gentle slow romantic head sway during hold
-    float breath_m = 0.0f; // Subtle vertical breathing offset during hold
+    float body_w = 0.0f;         // Embrace + root glide + spine facing blend [0..1]
+    float kiss_w = 0.0f;         // Lip-to-lip contact + head aim + lip closure blend [0..1]
+    float eye_w = 0.0f;          // Eyelid closure blend [0..1] (closes slightly ahead of lip contact)
+    float lip_w = 0.0f;          // Soft lip shaping blend [0..1]
+    float sway_rad = 0.0f;       // Dynamic head roll interplay during active kiss beats
+    float breath_m = 0.0f;       // Visible shared vertical chest/lip breathing rise (m)
+    float tilt_scale = 1.0f;     // Signed complementary head-tilt multiplier (+0.85 -> +1.35 -> 0 -> -1.45)
+    float head_nod_rad = 0.0f;   // Rhythmic kissing head pitch interplay (rad)
+    float lip_gap_m = 0.0f;      // Dynamic lip spacing delta: negative = deeper press, positive = breath micro-part
+    float lip_pulse = 0.0f;      // Rhythmic lip press & bloom pulse [-1..+1]
+    float jaw_open = 0.0f;       // Subtle lower-lip + chin tender parting [0..1]
+    float smile_w = 0.0f;        // Subtle warm corner-of-mouth smile during breath pause & release [0..1]
+    float body_sway_m = 0.0f;    // Coupled world-space slow lateral embrace sway along anchor_left (m)
+    float torso_sway_rad = 0.0f; // Coupled subtle torso roll synced with body_sway_m (rad)
+    float torso_lean_rad = 0.0f; // Animated chest lean-in & breathing pitch heave (rad)
+    float pelvis_pull_m = 0.0f;  // Dynamic body intimacy offset (negative pulls torsos closer during deeper beats)
+    float embrace_deepen = 0.0f; // Arm embrace depth [0..1]: lifts spouse hands onto shoulders & tightens waist/neck hold
+    float caress_phase = 0.0f;   // Smooth hand-caress travel [-1..+1] along jawline/neck and shoulders
+    float finger_curl = 0.0f;    // Natural inward finger curl [0..1]
     bool finished = false;
 };
 
@@ -214,9 +326,11 @@ void compute_kiss_face_basis(
     const Vec3& own_head_world,
     float sway_rad,
     Vec3& out_target_fwd_world,
-    Vec3& out_target_up_world) noexcept;
+    Vec3& out_target_up_world,
+    float tilt_scale = 1.0f,
+    float head_nod_rad = 0.0f) noexcept;
 
-// Computes world-space embrace hand targets for player (cheek cradle + waist wrap) or spouse (chest/shoulders).
+// Computes world-space embrace hand targets for player (cheek/neck caress + waist wrap) or spouse (upper chest/shoulders).
 void compute_embrace_hand_targets(
     const KissAnchor& anchor,
     bool is_player,
@@ -224,7 +338,9 @@ void compute_embrace_hand_targets(
     Vec3& out_left_hand_world,
     Vec3& out_right_hand_world,
     Vec3& out_left_elbow_pole_world,
-    Vec3& out_right_elbow_pole_world) noexcept;
+    Vec3& out_right_elbow_pole_world,
+    float embrace_deepen = 0.0f,
+    float caress_phase = 0.0f) noexcept;
 
 // Lightweight, NaN-proof 2-bone analytical arm IK returning blended local UpperArm and Forearm matrices.
 TwoBoneIkSolution solve_two_bone_arm_ik(

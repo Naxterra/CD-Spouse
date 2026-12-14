@@ -31,6 +31,8 @@ struct SpouseJobsConfig {
     bool enable_banter = true;
     bool enable_native_voice_barks = true;
     bool enable_custom_banter = true;
+    bool enable_custom_voice_packs = true;
+    uint32_t custom_voice_volume_percent = 90u;
     uint32_t banter_cooldown_seconds = 25u;
     uint32_t idle_banter_interval_seconds = 90u;
     uint32_t banter_subtitle_duration_seconds = 6u;
@@ -60,6 +62,16 @@ struct SpouseJobsConfig {
     // v1.6.0 Spouse Wardrobe & Outfit Customization
     bool enable_spouse_wardrobe = true;
     bool auto_apply_saved_outfit = true;
+
+    // v1.13.0 Companion Mind (Emotions, Procedural Expressions, Context Reactions, Autonomous Utility AI)
+    bool enable_companion_mind = true;
+    bool enable_mind_expressions = true;
+    bool enable_mind_reactions = true;
+    bool enable_mind_autonomy = true;
+    bool mind_allow_autonomous_combat = true;
+    bool mind_allow_autonomous_affection = true;
+    uint32_t mind_autonomy_cooldown_seconds = 25u;
+    uint32_t mind_expression_intensity_percent = 100u;
 
     // Unified Dark-Mode Hub Menu hotkey (Ctrl+F2 by default, disjoint from all sibling mods).
     uint32_t hotkey_menu = 0x00010071u;     // Ctrl+F2 (kModCtrl | VK_F2)

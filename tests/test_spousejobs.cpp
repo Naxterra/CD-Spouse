@@ -3,6 +3,7 @@
 #include "sj_icon_loader.h"
 #include "sj_kiss.h"
 #include "sj_model.h"
+#include "sj_voice_player.h"
 #include "sj_wardrobe.h"
 
 #include <windows.h>
@@ -1047,8 +1048,8 @@ TEST_CASE(lip_kiss_phase_weights_ease_in_hold_release_and_cancel_cleanly) {
     const auto lead = nax::sj::evaluate_kiss_phase(0.60f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
     REQUIRE(lead.eye_w > lead.kiss_w);
 
-    // Mid-hold reaches full lip-to-lip contact and closed eyes.
-    const auto hold = nax::sj::evaluate_kiss_phase(2.5f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
+    // Mid-hold (Beat 2) reaches full lip-to-lip contact and closed eyes.
+    const auto hold = nax::sj::evaluate_kiss_phase(2.0f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
     REQUIRE(!hold.finished);
     REQUIRE(hold.body_w > 0.99f);
     REQUIRE(hold.kiss_w > 0.99f);
@@ -1249,6 +1250,469 @@ TEST_CASE(lip_kiss_config_roundtrip_clamping_hub_controls_and_hotkey_slot) {
     REQUIRE(rt.kiss_duration_seconds == cfg.kiss_duration_seconds);
     REQUIRE(rt.kiss_head_tilt_degrees == cfg.kiss_head_tilt_degrees);
     REQUIRE(rt.hotkey_kiss == cfg.hotkey_kiss);
+}
+
+TEST_CASE(companion_mind_emotion_classification_and_personality_reactions) {
+    nax::sj::SpouseMindEngine eng;
+    const uint16_t fierce_idx = 401u;
+    const uint16_t nurturing_idx = 402u;
+
+    auto& st_f = eng.get_or_create(fierce_idx, nax::sj::WitchSchool::Power);
+    auto& st_n = eng.get_or_create(nurturing_idx, nax::sj::WitchSchool::Goodness);
+    REQUIRE(st_f.personality == nax::sj::SpousePersonality::Fierce);
+    REQUIRE(st_n.personality == nax::sj::SpousePersonality::Nurturing);
+
+    const float f_before = st_f.mood;
+    const float n_before = st_n.mood;
+    eng.record_event(fierce_idx, nax::sj::WitchSchool::Power, nax::sj::MindEvent::CombatModePassive, 1000u);
+    eng.record_event(nurturing_idx, nax::sj::WitchSchool::Goodness, nax::sj::MindEvent::CombatModePassive, 1000u);
+    REQUIRE((f_before - st_f.mood) > (n_before - st_n.mood));
+
+    eng.record_event(nurturing_idx, nax::sj::WitchSchool::Goodness, nax::sj::MindEvent::Kiss, 2000u);
+    eng.record_event(nurturing_idx, nax::sj::WitchSchool::Goodness, nax::sj::MindEvent::Kiss, 60000u);
+    // Very high mood + low social need allows warm spouses to express Playful, while moderate social need/warmth yields Affectionate.
+    st_n.social_need = 0.15f;
+    st_n.mood = 0.84f;
+    REQUIRE(nax::sj::classify_spouse_emotion(st_n) == nax::sj::SpouseEmotion::Playful);
+    st_n.mood = 0.72f;
+    st_n.social_need = 0.40f;
+    REQUIRE(nax::sj::classify_spouse_emotion(st_n) == nax::sj::SpouseEmotion::Affectionate);
+
+    st_f.mood = 0.42f;
+    for (int i = 0; i < 4; ++i) {
+        eng.record_event(fierce_idx, nax::sj::WitchSchool::Power, nax::sj::MindEvent::ShopVisit, 10000u + static_cast<uint64_t>(i) * 1000u);
+    }
+    REQUIRE(st_f.shop_visits_without_affection == 4u);
+    REQUIRE(nax::sj::classify_spouse_emotion(st_f) == nax::sj::SpouseEmotion::Grumpy);
+}
+
+TEST_CASE(companion_mind_expression_pose_stays_finite_and_bounded_across_all_emotions) {
+    nax::sj::SpouseMindState st{};
+    const std::pair<float, float> pairs[] = {
+        {0.50f, 0.55f},
+        {0.85f, 0.78f},
+        {0.50f, 0.85f},
+        {0.60f, 0.65f},
+        {0.70f, 0.30f},
+        {0.40f, 0.20f},
+    };
+    for (size_t i = 0; i < std::size(pairs); ++i) {
+        st.warmth = pairs[i].first;
+        st.mood = pairs[i].second;
+        st.tension = (i == 3 || i == 4) ? 0.75f : 0.05f;
+        const auto pose = nax::sj::compute_expression_pose(st, 12.5f, 1.8f, i == 3, 1.25f);
+        REQUIRE(std::isfinite(pose.smile) && pose.smile >= -1.0f && pose.smile <= 1.0f);
+        REQUIRE(std::isfinite(pose.brow_raise) && pose.brow_raise >= -1.0f && pose.brow_raise <= 1.0f);
+        REQUIRE(std::isfinite(pose.brow_worry) && pose.brow_worry >= 0.0f && pose.brow_worry <= 1.0f);
+        REQUIRE(std::isfinite(pose.eye_squint) && pose.eye_squint >= 0.0f && pose.eye_squint <= 1.0f);
+        REQUIRE(std::isfinite(pose.head_tilt_rad) && std::fabs(pose.head_tilt_rad) <= 0.25f);
+        REQUIRE(std::isfinite(pose.gaze_avert_rad) && std::fabs(pose.gaze_avert_rad) <= 0.30f);
+    }
+    const auto zero_pose = nax::sj::compute_expression_pose(st, 5.0f, 1.5f, false, 0.0f);
+    REQUIRE(zero_pose.smile == 0.0f && zero_pose.brow_raise == 0.0f && zero_pose.gaze_avert_rad == 0.0f);
+}
+
+TEST_CASE(companion_mind_utility_ai_prioritizes_protective_blessing_and_gates_affection) {
+    nax::sj::SpouseMindEngine eng;
+    const uint16_t cidx = 510u;
+    auto& st = eng.get_or_create(cidx, nax::sj::WitchSchool::Goodness);
+    st.warmth = 0.85f;
+    st.mood = 0.78f;
+
+    nax::sj::MindSensorInput in{};
+    in.now_ms = 50000u;
+    in.spouse_char_idx = cidx;
+    in.witch_school = nax::sj::WitchSchool::Goodness;
+    in.spouse_present = true;
+    in.is_following = true;
+    in.dist_to_player_m = 3.0f;
+    in.enemy_count = 3u;
+    in.player_hp_ratio = 0.25f;
+    in.spouse_hp_ratio = 0.90f;
+    const auto r1 = eng.tick(in);
+    REQUIRE(r1.state_valid);
+    REQUIRE(r1.reaction.triggered);
+    REQUIRE(r1.decision.kind == nax::sj::AutonomousDecisionKind::CastProtectiveBlessing);
+    // Uncommitted decision must not consume cooldown yet; committing locks out immediate re-fire.
+    const auto r1_retry = eng.tick(in);
+    REQUIRE(r1_retry.decision.kind == nax::sj::AutonomousDecisionKind::CastProtectiveBlessing);
+    eng.commit_decision(cidx, r1.decision.kind, in.now_ms);
+    const auto r1_cd = eng.tick(in);
+    REQUIRE(r1_cd.decision.kind == nax::sj::AutonomousDecisionKind::None);
+
+    in.now_ms = 200000u;
+    in.enemy_count = 0u;
+    in.player_hp_ratio = 0.95f;
+    in.dist_to_player_m = 1.6f;
+    st.warmth = 0.88f;
+    st.mood = 0.82f;
+    st.tension = 0.0f;
+    st.social_need = 0.70f;
+    const auto r2 = eng.tick(in);
+    REQUIRE(r2.decision.kind == nax::sj::AutonomousDecisionKind::InitiateAffection);
+    eng.commit_decision(cidx, r2.decision.kind, in.now_ms);
+
+    in.now_ms = 600000u;
+    st.mood = 0.20f;
+    const auto r3 = eng.tick(in);
+    REQUIRE(r3.decision.kind == nax::sj::AutonomousDecisionKind::None);
+}
+
+TEST_CASE(companion_mind_weather_and_nightfall_edge_triggers_respect_baseline) {
+    nax::sj::SpouseMindEngine eng;
+    const uint16_t cidx = 511u;
+
+    nax::sj::MindSensorInput in{};
+    in.now_ms = 10000u;
+    in.spouse_char_idx = cidx;
+    in.spouse_present = true;
+    in.dist_to_player_m = 2.5f;
+    in.weather_valid = true;
+    in.weather_mask = nax::sj::weather_flag::kSunny;
+    in.ingame_hour = 14;
+    in.enable_autonomy = false;
+    const auto base_res = eng.tick(in);
+    REQUIRE(!base_res.reaction.triggered);
+
+    in.now_ms = 20000u;
+    in.weather_mask = nax::sj::weather_flag::kRainy;
+    const auto rain_res = eng.tick(in);
+    REQUIRE(rain_res.reaction.triggered && rain_res.reaction.event == nax::sj::MindEvent::WeatherHarsh);
+
+    in.now_ms = 30000u;
+    in.ingame_hour = 22;
+    const auto night_res = eng.tick(in);
+    REQUIRE(night_res.reaction.triggered && night_res.reaction.event == nax::sj::MindEvent::Nightfall);
+}
+
+TEST_CASE(companion_mind_ini_persistence_and_mood_banter_fallback) {
+    nax::sj::SpouseMindEngine eng;
+    auto& st = eng.get_or_create(77u, nax::sj::WitchSchool::Wisdom);
+    st.warmth = 0.812f;
+    st.mood = 0.431f;
+    st.tension = 0.250f;
+    st.social_need = 0.550f;
+    st.battles_fought_together = 9u;
+    st.personality = nax::sj::SpousePersonality::Guarded;
+    st.personality_overridden = true;
+
+    const std::string saved = eng.serialize_ini_text();
+    nax::sj::SpouseMindEngine loaded;
+    REQUIRE(loaded.load_from_ini_text(saved));
+    const auto* st2 = loaded.find(77u);
+    REQUIRE(st2 != nullptr);
+    REQUIRE(std::fabs(st2->warmth - 0.812f) < 0.002f);
+    REQUIRE(std::fabs(st2->mood - 0.431f) < 0.002f);
+    REQUIRE(st2->battles_fought_together == 9u);
+    REQUIRE(st2->personality == nax::sj::SpousePersonality::Guarded && st2->personality_overridden);
+
+    nax::sj::BanterScheduler sched;
+    sched.set_pack(nax::sj::build_default_banter_pack());
+    const auto grumpy_sum = sched.pick_line(
+        nax::sj::BanterEvent::Summon, 77u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Grumpy, true);
+    REQUIRE(grumpy_sum.valid && grumpy_sum.used_mood_variant);
+    const auto calm_sum = sched.pick_line(
+        nax::sj::BanterEvent::Summon, 77u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Calm, true);
+    REQUIRE(calm_sum.valid && !calm_sum.used_mood_variant);
+    const auto combat_vic = sched.pick_line(
+        nax::sj::BanterEvent::CombatVictory, 77u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::FiredUp, true);
+    REQUIRE(combat_vic.valid && combat_vic.used_mood_variant);
+
+    // Higher-priority spouse section unsuffixed line must beat [Default] mood-suffixed line.
+    const std::string custom_ini =
+        "[CharIdx_77]\n"
+        "Summon=Custom spouse summon line.\n"
+        "[Default]\n"
+        "Summon.Grumpy=Generic grumpy default line.\n";
+    sched.set_pack(nax::sj::parse_banter_ini(custom_ini));
+    const auto custom_pick = sched.pick_line(
+        nax::sj::BanterEvent::Summon, 77u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Grumpy, true);
+    REQUIRE(custom_pick.valid && !custom_pick.used_mood_variant && custom_pick.text == "Custom spouse summon line.");
+}
+
+TEST_CASE(companion_mind_config_roundtrip_clamping_and_hub_controls) {
+    const std::string ini =
+        "[Mind]\n"
+        "EnableCompanionMind=0\n"
+        "EnableMindExpressions=0\n"
+        "EnableMindReactions=0\n"
+        "EnableMindAutonomy=0\n"
+        "MindAllowAutonomousCombat=0\n"
+        "MindAllowAutonomousAffection=0\n"
+        "MindAutonomyCooldownSeconds=999\n"
+        "MindExpressionIntensityPercent=250\n";
+    auto cfg = nax::sj::parse_config_text(ini);
+    REQUIRE(!cfg.enable_companion_mind);
+    REQUIRE(!cfg.enable_mind_expressions);
+    REQUIRE(!cfg.enable_mind_reactions);
+    REQUIRE(!cfg.enable_mind_autonomy);
+    REQUIRE(!cfg.mind_allow_autonomous_combat);
+    REQUIRE(!cfg.mind_allow_autonomous_affection);
+    REQUIRE(cfg.mind_autonomy_cooldown_seconds == 300u);
+    REQUIRE(cfg.mind_expression_intensity_percent == 150u);
+
+    for (int tid = 25; tid <= 30; ++tid) {
+        REQUIRE(nax::sj::apply_hub_toggle_field(cfg, tid));
+    }
+    REQUIRE(cfg.enable_companion_mind && cfg.enable_mind_expressions && cfg.enable_mind_reactions);
+    REQUIRE(cfg.enable_mind_autonomy && cfg.mind_allow_autonomous_combat && cfg.mind_allow_autonomous_affection);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 7, -1) && cfg.mind_autonomy_cooldown_seconds == 295u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 8, -1) && cfg.mind_expression_intensity_percent == 140u);
+
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.enable_companion_mind == cfg.enable_companion_mind);
+    REQUIRE(rt.enable_mind_expressions == cfg.enable_mind_expressions);
+    REQUIRE(rt.enable_mind_autonomy == cfg.enable_mind_autonomy);
+    REQUIRE(rt.mind_autonomy_cooldown_seconds == cfg.mind_autonomy_cooldown_seconds);
+    REQUIRE(rt.mind_expression_intensity_percent == cfg.mind_expression_intensity_percent);
+}
+
+TEST_CASE(living_kiss_five_beat_choreography_breath_pause_tilt_flip_and_caress_stay_bounded) {
+    // Beat 2 (first passionate kiss): positive complementary tilt, active jaw/lip rhythm, caress & finger curl.
+    const auto b2 = nax::sj::evaluate_kiss_phase(2.50f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride);
+    REQUIRE(!b2.finished && b2.kiss_w > 0.99f && b2.body_w > 0.99f);
+    REQUIRE(b2.tilt_scale > 1.05f && b2.tilt_scale < 1.50f);
+    REQUIRE(b2.jaw_open > 0.10f && b2.jaw_open <= 0.95f);
+    REQUIRE(b2.finger_curl > 0.65f && b2.embrace_deepen > 0.35f);
+
+    // Beat 3 (intimate breath micro-part at u = 0.525, t = 3.76s): faces separate cleanly by ~2cm as tilt crosses 0.
+    const auto b3 = nax::sj::evaluate_kiss_phase(3.76f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride);
+    REQUIRE(!b3.finished && b3.kiss_w > 0.99f);
+    REQUIRE(b3.lip_gap_m > 0.014f && b3.lip_gap_m < 0.030f);
+    REQUIRE(std::fabs(b3.tilt_scale) < 0.30f);
+    REQUIRE(b3.breath_m > 0.005f && b3.smile_w > 0.40f);
+
+    // Beat 4 (second deeper kiss on opposite head tilt): negative tilt_scale, tighter pelvis pull, deeper embrace.
+    const auto b4 = nax::sj::evaluate_kiss_phase(5.20f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride);
+    REQUIRE(!b4.finished && b4.kiss_w > 0.99f);
+    REQUIRE(b4.tilt_scale < -1.10f && b4.tilt_scale > -1.60f);
+    REQUIRE(b4.pelvis_pull_m < -0.010f);
+    REQUIRE(b4.embrace_deepen > 0.80f);
+
+    // Short 3.5s kiss disables the Beat 3 tilt flip cleanly so it never rushes through 0.
+    const auto short_mid = nax::sj::evaluate_kiss_phase(1.90f, 3.5f, nax::sj::KissSequenceMode::DirectEmbrace);
+    REQUIRE(!short_mid.finished && short_mid.tilt_scale > 0.80f && short_mid.lip_gap_m < 0.005f);
+
+    // Non-finite duration or tilt angle must never produce NaN outputs.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const auto nan_dur = nax::sj::evaluate_kiss_phase(1.0f, qnan, nax::sj::KissSequenceMode::DirectEmbrace);
+    REQUIRE(nan_dur.finished && std::isfinite(nan_dur.kiss_w) && std::isfinite(nan_dur.tilt_scale));
+
+    // Verify opposite-side tilt preserves finite orthonormal face basis and spouse hands rise with embrace_deepen.
+    nax::sj::KissActorTelemetry p_tel{}, s_tel{};
+    p_tel.valid = true;
+    p_tel.pelvis_world = {0.0f, 1.00f, 0.0f};
+    p_tel.chest_world = {0.0f, 1.35f, 0.0f};
+    p_tel.head_world = {0.0f, 1.68f, 0.0f};
+    p_tel.lip_world = {0.0f, 1.66f, -0.14f};
+    s_tel.valid = true;
+    s_tel.pelvis_world = {0.0f, 0.96f, -0.50f};
+    s_tel.chest_world = {0.0f, 1.30f, -0.50f};
+    s_tel.head_world = {0.0f, 1.60f, -0.50f};
+    s_tel.lip_world = {0.0f, 1.58f, -0.36f};
+    const auto anc = nax::sj::compute_kiss_anchor(p_tel, s_tel, 13.0f);
+    nax::sj::Vec3 pf{}, pu{}, sf{}, su{};
+    nax::sj::compute_kiss_face_basis(anc, true, p_tel.head_world, b4.sway_rad, pf, pu, b4.tilt_scale, b4.head_nod_rad);
+    nax::sj::compute_kiss_face_basis(anc, false, s_tel.head_world, b4.sway_rad, sf, su, b4.tilt_scale, b4.head_nod_rad);
+    REQUIRE(nax::sj::is_finite_vec3(pf) && nax::sj::is_finite_vec3(pu));
+    REQUIRE(nax::sj::is_finite_vec3(sf) && nax::sj::is_finite_vec3(su));
+    REQUIRE(pu.x * su.x < -0.02f); // opposite world-X lean when both tilt toward own left shoulder
+
+    nax::sj::Vec3 sl0{}, sr0{}, slp0{}, srp0{}, sl1{}, sr1{}, slp1{}, srp1{};
+    nax::sj::compute_embrace_hand_targets(anc, false, p_tel, sl0, sr0, slp0, srp0, 0.0f, 0.0f);
+    nax::sj::compute_embrace_hand_targets(anc, false, p_tel, sl1, sr1, slp1, srp1, 1.0f, 0.5f);
+    REQUIRE(sl1.y > sl0.y + 0.03f && sr1.y > sr0.y + 0.02f);
+}
+
+TEST_CASE(voice_player_pcm16_wav_parser_envelope_hash_and_priority_lookup) {
+    // Reject truncated and non-RIFF buffers cleanly.
+    const uint8_t junk[16] = {'N', 'O', 'P', 'E'};
+    REQUIRE(!nax::sj::parse_pcm16_wav_bytes(junk, sizeof(junk)).valid);
+
+    // Build a valid 24kHz mono PCM16 WAV with an extra JUNK chunk: 300ms loud tone + 300ms silence.
+    constexpr uint32_t kSr = 24000u;
+    constexpr uint32_t kFrames = kSr * 6u / 10u; // 600ms
+    constexpr uint32_t kDataBytes = kFrames * 2u;
+    constexpr uint32_t kJunkBytes = 8u;
+    std::vector<uint8_t> wav;
+    auto push_bytes = [&](const void* p, size_t n) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p);
+        wav.insert(wav.end(), b, b + n);
+    };
+    auto push_u16 = [&](uint16_t v) { push_bytes(&v, 2); };
+    auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4); };
+
+    push_bytes("RIFF", 4);
+    push_u32(4u + 24u + (8u + kJunkBytes) + (8u + kDataBytes));
+    push_bytes("WAVE", 4);
+    push_bytes("fmt ", 4);
+    push_u32(16u);
+    push_u16(1u);            // PCM
+    push_u16(1u);            // Mono
+    push_u32(kSr);           // Sample rate
+    push_u32(kSr * 2u);      // Byte rate
+    push_u16(2u);            // Block align
+    push_u16(16u);           // Bits per sample
+    push_bytes("JUNK", 4);
+    push_u32(kJunkBytes);
+    const uint8_t zeros[kJunkBytes]{};
+    push_bytes(zeros, kJunkBytes);
+    push_bytes("data", 4);
+    push_u32(kDataBytes);
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        const float amp = (i < kFrames / 2u) ? (18000.0f * std::sin(static_cast<float>(i) * 0.08f)) : 0.0f;
+        const int16_t s = static_cast<int16_t>(amp);
+        push_bytes(&s, 2);
+    }
+
+    const auto parsed = nax::sj::parse_pcm16_wav_bytes(wav.data(), wav.size());
+    REQUIRE(parsed.valid);
+    REQUIRE(parsed.channels == 1u && parsed.sample_rate == kSr && parsed.bits_per_sample == 16u);
+    REQUIRE(parsed.duration_ms >= 595u && parsed.duration_ms <= 605u);
+    REQUIRE(parsed.lip_envelope_50hz.size() >= 28u);
+    REQUIRE(parsed.lip_envelope_50hz[6] > 140u);   // Active speech during first 300ms
+    REQUIRE(parsed.lip_envelope_50hz.back() < 20u); // Silent tail during last 300ms
+
+    // Hash normalization: trimming and case folding match identically.
+    const uint32_t h1 = nax::sj::hash_banter_line_text("Smooth as ever. Save the rest for tonight.");
+    const uint32_t h2 = nax::sj::hash_banter_line_text("  smooth as ever. save the rest for tonight.  ");
+    REQUIRE(h1 == h2 && h1 != 0u);
+
+    // Priority path resolution under a unique temp folder (exact paths cleaned up after test).
+    wchar_t temp_dir[MAX_PATH]{};
+    REQUIRE(GetTempPathW(MAX_PATH, temp_dir) > 0u);
+    const std::wstring base = std::wstring(temp_dir) + L"nax_sj_voice_test_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring d_def = base + L"\\Default";
+    const std::wstring d_wit = base + L"\\Witch";
+    const std::wstring d_chr = base + L"\\Character_Elowen";
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(d_def.c_str(), nullptr);
+    CreateDirectoryW(d_wit.c_str(), nullptr);
+    CreateDirectoryW(d_chr.c_str(), nullptr);
+
+    auto touch_file = [](const std::wstring& p) {
+        std::ofstream f(p.c_str(), std::ios::binary | std::ios::trunc);
+        f.write("RIFF", 4);
+    };
+    const std::wstring f_def = d_def + L"\\AffectionKiss_01.wav";
+    const std::wstring f_wit = d_wit + L"\\AffectionKiss_01.wav";
+    wchar_t hbuf[64]{};
+    swprintf_s(hbuf, L"\\AffectionKiss_%08X.wav", h1);
+    const std::wstring f_chr = d_chr + hbuf;
+    touch_file(f_def);
+    touch_file(f_wit);
+    touch_file(f_chr);
+
+    const std::wstring p_chr = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::AffectionKiss, 0, "Smooth as ever. Save the rest for tonight.", 3096, "NHW_Unique_Wisdom_Witch_Store", true);
+    const std::wstring p_wit = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::AffectionKiss, 0, "Another line.", 3096, "NHW_Unique_Wisdom_Witch_Store", true);
+    const std::wstring p_def = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::AffectionKiss, 0, "Another line.", 999, "Merchant", false);
+    // Mood variant must never match an unrelated unsuffixed base slot file (AffectionKiss_01.wav).
+    const std::wstring p_mood_miss = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::AffectionKiss, 0, "Unvoiced mood line.", 3096, "NHW_Unique_Wisdom_Witch_Store", true, true, "Affectionate");
+    REQUIRE(p_chr == f_chr);
+    REQUIRE(p_wit == f_wit);
+    REQUIRE(p_def == f_def);
+    REQUIRE(p_mood_miss.empty());
+
+    DeleteFileW(f_chr.c_str());
+    DeleteFileW(f_wit.c_str());
+    DeleteFileW(f_def.c_str());
+    RemoveDirectoryW(d_chr.c_str());
+    RemoveDirectoryW(d_wit.c_str());
+    RemoveDirectoryW(d_def.c_str());
+    RemoveDirectoryW(base.c_str());
+}
+
+TEST_CASE(custom_voice_pack_config_roundtrip_clamping_and_hub_controls) {
+    auto def = nax::sj::default_config();
+    REQUIRE(def.enable_custom_voice_packs);
+    REQUIRE(def.custom_voice_volume_percent == 90u);
+
+    const std::string ini =
+        "[Banter]\n"
+        "EnableCustomVoicePacks=0\n"
+        "CustomVoiceVolumePercent=250\n";
+    auto cfg = nax::sj::parse_config_text(ini);
+    REQUIRE(!cfg.enable_custom_voice_packs);
+    REQUIRE(cfg.custom_voice_volume_percent == 100u);
+
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 24));
+    REQUIRE(cfg.enable_custom_voice_packs);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 6, -1));
+    REQUIRE(cfg.custom_voice_volume_percent == 90u);
+
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.enable_custom_voice_packs == cfg.enable_custom_voice_packs);
+    REQUIRE(rt.custom_voice_volume_percent == cfg.custom_voice_volume_percent);
+}
+
+TEST_CASE(cutscene_suppression_ui_mode_and_post_cutscene_grace_window_rules) {
+    // Non-gameplay loading/menu/logout GameStates (0..3, 5) must suppress spouse chatter.
+    for (uint8_t m = 0u; m <= 3u; ++m) {
+        REQUIRE(nax::sj::is_cutscene_suppressing_ui_mode(m));
+    }
+    REQUIRE(nax::sj::is_cutscene_suppressing_ui_mode(5u));
+    // Active in-game play (4 = ingame-global), temp (6), and unknown (0xFF) must never suppress.
+    REQUIRE(!nax::sj::is_cutscene_suppressing_ui_mode(4u));
+    REQUIRE(!nax::sj::is_cutscene_suppressing_ui_mode(6u));
+    REQUIRE(!nax::sj::is_cutscene_suppressing_ui_mode(0xFFu));
+
+    // Active cutscene always suppresses regardless of grace duration.
+    REQUIRE(nax::sj::is_cutscene_suppressed_window(true, 10000u, 0u, 0u));
+    REQUIRE(nax::sj::is_cutscene_suppressed_window(true, 10000u, 0u, 2500u));
+
+    // Post-cutscene settle grace holds suppression for 2500ms after end, then resumes cleanly.
+    REQUIRE(nax::sj::is_cutscene_suppressed_window(false, 11000u, 10000u, 2500u));
+    REQUIRE(nax::sj::is_cutscene_suppressed_window(false, 12499u, 10000u, 2500u));
+    REQUIRE(!nax::sj::is_cutscene_suppressed_window(false, 12500u, 10000u, 2500u));
+    REQUIRE(!nax::sj::is_cutscene_suppressed_window(false, 11000u, 10000u, 0u));
+    REQUIRE(!nax::sj::is_cutscene_suppressed_window(false, 5000u, 10000u, 2500u));
+    REQUIRE(!nax::sj::is_cutscene_suppressed_window(false, 1000u, 0u, 2500u));
+}
+
+TEST_CASE(banter_pack_default_fallback_merge_preserves_custom_lines_and_fills_missing_events) {
+    const std::string legacy_ini =
+        "[Default]\n"
+        "Summon=My custom default summon line.\n"
+        "[Witch]\n"
+        "IdleFollow=My custom witch travel line.\n"
+        "[Character_Elowen]\n"
+        "CombatStart=My custom Elowen battle cry.\n";
+
+    auto pack = nax::sj::parse_banter_ini(legacy_ini);
+    nax::sj::merge_missing_default_banter_lines(pack);
+
+    nax::sj::BanterScheduler sched;
+    sched.set_pack(std::move(pack));
+
+    // Existing customized lines must remain untouched and never be overwritten by defaults.
+    const auto def_sum = sched.pick_line(
+        nax::sj::BanterEvent::Summon, 999u, "Other", false, true, 0u, nax::sj::SpouseEmotion::Calm, false);
+    REQUIRE(def_sum.valid && def_sum.text == "My custom default summon line.");
+
+    const auto witch_idle = sched.pick_line(
+        nax::sj::BanterEvent::IdleFollow, 999u, "Other", true, true, 0u, nax::sj::SpouseEmotion::Calm, false);
+    REQUIRE(witch_idle.valid && witch_idle.text == "My custom witch travel line.");
+
+    const auto elowen_combat = sched.pick_line(
+        nax::sj::BanterEvent::CombatStart, 3096u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Calm, true);
+    REQUIRE(elowen_combat.valid && elowen_combat.text == "My custom Elowen battle cry.");
+
+    // Missing Companion Mind events and mood variants must be populated from built-in defaults.
+    const auto witch_low_hp = sched.pick_line(
+        nax::sj::BanterEvent::PlayerLowHp, 3096u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Worried, true);
+    REQUIRE(witch_low_hp.valid && !witch_low_hp.text.empty());
+
+    const auto witch_weather = sched.pick_line(
+        nax::sj::BanterEvent::WeatherHarsh, 3096u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Calm, true);
+    REQUIRE(witch_weather.valid && !witch_weather.text.empty());
+
+    const auto witch_grumpy_sum = sched.pick_line(
+        nax::sj::BanterEvent::Summon, 3096u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Grumpy, true);
+    REQUIRE(witch_grumpy_sum.valid && witch_grumpy_sum.used_mood_variant);
 }
 
 } // namespace

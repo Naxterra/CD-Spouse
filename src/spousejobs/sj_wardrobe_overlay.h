@@ -2,6 +2,7 @@
 
 #include "sj_config.h"
 #include "sj_icon_loader.h"
+#include "sj_mind.h"
 #include "sj_wardrobe.h"
 
 #include <atomic>
@@ -50,6 +51,14 @@ struct WardrobeUiSnapshot {
     bool spouse_has_shop = false;
     bool spouse_is_witch = false;
     bool kiss_active = false;
+    bool mind_valid = false;
+    SpouseEmotion mind_emotion = SpouseEmotion::Calm;
+    SpousePersonality mind_personality = SpousePersonality::Balanced;
+    float mind_warmth = 0.58f;
+    float mind_mood = 0.62f;
+    float mind_tension = 0.0f;
+    uint32_t mind_battles_together = 0;
+    std::string mind_last_decision;
     uint16_t spouse_char_idx = kInvalidIndex16;
     uint32_t spouse_actor_key = 0;
     NpcGender spouse_gender = NpcGender::Female;

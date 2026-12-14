@@ -27,7 +27,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
-constexpr int kSettingsItemCount = 30;
+constexpr int kSettingsItemCount = 40;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -1314,6 +1314,45 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
     const float x1 = static_cast<float>(kWinW) - kPad;
     float y = body_top + 6.0f;
 
+    // Companion Mind live emotional readout strip (shown when spouse is nearby and Mind is enabled).
+    if (snap.has_live_spouse && snap.config.enable_companion_mind && snap.mind_valid) {
+        const float mh = 44.0f;
+        const D2D1_RECT_F mrc = D2D1::RectF(x0, y, x1, y + mh);
+        draw_rrect(rt, br, mrc, 8.0f, kColPanel, kColBorder, 1.0f);
+
+        D2D1_COLOR_F emo_col = kColGoldBright;
+        if (snap.mind_emotion == SpouseEmotion::Affectionate || snap.mind_emotion == SpouseEmotion::Playful) {
+            emo_col = kColGreen;
+        } else if (snap.mind_emotion == SpouseEmotion::Worried || snap.mind_emotion == SpouseEmotion::Grumpy) {
+            emo_col = kColCrimson;
+        }
+
+        const std::wstring emo_w = utf8_to_wide(spouse_emotion_name(snap.mind_emotion));
+        const std::wstring pers_w = utf8_to_wide(spouse_personality_name(snap.mind_personality));
+        const D2D1_RECT_F pill = D2D1::RectF(mrc.left + 10.0f, mrc.top + 9.0f, mrc.left + 112.0f, mrc.bottom - 9.0f);
+        draw_rrect(rt, br, pill, 12.0f, kColCard, emo_col, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, pill, emo_w, emo_col, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        wchar_t stats_buf[160]{};
+        swprintf_s(
+            stats_buf,
+            L"%ls  |  Warmth %d%%  Mood %d%%  Tension %d%%  Battles %u",
+            pers_w.c_str(),
+            static_cast<int>(std::round(snap.mind_warmth * 100.0f)),
+            static_cast<int>(std::round(snap.mind_mood * 100.0f)),
+            static_cast<int>(std::round(snap.mind_tension * 100.0f)),
+            snap.mind_battles_together);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(pill.right + 10.0f, mrc.top + 4.0f, mrc.right - 12.0f, mrc.top + 23.0f),
+            stats_buf, kColText);
+
+        std::wstring sub_line = snap.mind_last_decision.empty()
+            ? (snap.config.enable_mind_autonomy ? L"Autonomous mind active" : L"Reactive mind active (autonomy paused)")
+            : (L"Last choice: " + utf8_to_wide(snap.mind_last_decision));
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(pill.right + 10.0f, mrc.top + 23.0f, mrc.right - 12.0f, mrc.bottom - 4.0f),
+            sub_line, kColMuted);
+        y += mh + 6.0f;
+    }
+
     // Crimson Desert diegetic vertical action stack (spacious, clean, zero toggle clutter).
     const bool is_passive = (snap.config.spouse_combat_mode == SpouseCombatMode::Passive);
     struct CompanionActionRow {
@@ -1459,8 +1498,9 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             L"Wardrobe  >", kColGoldBright,
             HitRect::Kind::NavTab, static_cast<int>(HubTab::Wardrobe), false},
     };
+    const float tail_row_h = (snap.has_live_spouse && snap.config.enable_companion_mind && snap.mind_valid) ? 45.0f : 48.0f;
     for (int i = 0; i < 5; ++i) {
-        draw_standard_row(tail_rows[i], 48.0f);
+        draw_standard_row(tail_rows[i], tail_row_h);
     }
 
     // Bottom utility strip (Equip Weapon + Save Diagnostic Log).
@@ -1789,6 +1829,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0, L""},
         {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0, L""},
         {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0, L""},
+        {false, 24, L"Custom Voiced Banter Packs (.wav)", c.enable_custom_voice_packs, 0, L""},
         {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0, L""},
         {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L""},
         {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L""},
@@ -1798,9 +1839,18 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L""},
         {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0, L""},
         {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0, L""},
+        {false, 25, L"Companion Mind (Emotions & Memory)", c.enable_companion_mind, 0, L""},
+        {false, 26, L"Continuous Procedural Facial Expressions", c.enable_mind_expressions, 0, L""},
+        {false, 27, L"World, Combat, HP & Weather Reactions", c.enable_mind_reactions, 0, L""},
+        {false, 28, L"Autonomous Utility AI Decisions", c.enable_mind_autonomy, 0, L""},
+        {false, 29, L"Autonomous Combat & Blessing Choices", c.mind_allow_autonomous_combat, 0, L""},
+        {false, 30, L"Autonomous Spontaneous Affection", c.mind_allow_autonomous_affection, 0, L""},
         {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0, L""},
         {true,  4,  L"Direct Kiss Duration", false, c.kiss_duration_seconds, L"s"},
         {true,  5,  L"Kiss Head Tilt Angle", false, c.kiss_head_tilt_degrees, L"\x00B0"},
+        {true,  6,  L"Custom Voice Volume", false, c.custom_voice_volume_percent, L"%"},
+        {true,  7,  L"Autonomy Decision Cooldown", false, c.mind_autonomy_cooldown_seconds, L"s"},
+        {true,  8,  L"Facial Expression Strength", false, c.mind_expression_intensity_percent, L"%"},
         {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds, L"s"},
         {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds, L"s"},
         {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds, L"s"},
@@ -2093,7 +2143,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.10.8", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.0.0", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

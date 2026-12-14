@@ -488,6 +488,49 @@ def run_all(exe_path: str) -> int:
         pm_off = struct.unpack_from("<I", code, o_pm + 10)[0]
         assert 0x100 <= pm_off <= 0x1000, f"Unexpected scene_pose_mod_mgr_offset: 0x{pm_off:X}"
 
+    def test_companion_mind_hp_weather_and_time_aobs_resolve_uniquely():
+        o_hp_setup = find_unique(
+            code, cva,
+            "48 8B 82 28 08 00 00 48 8B 50 68 48 8B 42 20 4C 8B 70 18 41 BF FB 01 00 00 65 48 8B 04 25 58 00 00 00 48 8B 30 "
+            "48 8B 3D ?? ?? ?? ?? 45 33 E4 45 38 24 37 49 0F 45 FC E8 ?? ?? ?? ?? 48 03 F8 "
+            "48 8B 05 ?? ?? ?? ?? 45 38 24 37 48 0F 45 05 ?? ?? ?? ?? 48 8B 00 48 8B 48 08 48 8B 59 10 0F B7 9B 80 00 00 00"
+        )
+        assert_in_module(rip_rel(code, cva, o_hp_setup + 0x25, 3, 7), "g_time_offset")
+        assert_in_code(rip_rel(code, cva, o_hp_setup + 0x37, 1, 5), "fn_get_tick_time")
+        assert_in_module(rip_rel(code, cva, o_hp_setup + 0x3F, 3, 7), "g_stat_config")
+
+        o_hp_calls = find_unique(
+            code, cva,
+            "4C 8B CF 44 0F B7 C3 48 8D 54 24 68 49 8B CE E8 ?? ?? ?? ?? 90 48 8B 4C 24 60 48 8B 01 B2 01 FF 50 20 "
+            "48 8B 05 ?? ?? ?? ?? 45 38 24 37 48 0F 45 05 ?? ?? ?? ?? 48 8B 00 48 8B 48 08 48 8B 59 10 0F B7 9B 80 00 00 00 "
+            "49 8B 06 4C 8B 40 08 49 8D 50 08 4D 85 C0 49 0F 44 D4 48 8B 12 48 8D 4C 24 60 E8 ?? ?? ?? ?? 90 "
+            "44 0F B7 C3 48 8D 54 24 78 49 8B CE E8 ?? ?? ?? ??"
+        )
+        assert_in_code(rip_rel(code, cva, o_hp_calls + 0x0F, 1, 5), "fn_get_current_stat")
+        assert_in_code(rip_rel(code, cva, o_hp_calls + 0x73, 1, 5), "fn_get_max_stat")
+
+        o_weather = find_unique(
+            code, cva,
+            "48 8B 9A 28 08 00 00 48 8D 54 24 28 48 8B CB E8 ?? ?? ?? ?? 90 80 7C 24 38 00 75 04 B3 02 EB 31 "
+            "C7 84 24 88 00 00 00 00 00 00 00 4C 8D 44 24 78 48 8D 94 24 88 00 00 00 48 8B CB E8 ?? ?? ?? ?? "
+            "0F B6 4F 18 8B 84 24 88 00 00 00 0F A3 C8 0F 93 C3"
+        )
+        assert_in_code(rip_rel(code, cva, o_weather + 0x3B, 1, 5), "fn_get_actor_weather")
+
+        o_time = find_unique(
+            code, cva,
+            "48 8B 41 68 48 8B FA 48 8D 54 24 20 48 8B 98 40 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 09 E8 ?? ?? ?? ??"
+        )
+        assert_in_module(rip_rel(code, cva, o_time + 19, 3, 7), "g_client_time_holder")
+        assert_in_code(rip_rel(code, cva, o_time + 36, 1, 5), "fn_get_ingame_time")
+
+    def test_cutscene_and_quest_dialog_detection_aobs_resolve_uniquely():
+        o_uimode = find_unique(
+            code, cva,
+            "80 79 30 04 0F 85 ?? ?? ?? ?? 40 80 FE 05 0F 85 ?? ?? ?? ?? 41 BF 0E 02 00 00 44 38 71 37"
+        )
+        assert code[o_uimode + 2] == 0x30, f"Unexpected GameState current offset: 0x{code[o_uimode + 2]:X}"
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -544,6 +587,8 @@ def run_all(exe_path: str) -> int:
     check("spouse_wardrobe_part_prefab_aobs_resolve_uniquely", test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely)
     check("native_store_ui_opener_and_loading_state_aobs_resolve_uniquely", test_native_store_ui_opener_and_loading_state_aobs_resolve_uniquely)
     check("real_lip_kiss_pose_modifier_aobs_resolve_uniquely", test_real_lip_kiss_pose_modifier_aobs_resolve_uniquely)
+    check("companion_mind_hp_weather_and_time_aobs_resolve_uniquely", test_companion_mind_hp_weather_and_time_aobs_resolve_uniquely)
+    check("cutscene_and_quest_dialog_detection_aobs_resolve_uniquely", test_cutscene_and_quest_dialog_detection_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

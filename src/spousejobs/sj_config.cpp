@@ -141,6 +141,9 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     } else if (cfg.banter_cooldown_seconds > 600u) {
         cfg.banter_cooldown_seconds = 600u;
     }
+    if (cfg.custom_voice_volume_percent > 100u) {
+        cfg.custom_voice_volume_percent = 100u;
+    }
     if (cfg.idle_banter_interval_seconds < 15u) {
         cfg.idle_banter_interval_seconds = 15u;
     } else if (cfg.idle_banter_interval_seconds > 1800u) {
@@ -183,6 +186,14 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     }
     if (cfg.kiss_head_tilt_degrees > 25u) {
         cfg.kiss_head_tilt_degrees = 25u;
+    }
+    if (cfg.mind_autonomy_cooldown_seconds < 5u) {
+        cfg.mind_autonomy_cooldown_seconds = 5u;
+    } else if (cfg.mind_autonomy_cooldown_seconds > 300u) {
+        cfg.mind_autonomy_cooldown_seconds = 300u;
+    }
+    if (cfg.mind_expression_intensity_percent > 150u) {
+        cfg.mind_expression_intensity_percent = 150u;
     }
     // Keep ToggleMenu always safely bindable so the user can never lock themselves out of the in-game Hub.
     constexpr uint32_t kDefaultMenuHotkey = nax::hk::make_chord(VK_F2, nax::hk::kModCtrl);
@@ -249,6 +260,13 @@ bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
         case 21: cfg.witch_magic_blessing_player = !cfg.witch_magic_blessing_player; break;
         case 22: cfg.enable_real_lip_kiss = !cfg.enable_real_lip_kiss; break;
         case 23: cfg.relabel_cheek_kiss_prompt = !cfg.relabel_cheek_kiss_prompt; break;
+        case 24: cfg.enable_custom_voice_packs = !cfg.enable_custom_voice_packs; break;
+        case 25: cfg.enable_companion_mind = !cfg.enable_companion_mind; break;
+        case 26: cfg.enable_mind_expressions = !cfg.enable_mind_expressions; break;
+        case 27: cfg.enable_mind_reactions = !cfg.enable_mind_reactions; break;
+        case 28: cfg.enable_mind_autonomy = !cfg.enable_mind_autonomy; break;
+        case 29: cfg.mind_allow_autonomous_combat = !cfg.mind_allow_autonomous_combat; break;
+        case 30: cfg.mind_allow_autonomous_affection = !cfg.mind_allow_autonomous_affection; break;
         default: return false;
     }
     cfg = clamp_config(cfg);
@@ -282,6 +300,15 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
             break;
         case 5:
             cfg.kiss_head_tilt_degrees = adjust_u32(cfg.kiss_head_tilt_degrees, sign * 2, 0u, 25u);
+            break;
+        case 6:
+            cfg.custom_voice_volume_percent = adjust_u32(cfg.custom_voice_volume_percent, sign * 10, 0u, 100u);
+            break;
+        case 7:
+            cfg.mind_autonomy_cooldown_seconds = adjust_u32(cfg.mind_autonomy_cooldown_seconds, sign * 5, 5u, 300u);
+            break;
+        case 8:
+            cfg.mind_expression_intensity_percent = adjust_u32(cfg.mind_expression_intensity_percent, sign * 10, 0u, 150u);
             break;
         default:
             return false;
@@ -391,6 +418,8 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             if (key == "enablebanter") cfg.enable_banter = parse_bool(val, cfg.enable_banter);
             else if (key == "enablenativevoicebarks") cfg.enable_native_voice_barks = parse_bool(val, cfg.enable_native_voice_barks);
             else if (key == "enablecustombanter") cfg.enable_custom_banter = parse_bool(val, cfg.enable_custom_banter);
+            else if (key == "enablecustomvoicepacks") cfg.enable_custom_voice_packs = parse_bool(val, cfg.enable_custom_voice_packs);
+            else if (key == "customvoicevolumepercent") cfg.custom_voice_volume_percent = parse_u32(val, cfg.custom_voice_volume_percent);
             else if (key == "bantercooldownseconds") cfg.banter_cooldown_seconds = parse_u32(val, cfg.banter_cooldown_seconds);
             else if (key == "idlebanterintervalseconds") cfg.idle_banter_interval_seconds = parse_u32(val, cfg.idle_banter_interval_seconds);
             else if (key == "bantersubtitledurationseconds") cfg.banter_subtitle_duration_seconds = parse_u32(val, cfg.banter_subtitle_duration_seconds);
@@ -422,6 +451,15 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
         } else if (section == "wardrobe" || section == "outfit" || section == "outfits") {
             if (key == "enablespousewardrobe") cfg.enable_spouse_wardrobe = parse_bool(val, cfg.enable_spouse_wardrobe);
             else if (key == "autoapplysavedoutfit") cfg.auto_apply_saved_outfit = parse_bool(val, cfg.auto_apply_saved_outfit);
+        } else if (section == "mind" || section == "emotions" || section == "autonomy") {
+            if (key == "enablecompanionmind") cfg.enable_companion_mind = parse_bool(val, cfg.enable_companion_mind);
+            else if (key == "enablemindexpressions") cfg.enable_mind_expressions = parse_bool(val, cfg.enable_mind_expressions);
+            else if (key == "enablemindreactions") cfg.enable_mind_reactions = parse_bool(val, cfg.enable_mind_reactions);
+            else if (key == "enablemindautonomy") cfg.enable_mind_autonomy = parse_bool(val, cfg.enable_mind_autonomy);
+            else if (key == "mindallowautonomouscombat") cfg.mind_allow_autonomous_combat = parse_bool(val, cfg.mind_allow_autonomous_combat);
+            else if (key == "mindallowautonomousaffection") cfg.mind_allow_autonomous_affection = parse_bool(val, cfg.mind_allow_autonomous_affection);
+            else if (key == "mindautonomycooldownseconds") cfg.mind_autonomy_cooldown_seconds = parse_u32(val, cfg.mind_autonomy_cooldown_seconds);
+            else if (key == "mindexpressionintensitypercent") cfg.mind_expression_intensity_percent = parse_u32(val, cfg.mind_expression_intensity_percent);
         } else if (section == "hotkeys") {
             if (key == "togglemenu" || key == "openmenu" || key == "hotkeymenu") cfg.hotkey_menu = parse_hotkey_value(val, cfg.hotkey_menu);
             else if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
@@ -483,6 +521,10 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableNativeVoiceBarks=" << (cfg.enable_native_voice_barks ? 1 : 0) << "\n";
     out << "; Display customizable Panam-style situational banter lines from NaxSpouseBanter.ini in a dark click-through subtitle bar.\n";
     out << "EnableCustomBanter=" << (cfg.enable_custom_banter ? 1 : 0) << "\n";
+    out << "; Play optional local .wav voice clips from NaxSpouseVoices\\ alongside custom banter lines with real-time lip-sync.\n";
+    out << "EnableCustomVoicePacks=" << (cfg.enable_custom_voice_packs ? 1 : 0) << "\n";
+    out << "; Playback volume percentage for custom banter .wav voice packs (0-100).\n";
+    out << "CustomVoiceVolumePercent=" << cfg.custom_voice_volume_percent << "\n";
     out << "BanterCooldownSeconds=" << cfg.banter_cooldown_seconds << "\n";
     out << "IdleBanterIntervalSeconds=" << cfg.idle_banter_interval_seconds << "\n";
     out << "BanterSubtitleDurationSeconds=" << cfg.banter_subtitle_duration_seconds << "\n";
@@ -519,6 +561,23 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableSpouseWardrobe=" << (cfg.enable_spouse_wardrobe ? 1 : 0) << "\n";
     out << "; Automatically re-apply your spouse's saved outfit from NaxSpouseOutfits.ini whenever she spawns or reloads.\n";
     out << "AutoApplySavedOutfit=" << (cfg.auto_apply_saved_outfit ? 1 : 0) << "\n\n";
+    out << "[Mind]\n";
+    out << "; Master toggle for Companion Mind (persistent mood, memory, procedural facial expressions, world reactions, and autonomous decisions).\n";
+    out << "EnableCompanionMind=" << (cfg.enable_companion_mind ? 1 : 0) << "\n";
+    out << "; Drive subtle continuous facial expressions (brows, cheeks, eyelids, lip corners) from your spouse's live emotion.\n";
+    out << "EnableMindExpressions=" << (cfg.enable_mind_expressions ? 1 : 0) << "\n";
+    out << "; React dynamically to combat, low HP, harsh weather, nightfall, wardrobe swaps, and shop-only visits.\n";
+    out << "EnableMindReactions=" << (cfg.enable_mind_reactions ? 1 : 0) << "\n";
+    out << "; Allow your spouse's Utility AI to make autonomous combat and social decisions based on mood and personality.\n";
+    out << "EnableMindAutonomy=" << (cfg.enable_mind_autonomy ? 1 : 0) << "\n";
+    out << "; Allow autonomous combat decisions (protective Witch blessings, pressing aggro, tactical pullback, auto weapon draw).\n";
+    out << "MindAllowAutonomousCombat=" << (cfg.mind_allow_autonomous_combat ? 1 : 0) << "\n";
+    out << "; Allow warm, affectionate spouses to spontaneously initiate an embrace/kiss when calm and out of combat.\n";
+    out << "MindAllowAutonomousAffection=" << (cfg.mind_allow_autonomous_affection ? 1 : 0) << "\n";
+    out << "; Minimum seconds between autonomous Utility AI actions (5-300).\n";
+    out << "MindAutonomyCooldownSeconds=" << cfg.mind_autonomy_cooldown_seconds << "\n";
+    out << "; Strength percentage for procedural mood facial expressions (0-150).\n";
+    out << "MindExpressionIntensityPercent=" << cfg.mind_expression_intensity_percent << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Press ToggleMenu (default Ctrl+F2) in-game to open the Dark-Mode SpouseJobs Hub (Wardrobe, Actions, Toggles, and Click-to-Rebind Hotkeys).\n";
     out << "; All other hotkeys default to None so they never collide with sibling plugins; rebind any key live inside the Hub UI.\n";

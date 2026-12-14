@@ -14,3 +14,5 @@ out/
 *.user
 .vs/
 CMakeUserPresets.json
+__pycache__/
+*.pyc

@@ -1,4 +1,5 @@
 #include "sj_game_api.h"
+#include "sj_voice_player.h"
 
 #include "../common/aob_scanner.h"
 #include "../common/logger.h"
@@ -28,6 +29,11 @@ constexpr size_t kInteractionInfoCondsPtrOffset = 0xA0;
 constexpr size_t kInteractionInfoCondsCountOffset = 0xA8;
 constexpr size_t kCharInteractEntryCondsPtrOffset = 0x50;
 constexpr size_t kCharInteractEntryCondsCountOffset = 0x58;
+
+SpouseVoicePlayer& spouse_voice_player() noexcept {
+    static SpouseVoicePlayer* player = new SpouseVoicePlayer();
+    return *player;
+}
 constexpr size_t kConditionEntryStride = 0x20;
 constexpr size_t kConditionEntryBypassOffset = 0x18;
 constexpr size_t kVehicleInfoSeatsPtrOffset = 0x90;
@@ -898,6 +904,8 @@ std::atomic<bool> g_server_syms_ready{false};
 std::atomic<bool> g_server_shutdown{false};
 std::atomic<uint32_t> g_server_cmd_seq{1};
 NaxServerSpouseCmdSlot g_server_cmd_slots[kServerCmdSlotCount]{};
+std::atomic<uint32_t> g_observed_enemy_count{0};
+std::atomic<uint64_t> g_observed_enemy_count_ms{0};
 
 alignas(16) uint8_t g_spouse_handler_storage[kMaxServerHandlerSize] = {};
 uintptr_t g_spouse_handler_vtable_storage[kServerHandlerVtableSlots + 1] = {};
@@ -2422,13 +2430,18 @@ void seh_execute_server_equip_weapon_cmd(const ResolvedSpouseSymbols& syms, cons
     push_server_feedback(fb);
 }
 
+bool seh_snapshot_actor_aggro_keys(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint32_t self_actor_key, uint32_t spouse_actor_key,
+    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept;
+
 // v1.5.0: Applies Fight Together (optional CopyAggro) or Stay Out of Fights (ClearAggro) on the spawned married spouse
 // via ServerAggroActorComponent at comps + 0x90 (verified from AIFunction_ClearAggro 0x2651C30 and AIFunction_CopyAggro 0x2651CF0).
+// combat_passive == 2 performs a read-only aggro probe for Companion Mind without altering spouse aggro.
 void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseCombat);
-    fb.primary_key = cmd.combat_passive ? 1u : 0u;
+    fb.primary_key = cmd.combat_passive;
     fb.status = 4;
 
     alignas(16) uint8_t spouse_ref[0x28] = {};
@@ -2441,6 +2454,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
             const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
             const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
             if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+                const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
                 bool married = false;
                 uint32_t npc_id = 0;
                 uint32_t spawned_key = 0;
@@ -2452,16 +2466,22 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                     } else {
                         fb.actor_key = spawned_key;
                         fb.new_count = npc_id;
+                        uint32_t enemy_keys[16] = {};
+                        uint32_t enemy_cnt = 0;
+                        seh_snapshot_actor_aggro_keys(syms, sp, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
                         void** sam_slot = *syms.g_server_actor_mgr;
                         if (sam_slot && *sam_slot) {
                             reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
                             ref_acquired = true;
                             if (spouse_ref[0x10] != 0) {
                                 const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                                seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
                                 const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
                                 auto* aggro_comp = spouse_comps ? *reinterpret_cast<uint8_t* const*>(spouse_comps + 0x90) : nullptr;
                                 if (aggro_comp) {
-                                    if (cmd.combat_passive != 0) {
+                                    if (cmd.combat_passive == 2u) {
+                                        fb.status = 1;
+                                    } else if (cmd.combat_passive != 0) {
                                         const auto* aggro_vt = *reinterpret_cast<const uintptr_t* const*>(aggro_comp);
                                         const uintptr_t fn_clear_vt = aggro_vt ? aggro_vt[0x140 / sizeof(uintptr_t)] : 0;
                                         if (is_in_range(fn_clear_vt, syms.code_base, syms.code_size)) {
@@ -2485,6 +2505,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                 }
                             }
                         }
+                        fb.detail = static_cast<uint32_t>(enemy_cnt);
                     }
                 }
             }
@@ -4049,8 +4070,75 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 27. Optional v1.13.0 Companion Mind read-only HP sensor (ConditionData_GetHpPercent evaluate, zero code patches).
+    if (find_unique_pat("hp_stat_setup",
+            "48 8B 82 28 08 00 00 48 8B 50 68 48 8B 42 20 4C 8B 70 18 41 BF FB 01 00 00 65 48 8B 04 25 58 00 00 00 48 8B 30 "
+            "48 8B 3D ?? ?? ?? ?? 45 33 E4 45 38 24 37 49 0F 45 FC E8 ?? ?? ?? ?? 48 03 F8 "
+            "48 8B 05 ?? ?? ?? ?? 45 38 24 37 48 0F 45 05 ?? ?? ?? ?? 48 8B 00 48 8B 48 08 48 8B 59 10 0F B7 9B 80 00 00 00",
+            hit)) {
+        const uintptr_t t_off = nax::resolve_rip_relative(code_bytes + hit + 0x25, code_va + hit + 0x25, 3, 7);
+        const uintptr_t fn_tick = nax::resolve_rip_relative(code_bytes + hit + 0x37, code_va + hit + 0x37, 1, 5);
+        const uintptr_t stat_cfg = nax::resolve_rip_relative(code_bytes + hit + 0x3F, code_va + hit + 0x3F, 3, 7);
+        if (is_in_range(t_off, module_base, image_size) &&
+            is_in_range(fn_tick, code_va, code_sec.size) &&
+            is_in_range(stat_cfg, module_base, image_size)) {
+            syms_.g_time_offset = t_off;
+            syms_.fn_get_tick_time = fn_tick;
+            syms_.g_stat_config = reinterpret_cast<void**>(stat_cfg);
+        }
+    }
+    if (find_unique_pat("hp_stat_calls",
+            "4C 8B CF 44 0F B7 C3 48 8D 54 24 68 49 8B CE E8 ?? ?? ?? ?? 90 48 8B 4C 24 60 48 8B 01 B2 01 FF 50 20 "
+            "48 8B 05 ?? ?? ?? ?? 45 38 24 37 48 0F 45 05 ?? ?? ?? ?? 48 8B 00 48 8B 48 08 48 8B 59 10 0F B7 9B 80 00 00 00 "
+            "49 8B 06 4C 8B 40 08 49 8D 50 08 4D 85 C0 49 0F 44 D4 48 8B 12 48 8D 4C 24 60 E8 ?? ?? ?? ?? 90 "
+            "44 0F B7 C3 48 8D 54 24 78 49 8B CE E8 ?? ?? ?? ??",
+            hit)) {
+        const uintptr_t fn_cur = nax::resolve_rip_relative(code_bytes + hit + 0x0F, code_va + hit + 0x0F, 1, 5);
+        const uintptr_t fn_max = nax::resolve_rip_relative(code_bytes + hit + 0x73, code_va + hit + 0x73, 1, 5);
+        if (is_in_range(fn_cur, code_va, code_sec.size) && is_in_range(fn_max, code_va, code_sec.size)) {
+            syms_.fn_get_current_stat = fn_cur;
+            syms_.fn_get_max_stat = fn_max;
+        }
+    }
+
+    // 28. Optional v1.13.0 Companion Mind read-only actor weather sensor (ConditionData_Weather evaluate, zero code patches).
+    if (find_unique_pat("weather_eval",
+            "48 8B 9A 28 08 00 00 48 8D 54 24 28 48 8B CB E8 ?? ?? ?? ?? 90 80 7C 24 38 00 75 04 B3 02 EB 31 "
+            "C7 84 24 88 00 00 00 00 00 00 00 4C 8D 44 24 78 48 8D 94 24 88 00 00 00 48 8B CB E8 ?? ?? ?? ?? "
+            "0F B6 4F 18 8B 84 24 88 00 00 00 0F A3 C8 0F 93 C3",
+            hit)) {
+        const uintptr_t fn_w = nax::resolve_rip_relative(code_bytes + hit + 0x3B, code_va + hit + 0x3B, 1, 5);
+        if (is_in_range(fn_w, code_va, code_sec.size)) {
+            syms_.fn_get_actor_weather = fn_w;
+        }
+    }
+
+    // 29. Optional v1.13.0 Companion Mind read-only in-game clock sensor (zero code patches).
+    if (find_unique_pat("ingame_time_client",
+            "48 8B 41 68 48 8B FA 48 8D 54 24 20 48 8B 98 40 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 09 E8 ?? ?? ?? ??",
+            hit)) {
+        const uintptr_t g_th = nax::resolve_rip_relative(code_bytes + hit + 19, code_va + hit + 19, 3, 7);
+        const uintptr_t fn_t = nax::resolve_rip_relative(code_bytes + hit + 36, code_va + hit + 36, 1, 5);
+        if (is_in_range(g_th, module_base, image_size) && is_in_range(fn_t, code_va, code_sec.size)) {
+            syms_.g_client_time_holder = reinterpret_cast<void**>(g_th);
+            syms_.fn_get_ingame_time = fn_t;
+        }
+    }
+
+    // 30. Optional read-only GameState layout verification (mode_mgr + 0x30: 0=loading, 1=title, 2=charselect, 3=dataloading, 4=ingame-global, 5=logout).
+    // Note: mode_mgr + 0x37 is initialized[4] (always 1 during normal gameplay) and must NOT be treated as a cutscene flag.
+    if (find_unique_pat("ui_mode_cutscene_layout",
+            "80 79 30 04 0F 85 ?? ?? ?? ?? 40 80 FE 05 0F 85 ?? ?? ?? ?? 41 BF 0E 02 00 00 44 38 71 37",
+            hit) && hit + 30 <= code_sec.size) {
+        const uint32_t cur_off = code_bytes[hit + 2];
+        if (cur_off >= 0x10u && cur_off <= 0x80u) {
+            syms_.ui_mode_current_offset = cur_off;
+            syms_.ui_mode_layout_verified = true;
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d lipKiss=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d lipKiss=%d hpSensor=%d weatherSensor=%d timeSensor=%d cutsceneSensor=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -4065,6 +4153,10 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_open_spouse_sell_shop() ? 1 : 0,
         syms_.can_open_witch_workshop() ? 1 : 0,
         syms_.can_run_real_lip_kiss() ? 1 : 0,
+        syms_.can_read_actor_hp() ? 1 : 0,
+        syms_.can_read_actor_weather() ? 1 : 0,
+        syms_.can_read_ingame_time() ? 1 : 0,
+        syms_.can_detect_cutscene() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -4082,6 +4174,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 void SpouseJobsBridge::notify_shutdown() noexcept {
     exit_spouse_shop_session(false);
     stop_lip_kiss_and_restore_hooks();
+    spouse_voice_player().stop();
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
     g_spouse_speak_hook_enabled.store(false, std::memory_order_release);
@@ -4121,10 +4214,34 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     }
     last_wardrobe_snapshot_ms_ = 0;
     banter_scheduler_.reset();
+    {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        mind_engine_.save_file_if_dirty(mind_ini_path_, GetTickCount64(), true);
+        mind_engine_.reset_runtime_session();
+    }
+    last_mind_emotion_ = SpouseEmotion::Calm;
+    last_mind_spouse_char_idx_ = kInvalidIndex16;
+    last_mind_decision_reason_.clear();
+    last_mind_hud_push_ms_ = 0;
+    last_mind_aggro_probe_ms_ = 0;
+    mind_hold_back_until_ms_ = 0;
+    has_seen_combat_mode_ = false;
+    last_seen_combat_mode_ = SpouseCombatMode::Fight;
+    logged_mind_sensors_once_ = false;
+    cutscene_suppressed_ = false;
+    cutscene_ended_ms_ = 0;
+    last_ui_mode_ = 0xFFu;
+    last_cutscene_id_ = 0;
+    last_quest_dialog_idx_ = kInvalidIndex16;
+    g_observed_enemy_count.store(0u, std::memory_order_relaxed);
+    g_observed_enemy_count_ms.store(0u, std::memory_order_relaxed);
     native_dialog_pool_ = NativeDialogTypePool{};
     spouse_was_near_for_greeting_ = false;
     pending_summon_banter_ = false;
     pending_summon_banter_after_ms_ = 0;
+    pending_kiss_banter_ = false;
+    pending_kiss_banter_after_ms_ = 0;
+    spouse_voice_player().stop();
     restore_npc_pronouns();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
@@ -4147,6 +4264,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     failed_auto_equip_item_idx_ = kInvalidIndex16;
     failed_auto_mount_spouse_key_ = 0;
     failed_auto_mount_vehicle_key_ = 0;
+    auto_mounted_spouse_key_ = 0;
+    auto_mounted_vehicle_key_ = 0;
     last_weapon_equip_ms_ = 0;
     last_combat_sync_ms_ = 0;
     last_ride_cmd_ms_ = 0;
@@ -6468,10 +6587,12 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         }
     }
 
-    // 2. Periodic combat mode sync (Passive clears aggro; Fight optionally mirrors player aggro while following or loaded).
+    // 2. Periodic combat mode sync (Passive clears aggro; Fight mirrors player aggro while actively following
+    // unless Companion Mind is holding the injured spouse back during a tactical pullback).
     if (cfg.enable_spouse_combat && syms_.can_control_spouse_combat()) {
         const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
-        const bool want_sync = is_passive || ((spouse_following_ || spouse_client != nullptr) && cfg.sync_player_aggro_in_fight_mode);
+        const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
+        const bool want_sync = is_passive || (spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !hold_back_active);
         const uint64_t interval_ms = is_passive ? 1500u : 2000u;
         if (want_sync && (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
             request_sync_spouse_combat(cfg, now_ms);
@@ -6511,11 +6632,17 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         uint32_t spouse_veh_key = 0;
         if (spouse_client) {
             seh_read_actor_riding_vehicle(spouse_client, spouse_veh_key);
-            spouse_mounted_vehicle_key_ = spouse_veh_key;
+            if (spouse_veh_key != 0) {
+                spouse_mounted_vehicle_key_ = spouse_veh_key;
+            }
         }
         if (player_veh_key != failed_auto_mount_vehicle_key_) {
             failed_auto_mount_spouse_key_ = 0;
             failed_auto_mount_vehicle_key_ = 0;
+        }
+        if (player_veh_key == 0 || player_veh_key != auto_mounted_vehicle_key_) {
+            auto_mounted_spouse_key_ = 0;
+            auto_mounted_vehicle_key_ = 0;
         }
         if (!cfg.auto_ride_with_player) {
             return;
@@ -6529,9 +6656,12 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
 
         const bool mount_already_failed = (failed_auto_mount_spouse_key_ == spouse_actor_key &&
             failed_auto_mount_vehicle_key_ == player_veh_key);
-        // Allow auto-ride whenever spouse is explicitly following OR is currently loaded nearby in client actor_mgr.
-        const bool spouse_eligible_for_auto_ride = spouse_following_ || (spouse_client != nullptr);
-        if (player_veh_key != 0 && spouse_eligible_for_auto_ride && spouse_veh_key != player_veh_key && !mount_already_failed) {
+        const bool already_auto_mounted = (auto_mounted_spouse_key_ == spouse_actor_key &&
+            auto_mounted_vehicle_key_ == player_veh_key);
+        // Only auto-mount when the spouse is actively following so a non-following spouse at home/after load is never yanked onto a mount.
+        const bool spouse_eligible_for_auto_ride = spouse_following_;
+        if (player_veh_key != 0 && spouse_eligible_for_auto_ride &&
+            spouse_veh_key != player_veh_key && !already_auto_mounted && !mount_already_failed) {
             const uint8_t* veh_actor = seh_find_client_actor_by_key(actors, actor_cnt, player_veh_key);
             const uint16_t veh_idx = resolve_vehicle_idx_for_actor(veh_actor);
             if (init_server_handler_once()) {
@@ -6573,7 +6703,8 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     }
                 }
             }
-        } else if (player_veh_key == 0 && spouse_veh_key != 0) {
+        } else if (player_veh_key == 0 && (spouse_veh_key != 0 || spouse_mounted_vehicle_key_ != 0)) {
+            const uint32_t dismount_veh_key = (spouse_veh_key != 0) ? spouse_veh_key : spouse_mounted_vehicle_key_;
             if (init_server_handler_once()) {
                 const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
                 const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
@@ -6592,7 +6723,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     cmd.seq = seq;
                     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::DismountSpouseFromVehicle);
                     cmd.self_char_idx = ps.self_char_idx;
-                    cmd.vehicle_actor_key = spouse_veh_key;
+                    cmd.vehicle_actor_key = dismount_veh_key;
                     slot.data = cmd;
                     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
                     slot.ready_seq.store(seq, std::memory_order_release);
@@ -6601,6 +6732,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     tok.slot_idx = slot_idx;
                     if (seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
                         last_ride_cmd_ms_ = now_ms;
+                        spouse_mounted_vehicle_key_ = 0;
                     } else {
                         slot.dispatched_ms.store(0, std::memory_order_relaxed);
                         slot.ready_seq.store(0, std::memory_order_release);
@@ -7305,6 +7437,21 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
         best_spouse.actor_key,
         static_cast<unsigned>(best_spouse.char_idx),
         static_cast<unsigned>(best_store_idx));
+    if (cfg.enable_companion_mind && best_spouse.char_idx != kInvalidIndex16) {
+        const WitchSchool ws = lookup_witch_school(best_spouse.char_idx);
+        uint32_t shop_visits = 0;
+        {
+            std::lock_guard<std::mutex> lock(mind_mutex_);
+            last_mind_emotion_ = mind_engine_.record_event(best_spouse.char_idx, ws, MindEvent::ShopVisit, now_ms);
+            if (const auto* st = mind_engine_.find(best_spouse.char_idx)) {
+                shop_visits = st->shop_visits_without_affection;
+            }
+        }
+        last_mind_spouse_char_idx_ = best_spouse.char_idx;
+        if (cfg.enable_mind_reactions && shop_visits >= 3u) {
+            fire_spouse_banter(BanterEvent::ShopTease, cfg, now_ms);
+        }
+    }
     return true;
 }
 
@@ -7406,6 +7553,9 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 pending_summon_banter_ = true;
                 pending_summon_banter_after_ms_ = now_ms + 900u;
                 spouse_was_near_for_greeting_ = true;
+                if (cfg.enable_companion_mind) {
+                    record_mind_event_for_active_spouse(MindEvent::Summon, now_ms);
+                }
             } else if (fb.status == 2) {
                 nax::Logger::instance().info("SummonSpouse: no active married spouse found for current character.");
             } else {
@@ -7420,6 +7570,10 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().info(
                     "%s: completed on spouse actor=0x%X (npcId=%u err=0x%X).",
                     action, fb.actor_key, fb.new_count, fb.detail);
+                if (cfg.enable_companion_mind) {
+                    record_mind_event_for_active_spouse(
+                        fb.primary_key != 0 ? MindEvent::FollowStart : MindEvent::FollowStop, now_ms);
+                }
                 if (!pending_summon_banter_) {
                     try {
                         fire_spouse_banter(
@@ -7445,6 +7599,9 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().info(
                     "SpouseSpeak: radial Talk/Speak interactionKey=%u triggered banter on spouse actor=0x%X.",
                     fb.detail, fb.actor_key);
+                if (cfg.enable_companion_mind) {
+                    record_mind_event_for_active_spouse(MindEvent::ManualBanter, now_ms);
+                }
                 try {
                     fire_spouse_banter(BanterEvent::ManualBanter, cfg, now_ms, true);
                 } catch (...) {
@@ -7474,7 +7631,19 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     }
                 }
                 try {
-                    fire_spouse_banter(aff_ev, cfg, now_ms);
+                    if (cfg.enable_companion_mind) {
+                        record_mind_event_for_active_spouse(
+                            aff_ev == BanterEvent::AffectionKiss ? MindEvent::Kiss : MindEvent::Hug, now_ms);
+                    }
+                    if (aff_ev == BanterEvent::AffectionKiss && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss()) {
+                        // Stop any prior speech immediately and defer romantic post-kiss banter until lips part (~6.55s).
+                        spouse_voice_player().stop();
+                        banter_overlay_.clear();
+                        pending_kiss_banter_ = true;
+                        pending_kiss_banter_after_ms_ = now_ms + 6550u;
+                    } else {
+                        fire_spouse_banter(aff_ev, cfg, now_ms);
+                    }
                 } catch (...) {
                 }
             } else if (!banter_only) {
@@ -7508,7 +7677,13 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         }
 
         if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseCombat)) {
-            if (fb.status == 4) {
+            if (fb.status == 1) {
+                g_observed_enemy_count.store(fb.detail, std::memory_order_relaxed);
+                g_observed_enemy_count_ms.store(now_ms, std::memory_order_relaxed);
+            } else if (fb.status == 2 || fb.status == 3) {
+                g_observed_enemy_count.store(0u, std::memory_order_relaxed);
+                g_observed_enemy_count_ms.store(now_ms, std::memory_order_relaxed);
+            } else if (fb.status == 4) {
                 nax::Logger::instance().warn("SpouseCombat: sync failed on server shard (passive=%u).",
                     static_cast<unsigned>(fb.primary_key));
             }
@@ -7521,17 +7696,41 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 spouse_mounted_vehicle_key_ = is_mount ? fb.new_count : 0u;
                 failed_auto_mount_spouse_key_ = 0;
                 failed_auto_mount_vehicle_key_ = 0;
-                nax::Logger::instance().info(
-                    "SpouseRide: %s married spouse actor=0x%X (vehicle=0x%X seat/err=%u).",
-                    is_mount ? "mounted" : "dismounted", fb.actor_key, fb.new_count, fb.detail);
+                if (is_mount) {
+                    auto_mounted_spouse_key_ = fb.actor_key;
+                    auto_mounted_vehicle_key_ = fb.new_count;
+                } else {
+                    auto_mounted_spouse_key_ = 0;
+                    auto_mounted_vehicle_key_ = 0;
+                }
+                // fb.detail == 0 on mount means the spouse was already seated on this vehicle on the server; skip duplicate logs/banter.
+                const bool fresh_mount = is_mount && (fb.detail != 0u);
+                if (!is_mount || fresh_mount) {
+                    nax::Logger::instance().info(
+                        "SpouseRide: %s married spouse actor=0x%X (vehicle=0x%X seat/err=%u).",
+                        is_mount ? "mounted" : "dismounted", fb.actor_key, fb.new_count, fb.detail);
+                    if (cfg.enable_companion_mind) {
+                        record_mind_event_for_active_spouse(is_mount ? MindEvent::RideStart : MindEvent::RideStop, now_ms);
+                        if (fresh_mount && cfg.enable_mind_reactions) {
+                            try {
+                                fire_spouse_banter(BanterEvent::RideStart, cfg, now_ms);
+                            } catch (...) {
+                            }
+                        }
+                    }
+                }
             } else if (fb.status == 2 || fb.status == 3) {
                 spouse_mounted_vehicle_key_ = 0u;
+                auto_mounted_spouse_key_ = 0;
+                auto_mounted_vehicle_key_ = 0;
             } else if (fb.status == 4) {
                 if (is_mount) {
                     failed_auto_mount_spouse_key_ = fb.actor_key;
                     failed_auto_mount_vehicle_key_ = fb.new_count;
                 } else {
                     spouse_mounted_vehicle_key_ = 0u;
+                    auto_mounted_spouse_key_ = 0;
+                    auto_mounted_vehicle_key_ = 0;
                 }
                 nax::Logger::instance().warn(
                     "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X).",
@@ -7549,6 +7748,9 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().info(
                     "WitchMagic [%s]: cast '%s' (idx=%u) on enemy actor=0x%X.",
                     sname, sp_name, static_cast<unsigned>(fb.primary_key), fb.actor_key);
+                if (cfg.enable_companion_mind) {
+                    record_mind_event_for_active_spouse(MindEvent::WitchMagicCast, now_ms);
+                }
             } else if (fb.status == 4) {
                 nax::Logger::instance().warn(
                     "WitchMagic [%s]: spell '%s' failed on enemy actor=0x%X (err=0x%X).",
@@ -7739,6 +7941,7 @@ void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
         }
     }
     nax::Logger::instance().info("Total loaded LivingTogether NPCs seen: %zu", married_seen);
+    log_companion_mind_diagnostics(cfg);
     nax::Logger::instance().flush();
 }
 
@@ -8232,6 +8435,13 @@ std::string format_speaker_display_name(const std::string& raw_char_name, bool i
     if (raw_char_name.empty()) {
         return is_witch_spouse ? "Witch Spouse" : "Spouse";
     }
+    if (is_witch_spouse) {
+        const WitchSchool ws = classify_witch_school(raw_char_name, "");
+        if (ws == WitchSchool::Power) return "Areciel";
+        if (ws == WitchSchool::Wisdom) return "Elowen";
+        if (ws == WitchSchool::Goodness) return "Bari";
+        if (ws == WitchSchool::Modesty) return "Lyseleah";
+    }
     // If the engine name is an internal identifier with underscores (e.g. Npc_Hernand_Witch_01),
     // show a clean readable speaker title instead of raw asset tokens.
     if (raw_char_name.find('_') != std::string::npos) {
@@ -8243,7 +8453,16 @@ std::string format_speaker_display_name(const std::string& raw_char_name, bool i
 } // namespace
 
 void SpouseJobsBridge::init_banter(const std::wstring& banter_ini_path) {
+    // Eagerly construct the voice player on the simulation thread before any IPoseModifier hooks attach.
+    (void)spouse_voice_player();
     banter_ini_path_ = banter_ini_path;
+    voices_dir_.clear();
+    const size_t slash = banter_ini_path_.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        voices_dir_ = banter_ini_path_.substr(0, slash + 1) + L"NaxSpouseVoices";
+    } else {
+        voices_dir_ = L"NaxSpouseVoices";
+    }
     BanterPack pack{};
     bool created = false;
     load_or_create_banter_pack(banter_ini_path_, pack, created);
@@ -8251,10 +8470,11 @@ void SpouseJobsBridge::init_banter(const std::wstring& banter_ini_path) {
     banter_scheduler_.set_pack(std::move(pack));
     banter_overlay_.start();
     nax::Logger::instance().info(
-        "Banter engine ready (%s NaxSpouseBanter.ini, %zu sections, nativeVoiceBarks=%d).",
+        "Banter engine ready (%s NaxSpouseBanter.ini, %zu sections, nativeVoiceBarks=%d, voicePacksDir=%ls).",
         created ? "created default" : "loaded",
         banter_scheduler_.pack().sections.size(),
-        syms_.can_play_native_voice_barks() ? 1 : 0);
+        syms_.can_play_native_voice_barks() ? 1 : 0,
+        voices_dir_.c_str());
 }
 
 void SpouseJobsBridge::reload_banter_if_changed(uint64_t now_ms) {
@@ -8289,6 +8509,7 @@ void SpouseJobsBridge::clear_banter_overlay() noexcept {
 }
 
 void SpouseJobsBridge::shutdown_banter_ui() noexcept {
+    spouse_voice_player().stop();
     banter_overlay_.shutdown();
 }
 
@@ -8350,6 +8571,9 @@ bool SpouseJobsBridge::fire_spouse_banter(
     if (!cfg.enabled || !cfg.enable_banter) {
         return false;
     }
+    if (is_cutscene_or_dialogue_suppressed(now_ms, !force_ignore_cooldown)) {
+        return false;
+    }
     if (!cfg.enable_native_voice_barks && !cfg.enable_custom_banter) {
         return false;
     }
@@ -8405,10 +8629,78 @@ bool SpouseJobsBridge::fire_spouse_banter(
 
     const uint64_t seed = now_ms ^ (banter_rng_counter_++ * 0x9E3779B97F4A7C15ull);
     bool played_voice = false;
+    bool played_custom_voice = false;
     bool showed_custom = false;
+    uint32_t custom_wav_ms = 0;
 
-    // 1. Native vanilla voiced bark (real recorded voice lines via ClientAIDialogPlayer::play).
-    if (cfg.enable_native_voice_barks && syms_.can_play_native_voice_barks()) {
+    // 1. Optional custom voiced banter pack (.wav in NaxSpouseVoices\): takes priority over generic vanilla barks
+    // whenever a matching .wav clip exists for this spouse/event, pairing spoken audio + subtitle + real-time lip-sync.
+    BanterSelection pre_sel{};
+    bool have_pre_sel = false;
+    const SpouseEmotion live_emo = cfg.enable_companion_mind ? last_mind_emotion_ : SpouseEmotion::Calm;
+    const bool use_mood_banter = cfg.enable_companion_mind;
+    if (cfg.enable_custom_banter && cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u) {
+        pre_sel = banter_scheduler_.pick_line(
+            ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, use_mood_banter);
+        have_pre_sel = pre_sel.valid;
+        if (pre_sel.valid) {
+            std::wstring wav_path = resolve_banter_voice_wav_path(
+                voices_dir_,
+                pre_sel.effective_event,
+                pre_sel.line_index,
+                pre_sel.text,
+                spouse.spouse_char_idx,
+                raw_name,
+                is_witch,
+                pre_sel.used_mood_variant,
+                spouse_emotion_name(pre_sel.used_emotion));
+            // If Companion Mind picked a text-only mood variant without a mood-specific WAV clip, check whether
+            // the base banter pool has a voiced WAV clip so subtitle text and spoken audio stay 100% coherent.
+            BanterSelection voiced_sel = pre_sel;
+            if (wav_path.empty() && pre_sel.used_mood_variant) {
+                const BanterSelection base_sel = banter_scheduler_.pick_line(
+                    ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, false);
+                if (base_sel.valid) {
+                    const std::wstring base_wav = resolve_banter_voice_wav_path(
+                        voices_dir_,
+                        base_sel.effective_event,
+                        base_sel.line_index,
+                        base_sel.text,
+                        spouse.spouse_char_idx,
+                        raw_name,
+                        is_witch,
+                        false,
+                        nullptr);
+                    if (!base_wav.empty()) {
+                        wav_path = base_wav;
+                        voiced_sel = base_sel;
+                    }
+                }
+            }
+            if (!wav_path.empty() &&
+                spouse_voice_player().play_wav_file(wav_path, cfg.custom_voice_volume_percent, now_ms, custom_wav_ms)) {
+                played_custom_voice = true;
+                const uint32_t reading_ms = BanterScheduler::compute_display_duration_ms(
+                    voiced_sel.text, cfg.banter_subtitle_duration_seconds);
+                const uint32_t dur_ms = std::clamp<uint32_t>(
+                    std::max<uint32_t>(reading_ms, custom_wav_ms + 750u), 2500u, 20000u);
+                const std::string speaker = format_speaker_display_name(raw_name, is_witch);
+                banter_overlay_.show_line(
+                    speaker,
+                    voiced_sel.text,
+                    dur_ms,
+                    static_cast<uint8_t>(cfg.banter_subtitle_opacity),
+                    cfg.banter_subtitle_bottom_offset_px);
+                showed_custom = true;
+            }
+        }
+    }
+
+    // 2. Native vanilla voiced bark (real recorded voice lines via ClientAIDialogPlayer::play) when no custom voice clip played.
+    // Never fire generic vanilla AIDialogType buckets on AffectionKiss: Crimson Desert has no romantic kiss voice bucket,
+    // so generic Thank/CheerUp mentor lines ("There is still so much for you to learn") break immersion and fight kiss lips.
+    if (!played_custom_voice && ev != BanterEvent::AffectionKiss &&
+        cfg.enable_native_voice_barks && syms_.can_play_native_voice_barks()) {
         probe_spouse_native_dialog_types_once(spouse.self_player, spouse.spouse_actor, spouse.spouse_char_idx);
         const auto& preferred = native_dialog_pool_.by_event[static_cast<size_t>(ev)];
         const std::vector<uint16_t>& pool = !preferred.empty() ? preferred : native_dialog_pool_.all_available;
@@ -8424,13 +8716,15 @@ bool SpouseJobsBridge::fire_spouse_banter(
         }
     }
 
-    // 2. Custom Panam-style situational banter line in click-through dark subtitle bar.
+    // 3. Custom Panam-style situational banter line in click-through dark subtitle bar (text-only fallback).
     // Suppress custom text whenever a native voiced bark played so two different dialogues never appear at once.
     if (played_voice) {
         banter_overlay_.clear();
-    } else if (cfg.enable_custom_banter) {
-        const BanterSelection sel = banter_scheduler_.pick_line(
-            ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed);
+    } else if (!showed_custom && cfg.enable_custom_banter) {
+        const BanterSelection sel = have_pre_sel
+            ? pre_sel
+            : banter_scheduler_.pick_line(
+                ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, use_mood_banter);
         if (sel.valid) {
             const uint32_t dur_ms = BanterScheduler::compute_display_duration_ms(
                 sel.text, cfg.banter_subtitle_duration_seconds);
@@ -8445,15 +8739,17 @@ bool SpouseJobsBridge::fire_spouse_banter(
         }
     }
 
-    if (played_voice || showed_custom) {
+    if (played_voice || played_custom_voice || showed_custom) {
         banter_scheduler_.mark_triggered(ev, now_ms);
         nax::Logger::instance().info(
-            "SpouseBanter [%s]: charIdx=%u witch=%d voice=%d custom=%d.",
+            "SpouseBanter [%s]: charIdx=%u witch=%d voice=%d customVoice=%d custom=%d (wav=%ums).",
             banter_event_key(ev),
             static_cast<unsigned>(spouse.spouse_char_idx),
             is_witch ? 1 : 0,
             played_voice ? 1 : 0,
-            showed_custom ? 1 : 0);
+            played_custom_voice ? 1 : 0,
+            showed_custom ? 1 : 0,
+            static_cast<unsigned>(custom_wav_ms));
         return true;
     }
     return false;
@@ -8461,7 +8757,17 @@ bool SpouseJobsBridge::fire_spouse_banter(
 
 void SpouseJobsBridge::update_banter(const SpouseJobsConfig& cfg, uint64_t now_ms) {
     if (!cfg.enabled || !cfg.enable_banter) {
+        spouse_voice_player().stop();
+        pending_summon_banter_ = false;
+        pending_kiss_banter_ = false;
         banter_overlay_.clear();
+        return;
+    }
+    if (cutscene_suppressed_) {
+        banter_overlay_.clear();
+        return;
+    }
+    if (is_cutscene_or_dialogue_suppressed(now_ms, true)) {
         return;
     }
     reload_banter_if_changed(now_ms);
@@ -8475,6 +8781,16 @@ void SpouseJobsBridge::update_banter(const SpouseJobsConfig& cfg, uint64_t now_m
         if (now_ms >= pending_summon_banter_after_ms_ + 4000u) {
             pending_summon_banter_ = false;
         }
+    }
+
+    // 1b. Fire deferred romantic post-kiss banter right as lips part, and keep ambient chatter quiet during an active kiss.
+    if (pending_kiss_banter_ && now_ms >= pending_kiss_banter_after_ms_) {
+        pending_kiss_banter_ = false;
+        fire_spouse_banter(BanterEvent::AffectionKiss, cfg, now_ms, false);
+        return;
+    }
+    if (is_lip_kiss_active()) {
+        return;
     }
 
     // 2. Check proximity to married spouse for Greeting (approach) and ambient IdleFollow / IdleHome chatter.
@@ -9641,6 +9957,19 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
         if (const auto* preset = wardrobe_outfits_.find_for_spouse(snap.spouse_char_idx)) {
             snap.active_preset = *preset;
         }
+        if (cfg.enable_companion_mind) {
+            std::lock_guard<std::mutex> lock(mind_mutex_);
+            if (const auto* mst = mind_engine_.find(snap.spouse_char_idx)) {
+                snap.mind_valid = true;
+                snap.mind_emotion = classify_spouse_emotion(*mst);
+                snap.mind_personality = mst->personality;
+                snap.mind_warmth = mst->warmth;
+                snap.mind_mood = mst->mood;
+                snap.mind_tension = mst->tension;
+                snap.mind_battles_together = mst->battles_fought_together;
+                snap.mind_last_decision = last_mind_decision_reason_;
+            }
+        }
     }
 
     const NpcGender target_gender = (snap.spouse_gender == NpcGender::Male) ? NpcGender::Male : NpcGender::Female;
@@ -9790,13 +10119,13 @@ void SpouseJobsBridge::update_wardrobe(
         const std::string store_nm = (cit_w != catalog_by_char_idx_.end()) ? catalog_[cit_w->second].store_name : std::string();
         const WitchSchool ws = classify_witch_school(pretty, store_nm);
         if (ws == WitchSchool::Power) {
-            pretty = "Witch of Power";
+            pretty = "Areciel (Power Witch)";
         } else if (ws == WitchSchool::Wisdom) {
             pretty = "Elowen (Wisdom Witch)";
         } else if (ws == WitchSchool::Goodness) {
             pretty = "Bari (Goodness Witch)";
         } else if (ws == WitchSchool::Modesty) {
-            pretty = "Witch of Modesty";
+            pretty = "Lyseleah (Modesty Witch)";
         } else if (cname[0] != '\0') {
             for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_"}) {
                 const size_t plen = std::strlen(pfx);
@@ -9897,6 +10226,20 @@ void SpouseJobsBridge::update_wardrobe(
                 if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, cmd.slot, choice)) {
                     wardrobe_outfits_.set_slot_choice(spouse.spouse_char_idx, cmd.slot, choice);
                     outfits_modified = true;
+                    if (cfg.enable_companion_mind) {
+                        const MindEvent w_ev = (choice.mode == WardrobeSlotMode::Hidden)
+                            ? MindEvent::WardrobeHideSlot
+                            : MindEvent::WardrobeChange;
+                        const WitchSchool ws = lookup_witch_school(spouse.spouse_char_idx);
+                        {
+                            std::lock_guard<std::mutex> lock(mind_mutex_);
+                            last_mind_emotion_ = mind_engine_.record_event(spouse.spouse_char_idx, ws, w_ev, now_ms);
+                        }
+                        last_mind_spouse_char_idx_ = spouse.spouse_char_idx;
+                        if (cfg.enable_mind_reactions && choice.mode == WardrobeSlotMode::Custom) {
+                            fire_spouse_banter(BanterEvent::WardrobeChange, cfg, now_ms);
+                        }
+                    }
                     nax::Logger::instance().info(
                         "Wardrobe: applied slot=%s mode=%s part='%s' onto '%s' (charIdx=%u).",
                         wardrobe_slot_key(cmd.slot),
@@ -10102,6 +10445,51 @@ void write_actor_telemetry(int idx, const KissActorTelemetry& src) noexcept {
 
 bool read_actor_telemetry(int idx, KissActorTelemetry& out) noexcept {
     return read_telemetry_box(g_kiss_telemetry_box[idx & 1], out);
+}
+
+struct MoodExpressionSnapshot {
+    bool active = false;
+    SpouseExpressionPose pose{};
+};
+
+struct AtomicExpressionBox {
+    std::atomic<uint32_t> seq{0};
+    MoodExpressionSnapshot data{};
+};
+
+AtomicExpressionBox g_mood_expression_box{};
+std::atomic_flag g_mood_expression_writer_lock = ATOMIC_FLAG_INIT;
+
+void write_expression_snapshot(const MoodExpressionSnapshot& src) noexcept {
+    while (g_mood_expression_writer_lock.test_and_set(std::memory_order_acquire)) {
+        YieldProcessor();
+    }
+    const uint32_t s = g_mood_expression_box.seq.load(std::memory_order_relaxed);
+    g_mood_expression_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_mood_expression_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_mood_expression_box.seq.store(s + 2u, std::memory_order_release);
+    g_mood_expression_writer_lock.clear(std::memory_order_release);
+}
+
+bool read_expression_snapshot(MoodExpressionSnapshot& out) noexcept {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint32_t s1 = g_mood_expression_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const MoodExpressionSnapshot tmp = g_mood_expression_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_mood_expression_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
 }
 
 bool seh_find_self_client_player(const ResolvedSpouseSymbols& syms, const void*& out_self_player) noexcept {
@@ -10337,6 +10725,244 @@ void seh_publish_and_apply_kiss_pose(
         write_actor_telemetry(self_idx, tel);
         g_kiss_eval_frames[self_idx].fetch_add(1u, std::memory_order_relaxed);
 
+        // Real-time audio-driven lip-sync on the married spouse when speaking a custom voiced banter clip
+        // (runs cleanly whenever not in active lip-to-lip contact, including right as lips part after a kiss).
+        const bool kiss_inactive_or_releasing =
+            (kiss_state.mode == KissSequenceMode::None || w.finished || w.kiss_w < 0.25f);
+        bool speech_lip_sync_active = false;
+        if (!is_player && bc.lod_level == 0 && kiss_inactive_or_releasing) {
+            float mouth_open = 0.0f;
+            float lip_round = 0.0f;
+            if (spouse_voice_player().sample_lip_sync(GetTickCount64(), mouth_open, lip_round)) {
+                speech_lip_sync_active = true;
+                const float speech_w = (kiss_state.mode == KissSequenceMode::None || w.finished)
+                    ? 1.0f
+                    : std::clamp((0.25f - w.kiss_w) / 0.25f, 0.0f, 1.0f);
+                const float mo = mouth_open * speech_w;
+                const float lr = lip_round * speech_w;
+                if (mo > 0.005f) {
+                    for (uint32_t h : bone_hash::kUpperLipCenter) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] += 0.0020f * lr;
+                            m.m[3][1] += 0.0026f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kUpperInnerLip) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] += 0.0016f * lr;
+                            m.m[3][1] += 0.0020f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLowerLipCenter) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] += 0.0018f * lr - 0.0012f * mo;
+                            m.m[3][1] -= 0.0092f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLowerInnerLip) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] += 0.0014f * lr - 0.0010f * mo;
+                            m.m[3][1] -= 0.0080f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLowerChinCenter) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] -= 0.0024f * mo;
+                            m.m[3][1] -= 0.0115f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLipCornerL) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += 0.0014f * speech_w;
+                            m.m[3][2] += -0.0022f * lr + 0.0012f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLipCornerR) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += 0.0014f * speech_w;
+                            m.m[3][2] += 0.0022f * lr - 0.0012f * mo;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Continuous procedural facial expressions from Companion Mind (zero heap allocations, strictly yields during kiss).
+        if (!is_player && bc.lod_level == 0 && (kiss_state.mode == KissSequenceMode::None || w.finished)) {
+            MoodExpressionSnapshot expr_snap{};
+            if (read_expression_snapshot(expr_snap) && expr_snap.active) {
+                const SpouseExpressionPose& ep = expr_snap.pose;
+
+                // 1. Eyebrows (raise, furrow, or worried inner-lift/outer-drop).
+                const float inner_brow_y = (ep.brow_raise * 0.0038f) + (ep.brow_worry * 0.0036f);
+                const float inner_brow_in = (ep.brow_raise < 0.0f ? (-ep.brow_raise * 0.0022f) : 0.0f) + (ep.brow_worry * 0.0016f);
+                const float mid_brow_y = (ep.brow_raise * 0.0040f) + (ep.brow_worry * 0.0008f);
+                const float outer_brow_y = (ep.brow_raise * 0.0030f) - (ep.brow_worry * 0.0022f);
+                if (std::fabs(inner_brow_y) > 1e-4f || std::fabs(inner_brow_in) > 1e-4f) {
+                    const int32_t b_il = bc.find_bone(bone_hash::kBrowInner[0]);
+                    const int32_t b_ir = bc.find_bone(bone_hash::kBrowInner[1]);
+                    Mat4 m{};
+                    if (b_il >= 0 && bc.read_local(b_il, m)) {
+                        m.m[3][1] += inner_brow_y;
+                        m.m[3][2] -= inner_brow_in;
+                        bc.write_local(b_il, m);
+                    }
+                    if (b_ir >= 0 && bc.read_local(b_ir, m)) {
+                        m.m[3][1] += inner_brow_y;
+                        m.m[3][2] += inner_brow_in;
+                        bc.write_local(b_ir, m);
+                    }
+                    const int32_t b_c = bc.find_bone(bone_hash::kBrowCenter);
+                    if (b_c >= 0 && bc.read_local(b_c, m)) {
+                        m.m[3][1] += ep.brow_raise * 0.0024f;
+                        bc.write_local(b_c, m);
+                    }
+                }
+                if (std::fabs(mid_brow_y) > 1e-4f) {
+                    for (uint32_t h : bone_hash::kBrowMid) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += mid_brow_y;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+                if (std::fabs(outer_brow_y) > 1e-4f) {
+                    for (uint32_t h : bone_hash::kBrowOuter) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += outer_brow_y;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+
+                // 2. Eyelids and upper cheeks (Duchenne smile lift, combat squint, or affectionate soft gaze).
+                if (ep.eye_squint > 0.01f) {
+                    for (uint32_t h : bone_hash::kLowerEyelid) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += 0.0020f * ep.eye_squint;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kUpperCheek) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += 0.0026f * ep.eye_squint;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+                if (ep.eye_soft > 0.01f) {
+                    for (uint32_t h : bone_hash::kUpperEyelidPrimary) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] -= 0.0016f * ep.eye_soft;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+
+                // 3. Lip corners (smile or subtle grumpy/worried drop; skip if audio lip-sync is currently speaking).
+                if (!speech_lip_sync_active && std::fabs(ep.smile) > 0.01f) {
+                    const float dy = (ep.smile > 0.0f) ? (0.0040f * ep.smile) : (0.0028f * ep.smile);
+                    const float dz = (ep.smile > 0.0f) ? (0.0020f * ep.smile) : (0.0008f * ep.smile);
+                    for (uint32_t h : bone_hash::kLipCornerL) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += dy;
+                            m.m[3][2] += dz;
+                            bc.write_local(b, m);
+                        }
+                    }
+                    for (uint32_t h : bone_hash::kLipCornerR) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][1] += dy;
+                            m.m[3][2] -= dz;
+                            bc.write_local(b, m);
+                        }
+                    }
+                }
+
+                // 4. Subtle head gaze toward Kliff (warm/close), ear-to-shoulder tilt, or grumpy aversion yaw.
+                // Bip01 Head local axes (verified at sample_live_face_state): X=Up, Y=Left, Z=Face Forward.
+                Mat4 head_local{};
+                if (bc.read_local(idx_head, head_local)) {
+                    bool head_modified = false;
+                    if (ep.gaze_weight > 0.01f) {
+                        KissActorTelemetry p_tel{};
+                        const int32_t head_parent = bc.parent_of(idx_head);
+                        Mat4 head_w{}, head_pw{};
+                        if (head_parent >= 0 && read_actor_telemetry(0, p_tel) && p_tel.valid &&
+                            bc.read_world(idx_head, head_w) && bc.read_world(head_parent, head_pw)) {
+                            const Vec3 to_player = vec_sub(p_tel.head_world, head_pos);
+                            const float d = vec_len(to_player);
+                            if (d > 0.35f && d < 6.0f) {
+                                const Vec3 target_fwd = vec_scale(to_player, 1.0f / d);
+                                const Mat4 aimed = solve_local_aim_matrix(
+                                    head_local, head_w, head_pw, face_fwd, face_up,
+                                    target_fwd, Vec3{0.0f, 1.0f, 0.0f}, 0.22f, ep.gaze_weight * 0.55f);
+                                if (is_finite_mat4(aimed)) {
+                                    head_local = aimed;
+                                    head_modified = true;
+                                }
+                            }
+                        }
+                    }
+                    if (std::fabs(ep.head_tilt_rad) > 0.005f || std::fabs(ep.gaze_avert_rad) > 0.005f) {
+                        Mat4 delta = mat4_identity();
+                        if (std::fabs(ep.head_tilt_rad) > 0.005f) {
+                            // Roll around Bip01 Head local +Z (Face Forward).
+                            delta = mat4_mul(delta, mat4_axis_angle(Vec3{0.0f, 0.0f, 1.0f}, ep.head_tilt_rad));
+                        }
+                        if (std::fabs(ep.gaze_avert_rad) > 0.005f) {
+                            // Yaw around Bip01 Head local +X (Up).
+                            delta = mat4_mul(delta, mat4_axis_angle(Vec3{1.0f, 0.0f, 0.0f}, ep.gaze_avert_rad));
+                        }
+                        const Mat4 target = mat4_mul(delta, head_local);
+                        const Mat4 blended = blend_local_bone_rotation(head_local, target, 0.85f);
+                        if (is_finite_mat4(blended)) {
+                            head_local = blended;
+                            head_modified = true;
+                        }
+                    }
+                    if (head_modified && is_finite_mat4(head_local)) {
+                        bc.write_local(idx_head, head_local);
+                    }
+                }
+            }
+        }
+
         if (kiss_state.mode == KissSequenceMode::None || w.finished ||
             (w.body_w <= 1e-4f && w.kiss_w <= 1e-4f && w.eye_w <= 1e-4f)) {
             return;
@@ -10358,14 +10984,18 @@ void seh_publish_and_apply_kiss_pose(
 
         const Vec3 world_up{0.0f, 1.0f, 0.0f};
         const Vec3 own_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
+        // Shared world-space lateral axis (player's left) so both partners sway together as one living embrace.
+        const Vec3 anchor_left = vec_normalize(vec_cross(anchor.axis_p2s, world_up), Vec3{1.0f, 0.0f, 0.0f});
+        const Vec3 coupled_sway_xz = vec_scale(anchor_left, w.body_sway_m);
 
-        // 1. Smooth horizontal embrace glide + facing turn on Bip01 root bone.
-        constexpr float kDesiredPelvisHalfSep = 0.225f; // 45cm pelvis-to-pelvis intimate chest-to-chest spacing
+        // 1. Smooth horizontal embrace glide + dynamic intimacy pull + coupled body sway on Bip01 root bone.
+        const float desired_pelvis_half_sep = std::clamp(0.232f + w.pelvis_pull_m, 0.195f, 0.255f);
         Mat4 bip01_local{};
         if (bc.read_local(idx_bip01, bip01_local) && w.body_w > 1e-4f) {
+            const Vec3 swayed_mid_xz = vec_add(anchor.mid_xz, coupled_sway_xz);
             const Vec3 desired_pelvis_xz = is_player
-                ? vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep))
-                : vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep));
+                ? vec_sub(swayed_mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep))
+                : vec_add(swayed_mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep));
             Vec3 dxz = vec_sub(desired_pelvis_xz, Vec3{tel.pelvis_world.x, 0.0f, tel.pelvis_world.z});
             dxz.y = 0.0f;
             dxz = vec_scale(vec_clamp_len(dxz, 0.55f), w.body_w);
@@ -10391,20 +11021,24 @@ void seh_publish_and_apply_kiss_pose(
             bc.write_local(idx_bip01, bip01_local);
         }
 
-        // 2. Straighten vanilla cheek-kiss hunch and align chest facing + gentle lean across Spine, Spine1, Spine2.
+        // 2. Straighten vanilla cheek-kiss hunch and drive living chest breathing, passionate lean-in, and coupled sway across Spine..Spine2.
         const int32_t spine_chain[3] = {idx_spine, idx_spine1, idx_spine2};
-        const float spine_weights[3] = {0.40f, 0.55f, 0.70f};
+        const float spine_weights[3] = {0.42f, 0.58f, 0.74f};
         const float spine_max_ang[3] = {0.55f, 0.65f, 0.75f};
         const int32_t idx_lua = bc.find_bone(bone_hash::kLUpperArm);
         const int32_t idx_rua = bc.find_bone(bone_hash::kRUpperArm);
         if (idx_lua >= 0 && idx_rua >= 0 && w.body_w > 1e-4f) {
             const float dy_lean = anchor.lip_contact_world.y - tel.lip_world.y;
-            const float lean_pitch = std::clamp(dy_lean * 0.25f, -0.08f, 0.06f);
+            const float lean_pitch = std::clamp(dy_lean * 0.25f + w.torso_lean_rad, -0.14f, 0.14f);
             const Vec3 spine_target_fwd = vec_normalize(
                 vec_add(vec_scale(own_fwd, std::cos(lean_pitch)), vec_scale(world_up, std::sin(lean_pitch))),
                 own_fwd);
             const Vec3 spine_target_left = vec_normalize(vec_cross(own_fwd, world_up), Vec3{1.0f, 0.0f, 0.0f});
-            const Vec3 spine_target_up = vec_normalize(vec_cross(spine_target_left, spine_target_fwd), world_up);
+            const Vec3 base_spine_up = vec_normalize(vec_cross(spine_target_left, spine_target_fwd), world_up);
+            // Tilt both torsos in the SAME world-space sway direction (anchor_left) so they move warmly as a pair.
+            const Vec3 spine_target_up = vec_normalize(
+                vec_add(vec_scale(base_spine_up, std::cos(w.torso_sway_rad)), vec_scale(anchor_left, std::sin(w.torso_sway_rad))),
+                base_spine_up);
             for (int si = 0; si < 3; ++si) {
                 const int32_t bidx = spine_chain[si];
                 if (bidx < 0) continue;
@@ -10429,14 +11063,16 @@ void seh_publish_and_apply_kiss_pose(
             }
         }
 
-        // 3. Exact World-Space Neck + Head Lip Aim with complementary anti-nose-clip head tilt.
+        // 3. Exact World-Space Neck + Head Lip Aim with dynamic multi-beat complementary head tilt & kissing pitch interplay.
         if (w.kiss_w > 1e-4f) {
             Vec3 cur_head_pos{}, cur_lip_pos{}, cur_face_fwd{}, cur_face_up{}, cur_face_left{};
             sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
 
             Vec3 target_fwd{}, target_up{};
-            compute_kiss_face_basis(anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up);
+            compute_kiss_face_basis(
+                anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up,
+                w.tilt_scale, w.head_nod_rad);
 
             // Neck takes 35% of the orientation delta first.
             const int32_t neck_parent = bc.parent_of(idx_neck);
@@ -10452,7 +11088,9 @@ void seh_publish_and_apply_kiss_pose(
             // Re-sample Head after Neck update and lock Head directly onto the exact target lip orientation.
             sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
-            compute_kiss_face_basis(anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up);
+            compute_kiss_face_basis(
+                anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up,
+                w.tilt_scale, w.head_nod_rad);
 
             const int32_t head_parent = bc.parent_of(idx_head);
             Mat4 head_loc{}, head_w{}, head_pw{};
@@ -10464,15 +11102,20 @@ void seh_publish_and_apply_kiss_pose(
                 bc.write_local(idx_head, new_head);
             }
 
-            // 4. Exact Millimeter Lip-to-Lip Contact Closure via clamped Bip01 root adjustment.
+            // 4. Exact Millimeter Lip-to-Lip Contact Closure + dynamic kiss press / breath micro-part + coupled sway.
             sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
             Vec3 target_lip = is_player ? anchor.player_target_lip : anchor.spouse_target_lip;
+            target_lip = vec_add(target_lip, coupled_sway_xz);
+            const float half_gap = 0.5f * w.lip_gap_m;
+            target_lip = is_player
+                ? vec_sub(target_lip, vec_scale(anchor.axis_p2s, half_gap))
+                : vec_add(target_lip, vec_scale(anchor.axis_p2s, half_gap));
             target_lip.y += w.breath_m;
             Vec3 residual = vec_sub(target_lip, cur_lip_pos);
             Vec3 res_xz{residual.x, 0.0f, residual.z};
-            res_xz = vec_clamp_len(res_xz, 0.36f);
-            const float res_y = std::clamp(residual.y, -0.16f, 0.12f);
+            res_xz = vec_clamp_len(res_xz, 0.38f);
+            const float res_y = std::clamp(residual.y, -0.16f, 0.14f);
             const Vec3 clamped_res = vec_scale(Vec3{res_xz.x, res_y, res_xz.z}, w.kiss_w);
 
             if (bc.read_local(idx_bip01, bip01_local)) {
@@ -10480,7 +11123,9 @@ void seh_publish_and_apply_kiss_pose(
                 bip01_local.m[3][0] += loc_res.x;
                 bip01_local.m[3][1] += loc_res.y;
                 bip01_local.m[3][2] += loc_res.z;
-                bc.write_local(idx_bip01, bip01_local);
+                if (is_finite_mat4(bip01_local)) {
+                    bc.write_local(idx_bip01, bip01_local);
+                }
             }
         }
 
@@ -10506,7 +11151,7 @@ void seh_publish_and_apply_kiss_pose(
             }
         }
 
-        // 5. Warm Embracing Arms (2-Bone Analytical IK: Kliff cradles neck/jaw + waist, spouse rests hands on chest/shoulders).
+        // 5. Warm Living Embrace Arms + Naturally Curled Fingers (Kliff caresses neck/jaw & pulls waist; spouse embraces shoulders/collar).
         if (w.body_w > 1e-4f && partner_tel.valid) {
             KissActorTelemetry partner_for_ik = partner_tel;
             KissActorTelemetry post_partner{};
@@ -10517,8 +11162,8 @@ void seh_publish_and_apply_kiss_pose(
             } else {
                 // Frame-0 fallback before partner posts post-glide pose: apply partner's expected glide delta toward anchor.
                 const Vec3 p_desired_xz = is_player
-                    ? vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep))
-                    : vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep));
+                    ? vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep))
+                    : vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep));
                 Vec3 p_dxz = vec_sub(p_desired_xz, Vec3{partner_tel.pelvis_world.x, 0.0f, partner_tel.pelvis_world.z});
                 p_dxz.y = 0.0f;
                 p_dxz = vec_scale(vec_clamp_len(p_dxz, 0.55f), w.body_w);
@@ -10527,7 +11172,9 @@ void seh_publish_and_apply_kiss_pose(
                 partner_for_ik.head_world = vec_add(partner_for_ik.head_world, p_dxz);
             }
             Vec3 l_hand_tgt{}, r_hand_tgt{}, l_pole{}, r_pole{};
-            compute_embrace_hand_targets(anchor, is_player, partner_for_ik, l_hand_tgt, r_hand_tgt, l_pole, r_pole);
+            compute_embrace_hand_targets(
+                anchor, is_player, partner_for_ik, l_hand_tgt, r_hand_tgt, l_pole, r_pole,
+                w.embrace_deepen, w.caress_phase);
 
             const int32_t idx_lfa = bc.find_bone(bone_hash::kLForearm);
             const int32_t idx_lhd = bc.find_bone(bone_hash::kLHand);
@@ -10554,9 +11201,35 @@ void seh_publish_and_apply_kiss_pose(
 
             solve_arm(idx_lua, idx_lfa, idx_lhd, l_hand_tgt, l_pole);
             solve_arm(idx_rua, idx_rfa, idx_rhd, r_hand_tgt, r_pole);
+
+            // 5b. Soft organic finger curling (local -Y rotates +r0 cleanly into palm +r2 on both L and R hands).
+            if (w.finger_curl > 1e-4f) {
+                const float curl_mod = w.finger_curl * (1.0f + 0.14f * w.caress_phase);
+                const Mat4 rot_prox = mat4_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, -0.34f * curl_mod);
+                const Mat4 rot_mid = mat4_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, -0.50f * curl_mod);
+                const Mat4 rot_dist = mat4_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, -0.40f * curl_mod);
+                auto apply_finger_ring = [&](const std::array<uint32_t, 4>& hashes, const Mat4& r_curl) {
+                    for (uint32_t h : hashes) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 loc{};
+                        if (b >= 0 && bc.read_local(b, loc)) {
+                            const Mat4 curled = mat4_mul(r_curl, loc);
+                            if (is_finite_mat4(curled)) {
+                                bc.write_local(b, curled);
+                            }
+                        }
+                    }
+                };
+                apply_finger_ring(bone_hash::kLFingerProximal, rot_prox);
+                apply_finger_ring(bone_hash::kLFingerMiddle, rot_mid);
+                apply_finger_ring(bone_hash::kLFingerDistal, rot_dist);
+                apply_finger_ring(bone_hash::kRFingerProximal, rot_prox);
+                apply_finger_ring(bone_hash::kRFingerMiddle, rot_mid);
+                apply_finger_ring(bone_hash::kRFingerDistal, rot_dist);
+            }
         }
 
-        // 6. Peacefully Closed Eyes & Soft Kissing Lips (B_face_com child bones, LOD0).
+        // 6. Peacefully Closed Eyes, Living Rhythmic Kissing Lips & Subtle Lower-Jaw Motion (B_face_com children, LOD0).
         if (bc.lod_level == 0) {
             if (w.eye_w > 1e-4f) {
                 for (uint32_t h : bone_hash::kUpperEyelidPrimary) {
@@ -10577,13 +11250,17 @@ void seh_publish_and_apply_kiss_pose(
                     }
                 }
             }
-            if (w.lip_w > 1e-4f) {
+            if (!speech_lip_sync_active && (w.lip_w > 1e-4f || w.jaw_open > 1e-4f || w.smile_w > 1e-4f)) {
+                const float pucker_fwd = 0.0048f * w.lip_w + 0.0024f * w.lip_pulse;
+                const float upper_dy = -0.0008f * w.lip_w + 0.0014f * w.jaw_open;
+                const float lower_dy = 0.0012f * w.lip_w * (1.0f - w.jaw_open) - 0.0044f * w.jaw_open;
+
                 for (uint32_t h : bone_hash::kUpperLipCenter) {
                     const int32_t b = bc.find_bone(h);
                     Mat4 m{};
                     if (b >= 0 && bc.read_local(b, m)) {
-                        m.m[3][0] += 0.0044f * w.lip_w;
-                        m.m[3][1] -= 0.0008f * w.lip_w;
+                        m.m[3][0] += pucker_fwd;
+                        m.m[3][1] += upper_dy;
                         bc.write_local(b, m);
                     }
                 }
@@ -10591,25 +11268,47 @@ void seh_publish_and_apply_kiss_pose(
                     const int32_t b = bc.find_bone(h);
                     Mat4 m{};
                     if (b >= 0 && bc.read_local(b, m)) {
-                        m.m[3][0] += 0.0044f * w.lip_w;
-                        m.m[3][1] += 0.0010f * w.lip_w;
+                        m.m[3][0] += pucker_fwd;
+                        m.m[3][1] += lower_dy;
                         bc.write_local(b, m);
                     }
                 }
-                for (uint32_t h : bone_hash::kInnerLipCenter) {
+                for (uint32_t h : bone_hash::kUpperInnerLip) {
                     const int32_t b = bc.find_bone(h);
                     Mat4 m{};
                     if (b >= 0 && bc.read_local(b, m)) {
-                        m.m[3][0] += 0.0034f * w.lip_w;
+                        m.m[3][0] += 0.0036f * w.lip_w + 0.0018f * w.lip_pulse;
+                        m.m[3][1] += 0.0010f * w.jaw_open;
                         bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kLowerInnerLip) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0036f * w.lip_w + 0.0018f * w.lip_pulse;
+                        m.m[3][1] -= 0.0036f * w.jaw_open;
+                        bc.write_local(b, m);
+                    }
+                }
+                if (w.jaw_open > 1e-4f) {
+                    for (uint32_t h : bone_hash::kLowerChinCenter) {
+                        const int32_t b = bc.find_bone(h);
+                        Mat4 m{};
+                        if (b >= 0 && bc.read_local(b, m)) {
+                            m.m[3][0] -= 0.0014f * w.jaw_open;
+                            m.m[3][1] -= 0.0052f * w.jaw_open;
+                            bc.write_local(b, m);
+                        }
                     }
                 }
                 for (uint32_t h : bone_hash::kLipCornerL) {
                     const int32_t b = bc.find_bone(h);
                     Mat4 m{};
                     if (b >= 0 && bc.read_local(b, m)) {
-                        m.m[3][0] += 0.0018f * w.lip_w;
-                        m.m[3][2] -= 0.0022f * w.lip_w; // pull left corner slightly toward midline
+                        m.m[3][0] += 0.0020f * w.lip_w + 0.0008f * w.lip_pulse;
+                        m.m[3][1] += 0.0022f * w.smile_w;
+                        m.m[3][2] += -0.0024f * w.lip_w + 0.0014f * w.smile_w;
                         bc.write_local(b, m);
                     }
                 }
@@ -10617,8 +11316,9 @@ void seh_publish_and_apply_kiss_pose(
                     const int32_t b = bc.find_bone(h);
                     Mat4 m{};
                     if (b >= 0 && bc.read_local(b, m)) {
-                        m.m[3][0] += 0.0018f * w.lip_w;
-                        m.m[3][2] += 0.0022f * w.lip_w; // pull right corner slightly toward midline
+                        m.m[3][0] += 0.0020f * w.lip_w + 0.0008f * w.lip_pulse;
+                        m.m[3][1] += 0.0022f * w.smile_w;
+                        m.m[3][2] += 0.0024f * w.lip_w - 0.0014f * w.smile_w;
                         bc.write_local(b, m);
                     }
                 }
@@ -11081,6 +11781,7 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
 
 void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks() noexcept {
     write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
+    write_expression_snapshot(MoodExpressionSnapshot{});
     void* player_pm = nullptr;
     void* spouse_pm = nullptr;
     const void* self_player = nullptr;
@@ -11095,6 +11796,8 @@ void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks() noexcept {
     seh_unhook_actor_pose_slots(true, player_pm);
     seh_unhook_actor_pose_slots(false, spouse_pm);
     kiss_ui_was_active_ = false;
+    pending_kiss_banter_ = false;
+    pending_kiss_banter_after_ms_ = 0;
 }
 
 bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms) {
@@ -11197,7 +11900,19 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
             write_kiss_state_snapshot(snap);
         }
     }
-    fire_spouse_banter(BanterEvent::AffectionKiss, cfg, now_ms, false);
+    spouse_voice_player().stop();
+    banter_overlay_.clear();
+    pending_kiss_banter_ = true;
+    const uint32_t dur_ms_clamped = std::clamp(cfg.kiss_duration_seconds, 3u, 10u) * 1000u;
+    pending_kiss_banter_after_ms_ = now_ms + static_cast<uint64_t>(dur_ms_clamped > 550u ? (dur_ms_clamped - 550u) : 2200u);
+    if (cfg.enable_companion_mind && spouse.spouse_char_idx != kInvalidIndex16) {
+        const WitchSchool ws = lookup_witch_school(spouse.spouse_char_idx);
+        {
+            std::lock_guard<std::mutex> lock(mind_mutex_);
+            last_mind_emotion_ = mind_engine_.record_event(spouse.spouse_char_idx, ws, MindEvent::Kiss, now_ms);
+        }
+        last_mind_spouse_char_idx_ = spouse.spouse_char_idx;
+    }
     nax::Logger::instance().info(
         "KissSpouse: started real lip-to-lip embrace with spouse actor=0x%X (duration=%us tilt=%u deg).",
         spouse.spouse_actor_key, cfg.kiss_duration_seconds, cfg.kiss_head_tilt_degrees);
@@ -11205,7 +11920,12 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
 }
 
 void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
-    if (!cfg.enabled || !cfg.enable_real_lip_kiss || !syms_.can_run_real_lip_kiss()) {
+    const bool need_voice_lip_sync = cfg.enable_banter && cfg.enable_custom_banter &&
+        cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
+    const bool need_pose_hooks = cfg.enabled && !cutscene_suppressed_ &&
+        (cfg.enable_real_lip_kiss || (cfg.enable_companion_mind && cfg.enable_mind_expressions) || need_voice_lip_sync) &&
+        syms_.can_run_real_lip_kiss();
+    if (!need_pose_hooks) {
         if (kiss_ui_was_active_ || is_lip_kiss_active() || has_any_active_pose_hook()) {
             stop_lip_kiss_and_restore_hooks();
         }
@@ -11238,6 +11958,17 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
                 }
             }
         }
+    }
+
+    if (!cfg.enable_real_lip_kiss) {
+        if (is_lip_kiss_active() || kiss_ui_was_active_ || pending_kiss_banter_) {
+            write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
+            pending_kiss_banter_ = false;
+            pending_kiss_banter_after_ms_ = 0;
+            kiss_ui_was_active_ = false;
+            publish_wardrobe_snapshot(cfg, true);
+        }
+        return;
     }
 
     KissRuntimeStateSnapshot snap{};
@@ -11315,10 +12046,643 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         const float horiz_dist = std::sqrt(d.x * d.x + d.z * d.z);
         if (horiz_dist > 0.40f) {
             snap.cancel_ms = now_ms;
+            pending_kiss_banter_ = false;
+            pending_kiss_banter_after_ms_ = 0;
             write_kiss_state_snapshot(snap);
             nax::Logger::instance().info("KissSpouse: player moved (%.2fm); easing out of embrace smoothly.", horiz_dist);
         }
     }
+}
+
+// ============================================================================
+// v1.13.0 Companion Mind (Read-Only Sensors, Persistent Mood, Utility AI)
+// ============================================================================
+namespace {
+
+bool seh_read_actor_hp_ratio(const ResolvedSpouseSymbols& syms, const void* actor_ptr, float& out_ratio) noexcept {
+    out_ratio = -1.0f;
+    if (!actor_ptr || !syms.can_read_actor_hp()) {
+        return false;
+    }
+    void* lock_holder = nullptr;
+    bool ok = false;
+    __try {
+        const auto* actor = reinterpret_cast<const uint8_t*>(actor_ptr);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+        if (!status_comp || reinterpret_cast<uintptr_t>(status_comp) < 0x10000u) return false;
+        const auto* stat_mgr = *reinterpret_cast<const uint8_t* const*>(status_comp + 0x18);
+        if (!stat_mgr || reinterpret_cast<uintptr_t>(stat_mgr) < 0x10000u) return false;
+
+        // Resolve HP stat key: *(*(*g_stat_config + 8) + 0x10) -> uint16_t[+0x80].
+        const auto* cfg_ptr = reinterpret_cast<const uint8_t*>(*syms.g_stat_config);
+        if (!cfg_ptr || reinterpret_cast<uintptr_t>(cfg_ptr) < 0x10000u) return false;
+        const auto* cfg_obj = *reinterpret_cast<const uint8_t* const*>(cfg_ptr);
+        if (!cfg_obj || reinterpret_cast<uintptr_t>(cfg_obj) < 0x10000u) return false;
+        const auto* cfg_sub = *reinterpret_cast<const uint8_t* const*>(cfg_obj + 0x08);
+        if (!cfg_sub || reinterpret_cast<uintptr_t>(cfg_sub) < 0x10000u) return false;
+        const auto* cfg_tbl = *reinterpret_cast<const uint8_t* const*>(cfg_sub + 0x10);
+        if (!cfg_tbl || reinterpret_cast<uintptr_t>(cfg_tbl) < 0x10000u) return false;
+        const uint16_t hp_stat_key = *reinterpret_cast<const uint16_t*>(cfg_tbl + 0x80);
+
+        const uint64_t time_offset = *reinterpret_cast<const uint64_t*>(syms.g_time_offset);
+        using FnGetTickTime = uint64_t(__fastcall*)();
+        const uint64_t now_tick = time_offset + reinterpret_cast<FnGetTickTime>(syms.fn_get_tick_time)();
+
+        // Resolve actor read lock object from stat_mgr->[0]->[+0x08]->[+0x08] and validate its vtable.
+        const auto* sm_owner = *reinterpret_cast<const uint8_t* const*>(stat_mgr);
+        if (!sm_owner || reinterpret_cast<uintptr_t>(sm_owner) < 0x10000u) return false;
+        const auto* lock_parent = *reinterpret_cast<const uint8_t* const*>(sm_owner + 0x08);
+        if (!lock_parent || reinterpret_cast<uintptr_t>(lock_parent) < 0x10000u) return false;
+        void* lock_obj = *reinterpret_cast<void* const*>(lock_parent + 0x08);
+        if (!lock_obj || reinterpret_cast<uintptr_t>(lock_obj) < 0x10000u) return false;
+        const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(lock_obj);
+        if (!lock_vt ||
+            !is_in_range(lock_vt[3], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+            return false;
+        }
+
+        using FnAcquireReadLock = void(__fastcall*)(void**, void*);
+        using FnGetCurrentStat = void(__fastcall*)(const void*, int64_t*, uint16_t, uint64_t);
+        using FnGetMaxStat = void(__fastcall*)(const void*, int64_t*, uint16_t);
+
+        int64_t cur_hp = 0;
+        int64_t max_hp = 0;
+
+        reinterpret_cast<FnAcquireReadLock>(syms.fn_actor_read_lock)(&lock_holder, lock_obj);
+        if (!lock_holder) {
+            return false;
+        }
+        reinterpret_cast<FnGetCurrentStat>(syms.fn_get_current_stat)(stat_mgr, &cur_hp, hp_stat_key, now_tick);
+        {
+            void* to_release = lock_holder;
+            lock_holder = nullptr;
+            seh_release_actor_read_lock(to_release);
+        }
+
+        reinterpret_cast<FnAcquireReadLock>(syms.fn_actor_read_lock)(&lock_holder, lock_obj);
+        if (!lock_holder) {
+            return false;
+        }
+        reinterpret_cast<FnGetMaxStat>(syms.fn_get_max_stat)(stat_mgr, &max_hp, hp_stat_key);
+        {
+            void* to_release = lock_holder;
+            lock_holder = nullptr;
+            seh_release_actor_read_lock(to_release);
+        }
+
+        if (max_hp > 0) {
+            const double ratio = static_cast<double>(cur_hp) / static_cast<double>(max_hp);
+            if (std::isfinite(ratio)) {
+                out_ratio = static_cast<float>(std::clamp(ratio, 0.0, 1.0));
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (lock_holder) {
+            void* to_release = lock_holder;
+            lock_holder = nullptr;
+            seh_release_actor_read_lock(to_release);
+        }
+        out_ratio = -1.0f;
+        ok = false;
+    }
+    return ok;
+}
+
+bool seh_read_actor_weather(const ResolvedSpouseSymbols& syms, const void* actor_ptr, uint32_t& out_mask) noexcept {
+    out_mask = 0;
+    if (!actor_ptr || !syms.can_read_actor_weather()) {
+        return false;
+    }
+    __try {
+        uint32_t mask = 0;
+        alignas(16) uint8_t extra_buf[32] = {};
+        using FnGetActorWeather = void(__fastcall*)(const void*, uint32_t*, void*);
+        reinterpret_cast<FnGetActorWeather>(syms.fn_get_actor_weather)(actor_ptr, &mask, extra_buf);
+        out_mask = mask;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_mask = 0;
+        return false;
+    }
+}
+
+bool seh_read_ingame_hour(const ResolvedSpouseSymbols& syms, int& out_hour) noexcept {
+    out_hour = -1;
+    if (!syms.can_read_ingame_time()) {
+        return false;
+    }
+    __try {
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_client_time_holder);
+        if (!gc || reinterpret_cast<uintptr_t>(gc) < 0x10000u) return false;
+        const auto* slot = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
+        if (!slot || reinterpret_cast<uintptr_t>(slot) < 0x10000u) return false;
+        const auto* time_obj = *reinterpret_cast<const uint8_t* const*>(slot);
+        if (!time_obj || reinterpret_cast<uintptr_t>(time_obj) < 0x10000u) return false;
+        // fn_get_ingame_time writes 32 bytes via vmovups ymm0; out[0]=day, out[1]=hour, out[2]=min, out[3]=sec.
+        alignas(32) uint32_t time_buf[8] = {};
+        using FnGetInGameTime = void*(__fastcall*)(const void*, void*);
+        reinterpret_cast<FnGetInGameTime>(syms.fn_get_ingame_time)(time_obj, time_buf);
+        if (time_buf[1] < 24u) {
+            out_hour = static_cast<int>(time_buf[1]);
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_hour = -1;
+        return false;
+    }
+}
+
+struct CutsceneQueryResult {
+    bool suppressed = false;
+    uint8_t ui_mode = 0xFFu;
+    bool ui_mode_cutscene_flag = false;
+    bool cutscene_mgr_playing = false;
+    uint32_t cutscene_id = 0;
+    bool quest_dialog_active = false;
+    uint16_t quest_dialog_idx = kInvalidIndex16;
+    const char* reason = "none";
+};
+
+constexpr uint64_t kPostCutsceneGraceMs = 2500u;
+
+CutsceneQueryResult seh_query_cutscene_or_dialogue_state(
+    const ResolvedSpouseSymbols& syms,
+    const void* /*self_player*/) noexcept {
+    CutsceneQueryResult out{};
+    if (!syms.can_detect_cutscene()) {
+        return out;
+    }
+
+    // Lock-free GameState read (mode_mgr + 0x30: 0=loading, 1=title, 2=charselect, 3=dataloading, 4=ingame-global, 5=logout).
+    if (syms.g_ui_mode_holder && syms.ui_mode_layout_verified) {
+        __try {
+            const auto* holder = reinterpret_cast<const uint8_t*>(*syms.g_ui_mode_holder);
+            if (holder && reinterpret_cast<uintptr_t>(holder) >= 0x10000u) {
+                const auto* mode_mgr = *reinterpret_cast<const uint8_t* const*>(holder + 0x20);
+                if (mode_mgr && reinterpret_cast<uintptr_t>(mode_mgr) >= 0x10000u) {
+                    out.ui_mode = mode_mgr[syms.ui_mode_current_offset];
+                    if (is_cutscene_suppressing_ui_mode(out.ui_mode)) {
+                        out.suppressed = true;
+                        out.reason = "GameState.LoadingOrMenu";
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out.ui_mode = 0xFFu;
+        }
+    }
+
+    return out;
+}
+
+BanterEvent map_mind_reaction_to_banter(MindEvent ev) noexcept {
+    switch (ev) {
+        case MindEvent::CombatStart:
+        case MindEvent::CombatOutnumbered:
+            return BanterEvent::CombatStart;
+        case MindEvent::CombatVictory:
+            return BanterEvent::CombatVictory;
+        case MindEvent::PlayerLowHp:
+        case MindEvent::SpouseLowHp:
+            return BanterEvent::PlayerLowHp;
+        case MindEvent::WardrobeChange:
+        case MindEvent::WardrobeHideSlot:
+            return BanterEvent::WardrobeChange;
+        case MindEvent::RideStart:
+            return BanterEvent::RideStart;
+        case MindEvent::WeatherHarsh:
+            return BanterEvent::WeatherHarsh;
+        case MindEvent::Nightfall:
+            return BanterEvent::Nightfall;
+        case MindEvent::ShopVisit:
+            return BanterEvent::ShopTease;
+        case MindEvent::ReunionLong:
+            return BanterEvent::Greeting;
+        default:
+            return BanterEvent::AutonomousAction;
+    }
+}
+
+} // namespace
+
+WitchSchool SpouseJobsBridge::lookup_witch_school(uint16_t char_idx) const noexcept {
+    if (char_idx == kInvalidIndex16) {
+        return WitchSchool::None;
+    }
+    const auto it = catalog_by_char_idx_.find(char_idx);
+    if (it == catalog_by_char_idx_.end()) {
+        return WitchSchool::None;
+    }
+    const auto& rec = catalog_[it->second];
+    return classify_witch_school(rec.char_name, rec.store_name);
+}
+
+void SpouseJobsBridge::record_mind_event_for_active_spouse(MindEvent ev, uint64_t now_ms) noexcept {
+    uint16_t cidx = last_mind_spouse_char_idx_;
+    if (cidx == kInvalidIndex16) {
+        cidx = wardrobe_last_spouse_char_idx_;
+    }
+    if (cidx == kInvalidIndex16) {
+        LiveMarriedSpouseInfo live{};
+        if (seh_find_live_married_spouse(syms_, 30.0f * 30.0f, live)) {
+            cidx = live.spouse_char_idx;
+        }
+    }
+    if (cidx == kInvalidIndex16) {
+        return;
+    }
+    last_mind_spouse_char_idx_ = cidx;
+    std::lock_guard<std::mutex> lock(mind_mutex_);
+    last_mind_emotion_ = mind_engine_.record_event(cidx, lookup_witch_school(cidx), ev, now_ms);
+}
+
+void SpouseJobsBridge::init_mind(const std::wstring& mind_ini_path) {
+    bool loaded = false;
+    size_t tracked = 0;
+    {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        mind_ini_path_ = mind_ini_path;
+        loaded = mind_engine_.load_file(mind_ini_path_);
+        tracked = mind_engine_.tracked_spouse_count();
+    }
+    nax::Logger::instance().info(
+        "CompanionMind initialized: loaded=%d trackedSpouses=%zu.",
+        loaded ? 1 : 0,
+        tracked);
+}
+
+void SpouseJobsBridge::flush_mind_state(uint64_t now_ms, bool force) {
+    std::lock_guard<std::mutex> lock(mind_mutex_);
+    mind_engine_.save_file_if_dirty(mind_ini_path_, now_ms, force);
+}
+
+bool SpouseJobsBridge::is_cutscene_or_dialogue_suppressed(uint64_t now_ms, bool include_post_grace) const noexcept {
+    return is_cutscene_suppressed_window(
+        cutscene_suppressed_,
+        now_ms,
+        cutscene_ended_ms_,
+        include_post_grace ? kPostCutsceneGraceMs : 0u);
+}
+
+void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
+    if (!syms_.can_detect_cutscene()) {
+        return;
+    }
+    RawPlayerState ps{};
+    const void* self_player = nullptr;
+    if (seh_read_player_state(syms_, ps) && ps.ready) {
+        self_player = ps.self_player;
+    }
+    const CutsceneQueryResult q = seh_query_cutscene_or_dialogue_state(syms_, self_player);
+    last_ui_mode_ = q.ui_mode;
+    last_cutscene_id_ = q.cutscene_id;
+    last_quest_dialog_idx_ = q.quest_dialog_idx;
+
+    if (q.suppressed && !cutscene_suppressed_) {
+        cutscene_suppressed_ = true;
+        banter_overlay_.clear();
+        spouse_voice_player().stop();
+        pending_summon_banter_ = false;
+        pending_kiss_banter_ = false;
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        if (is_lip_kiss_active() || has_any_active_pose_hook()) {
+            stop_lip_kiss_and_restore_hooks();
+        }
+        nax::Logger::instance().info(
+            "Cutscene/dialogue started (%s, uiMode=%u csFlag=%d csMgr=%d csId=%u qDlg=%d idx=%u): suppressing spouse banter, voice, and expressions.",
+            q.reason,
+            static_cast<unsigned>(q.ui_mode),
+            q.ui_mode_cutscene_flag ? 1 : 0,
+            q.cutscene_mgr_playing ? 1 : 0,
+            q.cutscene_id,
+            q.quest_dialog_active ? 1 : 0,
+            static_cast<unsigned>(q.quest_dialog_idx));
+    } else if (!q.suppressed && cutscene_suppressed_) {
+        cutscene_suppressed_ = false;
+        cutscene_ended_ms_ = now_ms;
+        nax::Logger::instance().info(
+            "Cutscene/dialogue ended (uiMode=%u): resuming spouse banter and Companion Mind after settle grace.",
+            static_cast<unsigned>(q.ui_mode));
+    }
+}
+
+void SpouseJobsBridge::log_companion_mind_diagnostics(const SpouseJobsConfig& cfg) noexcept {
+    const uint16_t cidx = (last_mind_spouse_char_idx_ != kInvalidIndex16)
+        ? last_mind_spouse_char_idx_
+        : wardrobe_last_spouse_char_idx_;
+    float player_hp = -1.0f;
+    float spouse_hp = -1.0f;
+    uint32_t weather_mask = 0;
+    bool weather_ok = false;
+    int ingame_hour = -1;
+    LiveMarriedSpouseInfo spouse{};
+    if (seh_find_live_married_spouse(syms_, 30.0f * 30.0f, spouse)) {
+        if (spouse.self_player) {
+            seh_read_actor_hp_ratio(syms_, spouse.self_player, player_hp);
+            weather_ok = seh_read_actor_weather(syms_, spouse.self_player, weather_mask);
+        }
+        if (spouse.spouse_actor) {
+            seh_read_actor_hp_ratio(syms_, spouse.spouse_actor, spouse_hp);
+        }
+    }
+    seh_read_ingame_hour(syms_, ingame_hour);
+    const uint32_t enemies = g_observed_enemy_count.load(std::memory_order_relaxed);
+
+    SpouseMindState snap{};
+    bool has_state = false;
+    {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        if (cidx != kInvalidIndex16) {
+            if (const auto* st = mind_engine_.find(cidx)) {
+                snap = *st;
+                has_state = true;
+            }
+        }
+    }
+    nax::Logger::instance().info(
+        "CompanionMind status: enabled=%d charIdx=%u hasState=%d emotion=%s personality=%s warmth=%.2f mood=%.2f tension=%.2f socialNeed=%.2f | sensors: pHP=%.0f%% sHP=%.0f%% weather=0x%X(ok=%d) hour=%d enemies=%u | cutscene: suppressed=%d uiMode=%u csId=%u qDlgIdx=%u | lastDecision='%s'",
+        cfg.enable_companion_mind ? 1 : 0,
+        static_cast<unsigned>(cidx),
+        has_state ? 1 : 0,
+        has_state ? spouse_emotion_name(classify_spouse_emotion(snap)) : "none",
+        has_state ? spouse_personality_name(snap.personality) : "none",
+        snap.warmth,
+        snap.mood,
+        snap.tension,
+        snap.social_need,
+        player_hp >= 0.0f ? (player_hp * 100.0f) : -1.0f,
+        spouse_hp >= 0.0f ? (spouse_hp * 100.0f) : -1.0f,
+        weather_mask,
+        weather_ok ? 1 : 0,
+        ingame_hour,
+        enemies,
+        cutscene_suppressed_ ? 1 : 0,
+        static_cast<unsigned>(last_ui_mode_),
+        last_cutscene_id_,
+        static_cast<unsigned>(last_quest_dialog_idx_),
+        last_mind_decision_reason_.c_str());
+}
+
+void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_companion_mind) {
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        return;
+    }
+    if (cutscene_suppressed_) {
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        return;
+    }
+
+    LiveMarriedSpouseInfo spouse{};
+    const bool found_near = seh_find_live_married_spouse(syms_, 30.0f * 30.0f, spouse);
+    uint16_t active_char_idx = found_near ? spouse.spouse_char_idx : last_mind_spouse_char_idx_;
+    if (active_char_idx == kInvalidIndex16) {
+        active_char_idx = wardrobe_last_spouse_char_idx_;
+    }
+    if (active_char_idx == kInvalidIndex16) {
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        return;
+    }
+    last_mind_spouse_char_idx_ = active_char_idx;
+
+    if (!has_seen_combat_mode_) {
+        has_seen_combat_mode_ = true;
+        last_seen_combat_mode_ = cfg.spouse_combat_mode;
+    } else if (last_seen_combat_mode_ != cfg.spouse_combat_mode) {
+        last_seen_combat_mode_ = cfg.spouse_combat_mode;
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        mind_engine_.record_event(
+            active_char_idx,
+            lookup_witch_school(active_char_idx),
+            cfg.spouse_combat_mode == SpouseCombatMode::Passive ? MindEvent::CombatModePassive : MindEvent::CombatModeFight,
+            now_ms);
+    }
+
+    // Whenever periodic SyncSpouseCombat is not actively polling the server shard (combat control off,
+    // Fight mode with aggro mirroring off, non-following spouse, or tactical pullback window), dispatch a
+    // read-only aggro probe (combat_passive=2) throttled to >= 2000ms so Companion Mind sees live enemy counts.
+    const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
+    const bool periodic_sync_active = cfg.enable_spouse_combat &&
+        (cfg.spouse_combat_mode == SpouseCombatMode::Passive ||
+         (spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !hold_back_active));
+    if (found_near && !periodic_sync_active && syms_.can_control_spouse_combat()) {
+        const bool probe_cd_ok = (last_mind_aggro_probe_ms_ == 0 ||
+            (now_ms >= last_mind_aggro_probe_ms_ && (now_ms - last_mind_aggro_probe_ms_) >= 2000u));
+        if (probe_cd_ok) {
+            RawPlayerState ps{};
+            if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16 && init_server_handler_once()) {
+                const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+                const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+                auto& slot = g_server_cmd_slots[slot_idx];
+                if (slot.ready_seq.load(std::memory_order_acquire) == 0u) {
+                    NaxServerSpouseCmd cmd{};
+                    cmd.seq = seq;
+                    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat);
+                    cmd.self_char_idx = ps.self_char_idx;
+                    cmd.combat_passive = 2u; // Read-only aggro probe
+                    slot.data = cmd;
+                    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+                    slot.ready_seq.store(seq, std::memory_order_release);
+                    NaxServerSpouseWireToken tok{};
+                    tok.seq = seq;
+                    tok.slot_idx = slot_idx;
+                    last_mind_aggro_probe_ms_ = now_ms;
+                    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+                        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+                        slot.ready_seq.store(0, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+    const bool enemy_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
+    const uint32_t live_enemies = enemy_fresh ? g_observed_enemy_count.load(std::memory_order_relaxed) : 0u;
+
+    float player_hp = -1.0f;
+    float spouse_hp = -1.0f;
+    uint32_t weather_mask = 0;
+    bool weather_ok = false;
+    int ingame_hour = -1;
+
+    if (found_near && spouse.self_player) {
+        seh_read_actor_hp_ratio(syms_, spouse.self_player, player_hp);
+        if (spouse.spouse_actor) {
+            seh_read_actor_hp_ratio(syms_, spouse.spouse_actor, spouse_hp);
+        }
+        weather_ok = seh_read_actor_weather(syms_, spouse.self_player, weather_mask);
+    }
+    seh_read_ingame_hour(syms_, ingame_hour);
+
+    const WitchSchool school = lookup_witch_school(active_char_idx);
+    const uint16_t desired_weapon_idx = (cfg.spouse_weapon_item_key != 0)
+        ? resolve_item_idx_by_key(cfg.spouse_weapon_item_key)
+        : kInvalidIndex16;
+
+    MindSensorInput in{};
+    in.now_ms = now_ms;
+    in.spouse_char_idx = active_char_idx;
+    in.witch_school = school;
+    in.spouse_present = found_near;
+    in.is_following = spouse_following_;
+    in.combat_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
+    in.is_mounted = (spouse_mounted_vehicle_key_ != 0);
+    in.kiss_active = is_lip_kiss_active();
+    in.shop_open = spouse_shop_session_active_;
+    in.dist_to_player_m = found_near ? std::sqrt(std::max(0.0f, spouse.dist_sq)) : 999.0f;
+    in.enemy_count = live_enemies;
+    in.player_hp_ratio = player_hp;
+    in.spouse_hp_ratio = spouse_hp;
+    in.weather_mask = weather_mask;
+    in.weather_valid = weather_ok;
+    in.ingame_hour = ingame_hour;
+    in.enable_mind = cfg.enable_companion_mind;
+    in.enable_autonomy = cfg.enable_mind_autonomy;
+    in.allow_autonomous_combat = cfg.mind_allow_autonomous_combat;
+    in.allow_autonomous_affection = cfg.mind_allow_autonomous_affection && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss();
+    in.has_configured_weapon = (desired_weapon_idx != kInvalidIndex16);
+    in.weapon_already_equipped = (found_near && last_equipped_actor_key_ == spouse.spouse_actor_key && last_equipped_item_idx_ == desired_weapon_idx);
+    in.autonomy_cooldown_sec = cfg.mind_autonomy_cooldown_seconds;
+
+    MindTickResult res{};
+    MoodExpressionSnapshot expr_snap{};
+    {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        res = mind_engine_.tick(in);
+        if (res.state_valid && found_near && cfg.enable_mind_expressions && cfg.mind_expression_intensity_percent > 0u) {
+            const float scale = static_cast<float>(cfg.mind_expression_intensity_percent) * 0.01f;
+            if (const auto* st = mind_engine_.find(active_char_idx)) {
+                const float elapsed_sec = static_cast<float>(now_ms % 3600000ull) * 0.001f;
+                expr_snap.pose = compute_expression_pose(*st, elapsed_sec, in.dist_to_player_m, live_enemies > 0, scale);
+                expr_snap.active = true;
+            }
+        }
+    }
+    if (!res.state_valid) {
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        return;
+    }
+
+    const SpouseEmotion prev_emo = last_mind_emotion_;
+    last_mind_emotion_ = res.emotion;
+
+    if (found_near && !logged_mind_sensors_once_) {
+        logged_mind_sensors_once_ = true;
+        SpouseMindState snap{};
+        {
+            std::lock_guard<std::mutex> lock(mind_mutex_);
+            if (const auto* st = mind_engine_.find(active_char_idx)) {
+                snap = *st;
+            }
+        }
+        nax::Logger::instance().info(
+            "CompanionMind live sensors: charIdx=%u emotion=%s personality=%s warmth=%.2f mood=%.2f pHP=%.0f%% sHP=%.0f%% weather=0x%X(ok=%d) hour=%d enemies=%u uiMode=%u csSuppressed=%d.",
+            static_cast<unsigned>(active_char_idx),
+            spouse_emotion_name(res.emotion),
+            spouse_personality_name(snap.personality),
+            snap.warmth,
+            snap.mood,
+            player_hp >= 0.0f ? (player_hp * 100.0f) : -1.0f,
+            spouse_hp >= 0.0f ? (spouse_hp * 100.0f) : -1.0f,
+            weather_mask,
+            weather_ok ? 1 : 0,
+            ingame_hour,
+            live_enemies,
+            static_cast<unsigned>(last_ui_mode_),
+            cutscene_suppressed_ ? 1 : 0);
+    }
+
+    // 1. Publish continuous facial expression snapshot to lock-free PoseModifier box.
+    write_expression_snapshot(expr_snap);
+
+    const bool cutscene_window = is_cutscene_or_dialogue_suppressed(now_ms, true);
+
+    // 2. Fire context-aware reaction banter on mood/combat/HP/weather/night/reunion transitions.
+    bool spoke_this_tick = false;
+    if (!cutscene_window && cfg.enable_mind_reactions && res.reaction.triggered) {
+        const BanterEvent bev = map_mind_reaction_to_banter(res.reaction.event);
+        spoke_this_tick = fire_spouse_banter(bev, cfg, now_ms, res.reaction.high_priority);
+    }
+
+    // 3. Execute autonomous Utility AI decision when triggered, committing cooldowns ONLY if acted == true.
+    if (!cutscene_window && cfg.enable_mind_autonomy && res.decision.kind != AutonomousDecisionKind::None) {
+        bool acted = false;
+        switch (res.decision.kind) {
+            case AutonomousDecisionKind::CastProtectiveBlessing:
+                if (school != WitchSchool::None && syms_.fn_apply_self_skill) {
+                    acted = request_cast_witch_magic(cfg, school, now_ms);
+                }
+                break;
+            case AutonomousDecisionKind::EquipCombatWeapon:
+                acted = request_equip_spouse_weapon(cfg, now_ms, false);
+                break;
+            case AutonomousDecisionKind::HoldBackCombat: {
+                SpouseJobsConfig passive_tmp = cfg;
+                passive_tmp.spouse_combat_mode = SpouseCombatMode::Passive;
+                acted = request_sync_spouse_combat(passive_tmp, now_ms);
+                if (acted) {
+                    mind_hold_back_until_ms_ = now_ms + 12000u;
+                }
+                break;
+            }
+            case AutonomousDecisionKind::PressCombatAggro: {
+                if (cfg.enable_spouse_combat && cfg.sync_player_aggro_in_fight_mode) {
+                    SpouseJobsConfig fight_tmp = cfg;
+                    fight_tmp.spouse_combat_mode = SpouseCombatMode::Fight;
+                    acted = request_sync_spouse_combat(fight_tmp, now_ms);
+                    if (acted) {
+                        mind_hold_back_until_ms_ = 0;
+                    }
+                }
+                break;
+            }
+            case AutonomousDecisionKind::InitiateAffection:
+                acted = request_kiss_spouse(cfg, now_ms);
+                break;
+            case AutonomousDecisionKind::None:
+            default:
+                break;
+        }
+        if (acted) {
+            {
+                std::lock_guard<std::mutex> lock(mind_mutex_);
+                mind_engine_.commit_decision(active_char_idx, res.decision.kind, now_ms);
+            }
+            last_mind_decision_reason_ = res.decision.reason ? res.decision.reason : "";
+            nax::Logger::instance().info(
+                "CompanionMind decision: kind=%u emotion=%s score=%.2f reason='%s' (enemies=%u pHP=%.0f%% sHP=%.0f%% hr=%d w=0x%X).",
+                static_cast<unsigned>(res.decision.kind),
+                spouse_emotion_name(res.emotion),
+                res.decision.score,
+                last_mind_decision_reason_.c_str(),
+                live_enemies,
+                player_hp >= 0.0f ? (player_hp * 100.0f) : -1.0f,
+                spouse_hp >= 0.0f ? (spouse_hp * 100.0f) : -1.0f,
+                ingame_hour,
+                weather_mask);
+            if (!spoke_this_tick && cfg.enable_mind_reactions &&
+                res.decision.kind != AutonomousDecisionKind::InitiateAffection) {
+                fire_spouse_banter(BanterEvent::AutonomousAction, cfg, now_ms, false);
+            }
+        }
+    }
+
+    // 4. Refresh Hub UI live mood readout if Hub is visible and mood changed or 2s elapsed.
+    if (wardrobe_overlay_.is_visible() &&
+        (prev_emo != res.emotion || last_mind_hud_push_ms_ == 0 ||
+         (now_ms >= last_mind_hud_push_ms_ && (now_ms - last_mind_hud_push_ms_) >= 2000u))) {
+        last_mind_hud_push_ms_ = now_ms;
+        publish_wardrobe_snapshot(cfg, true);
+    }
+
+    // 5. Periodically persist NaxSpouseMind.ini atomically when dirty.
+    flush_mind_state(now_ms, false);
 }
 
 } // namespace nax::sj

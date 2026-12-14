@@ -407,6 +407,11 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         g_bridge.hide_wardrobe_overlay();
         return;
     }
+    static uint64_t g_last_cutscene_poll_ms = 0;
+    if (g_last_cutscene_poll_ms == 0 || (now_ms >= g_last_cutscene_poll_ms && (now_ms - g_last_cutscene_poll_ms) >= 100u)) {
+        g_last_cutscene_poll_ms = now_ms;
+        g_bridge.update_cutscene_suppression(now_ms);
+    }
     if (menu_pressed) {
         g_bridge.toggle_hub_overlay(g_cfg);
         if (g_cfg.audio_feedback) {
@@ -535,12 +540,14 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
         }
     }
-    if (kiss_pressed && g_cfg.enabled && g_cfg.enable_real_lip_kiss) {
+    if (kiss_pressed && g_cfg.enabled && g_cfg.enable_real_lip_kiss && !g_bridge.is_cutscene_suppressed_now()) {
         if (g_bridge.request_kiss_spouse(g_cfg, now_ms) && g_cfg.audio_feedback) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
         }
     }
-    g_bridge.update_lip_kiss(g_cfg, now_ms);
+    if (!g_bridge.is_cutscene_suppressed_now()) {
+        g_bridge.update_lip_kiss(g_cfg, now_ms);
+    }
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -550,6 +557,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         g_last_guard_ms = now_ms;
         g_bridge.run_live_dynamic_guard(g_cfg, now_ms);
         g_bridge.update_spouse_combat_and_mount(g_cfg, now_ms);
+        g_bridge.update_mind(g_cfg, now_ms);
         g_bridge.update_banter(g_cfg, now_ms);
     }
 }
@@ -569,7 +577,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.10.8 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v2.0.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -594,7 +602,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         Sleep(100);
     }
     if (g_stop_requested.load(std::memory_order_acquire)) {
-        g_bridge.shutdown_wardrobe_ui();
+        g_bridge.flush_mind_state(GetTickCount64(), true);
+    g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
@@ -606,7 +615,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const uintptr_t exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_bridge.initialize(exe_base)) {
         nax::Logger::instance().error("Symbol resolution failed; Nax-SpouseJobs remains idle.");
-        g_bridge.shutdown_wardrobe_ui();
+        g_bridge.flush_mind_state(GetTickCount64(), true);
+    g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
@@ -622,7 +632,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
             reinterpret_cast<LPCWSTR>(&nax_sj_simulation_tick_hook),
             &pinned_mod)) {
         nax::Logger::instance().error("Failed to pin NaxSpouseJobs.asi before hooking (err=%lu).", GetLastError());
-        g_bridge.shutdown_wardrobe_ui();
+        g_bridge.flush_mind_state(GetTickCount64(), true);
+    g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
         if (thread_ref) {
@@ -634,6 +645,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     sync_hotkeys();
     g_bridge.init_banter(dir + L"\\NaxSpouseBanter.ini");
     g_bridge.init_wardrobe(dir + L"\\NaxSpouseOutfits.ini");
+    g_bridge.init_mind(dir + L"\\NaxSpouseMind.ini");
 
     bool logged_ready = false;
     bool seen_game_hwnd = false;
@@ -665,6 +677,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
         Sleep(1000);
     }
 
+    g_bridge.flush_mind_state(GetTickCount64(), true);
     g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();

@@ -3,6 +3,7 @@
 #include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_kiss.h"
+#include "sj_mind.h"
 #include "sj_model.h"
 #include "sj_subtitle_overlay.h"
 #include "sj_wardrobe.h"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -123,6 +125,20 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_pose_modifier_lookat = 0;
     uintptr_t vt_pose_modifier_eyeblink = 0;
     uint32_t scene_pose_mod_mgr_offset = 0u;
+
+    // Optional v1.13.0 Companion Mind read-only world/HP sensors (zero code patches).
+    uintptr_t g_time_offset = 0;
+    uintptr_t fn_get_tick_time = 0;
+    void** g_stat_config = nullptr;
+    uintptr_t fn_get_current_stat = 0;
+    uintptr_t fn_get_max_stat = 0;
+    uintptr_t fn_get_actor_weather = 0;
+    void** g_client_time_holder = nullptr;
+    uintptr_t fn_get_ingame_time = 0;
+
+    // Optional read-only GameState loading/menu suppression sensor (mode_mgr + 0x30, verified from 0x785328: 4=ingame-global).
+    uint32_t ui_mode_current_offset = 0x30u;
+    bool ui_mode_layout_verified = false;
 
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
@@ -246,6 +262,27 @@ struct ResolvedSpouseSymbols {
                scene_pose_mod_mgr_offset >= 0x100u &&
                scene_pose_mod_mgr_offset <= 0x1000u;
     }
+
+    bool can_read_actor_hp() const noexcept {
+        return g_time_offset != 0 &&
+               fn_get_tick_time != 0 &&
+               g_stat_config != nullptr &&
+               fn_get_current_stat != 0 &&
+               fn_get_max_stat != 0 &&
+               fn_actor_read_lock != 0;
+    }
+
+    bool can_read_actor_weather() const noexcept {
+        return fn_get_actor_weather != 0;
+    }
+
+    bool can_read_ingame_time() const noexcept {
+        return g_client_time_holder != nullptr && fn_get_ingame_time != 0;
+    }
+
+    bool can_detect_cutscene() const noexcept {
+        return g_ui_mode_holder != nullptr && ui_mode_layout_verified;
+    }
 };
 
 enum class SpouseServiceKind : uint8_t {
@@ -361,6 +398,16 @@ public:
     bool request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms);
     void update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept;
     bool is_lip_kiss_active() const noexcept;
+
+    // v1.13.0: Companion Mind (emotions, procedural expressions, world reactions, and autonomous Utility AI).
+    void init_mind(const std::wstring& mind_ini_path);
+    void update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    void flush_mind_state(uint64_t now_ms, bool force = false);
+
+    // v1.13.1: Read-only cutscene and NPC dialogue suppression (silences banter, voice, subtitles, and expressions).
+    void update_cutscene_suppression(uint64_t now_ms) noexcept;
+    bool is_cutscene_suppressed_now() const noexcept { return cutscene_suppressed_; }
+    bool is_cutscene_or_dialogue_suppressed(uint64_t now_ms, bool include_post_grace = true) const noexcept;
 
     // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
     void init_wardrobe(const std::wstring& outfits_ini_path);
@@ -484,6 +531,8 @@ private:
     uint16_t failed_auto_equip_item_idx_ = kInvalidIndex16;
     uint32_t failed_auto_mount_spouse_key_ = 0;
     uint32_t failed_auto_mount_vehicle_key_ = 0;
+    uint32_t auto_mounted_spouse_key_ = 0;
+    uint32_t auto_mounted_vehicle_key_ = 0;
     uint64_t last_weapon_equip_ms_ = 0;
     uint64_t last_combat_sync_ms_ = 0;
     uint64_t last_ride_cmd_ms_ = 0;
@@ -554,6 +603,7 @@ private:
         uint32_t last_entry_cursor = 0;
     };
     std::wstring banter_ini_path_;
+    std::wstring voices_dir_;
     FILETIME banter_ini_mtime_{};
     uint64_t last_banter_reload_check_ms_ = 0;
     BanterScheduler banter_scheduler_{};
@@ -562,6 +612,8 @@ private:
     bool spouse_was_near_for_greeting_ = false;
     bool pending_summon_banter_ = false;
     uint64_t pending_summon_banter_after_ms_ = 0;
+    bool pending_kiss_banter_ = false;
+    uint64_t pending_kiss_banter_after_ms_ = 0;
     uint64_t banter_rng_counter_ = 1;
 
     // v1.6.0 Spouse Wardrobe state (simulation thread + Dark-Mode interactive overlay).
@@ -622,6 +674,28 @@ private:
         float head_tilt_deg,
         uint64_t now_ms) noexcept;
     void stop_lip_kiss_and_restore_hooks() noexcept;
+
+    // v1.13.0 Companion Mind runtime state.
+    mutable std::mutex mind_mutex_;
+    std::wstring mind_ini_path_;
+    SpouseMindEngine mind_engine_{};
+    SpouseEmotion last_mind_emotion_ = SpouseEmotion::Calm;
+    uint16_t last_mind_spouse_char_idx_ = kInvalidIndex16;
+    std::string last_mind_decision_reason_;
+    uint64_t last_mind_hud_push_ms_ = 0;
+    uint64_t last_mind_aggro_probe_ms_ = 0;
+    uint64_t mind_hold_back_until_ms_ = 0;
+    bool has_seen_combat_mode_ = false;
+    SpouseCombatMode last_seen_combat_mode_ = SpouseCombatMode::Fight;
+    bool logged_mind_sensors_once_ = false;
+    bool cutscene_suppressed_ = false;
+    uint64_t cutscene_ended_ms_ = 0;
+    uint8_t last_ui_mode_ = 0xFFu;
+    uint32_t last_cutscene_id_ = 0;
+    uint16_t last_quest_dialog_idx_ = kInvalidIndex16;
+    WitchSchool lookup_witch_school(uint16_t char_idx) const noexcept;
+    void record_mind_event_for_active_spouse(MindEvent ev, uint64_t now_ms) noexcept;
+    void log_companion_mind_diagnostics(const SpouseJobsConfig& cfg) noexcept;
 };
 
 } // namespace nax::sj
