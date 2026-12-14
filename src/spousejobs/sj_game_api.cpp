@@ -119,6 +119,8 @@ static std::atomic<uint32_t> g_hooked_inter_handler_count{0};
 static std::atomic<bool> g_stage_bypass_active{false};
 static std::atomic<uint16_t> g_stage_bypass_keys[3]{kInvalidIndex16, kInvalidIndex16, kInvalidIndex16};
 static std::atomic<uint64_t> g_stage_bypass_char_bitset[1024]{};
+static std::atomic<uint32_t> g_stage_hook_calls{0};
+static std::atomic<uint32_t> g_stage_hook_stage_errs{0};
 static std::atomic<uint32_t> g_stage_bypass_hit_count{0};
 
 bool seh_read_stage_bypass_target(const void* target_actor, const uint16_t* inter_key_ptr,
@@ -130,7 +132,7 @@ bool seh_read_stage_bypass_target(const void* target_actor, const uint16_t* inte
         out_key = *inter_key_ptr;
         const auto* ta = reinterpret_cast<const uint8_t*>(target_actor);
         const auto* tinfo = *reinterpret_cast<const uint8_t* const*>(ta + 0x88);
-        if (!tinfo || tinfo[1] != 1u) return false; // NPC / Character actors only
+        if (!tinfo || tinfo[1] == 0u || tinfo[1] == kActorTypeGimmick) return false; // Exclude null/gimmick actors; match seh_probe_loaded_npc
         const auto* comps = *reinterpret_cast<const uint8_t* const*>(ta + 0x68);
         const auto* status = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
         if (!status) return false;
@@ -158,6 +160,7 @@ void __fastcall nax_sj_handler_check_can_interact_hook(
     if (orig_fn == 0) {
         return;
     }
+    g_stage_hook_calls.fetch_add(1u, std::memory_order_relaxed);
     reinterpret_cast<FnHandlerCheckCanInteract>(orig_fn)(
         handler, self_player, target_actor, inter_key_ptr, out_res);
 
@@ -168,6 +171,7 @@ void __fastcall nax_sj_handler_check_can_interact_hook(
     if (out_res->state != 0u || out_res->err_code != kErrNoInvalidStageInteraction) {
         return;
     }
+    g_stage_hook_stage_errs.fetch_add(1u, std::memory_order_relaxed);
     uint16_t key = kInvalidIndex16;
     uint16_t char_idx = kInvalidIndex16;
     if (!seh_read_stage_bypass_target(target_actor, inter_key_ptr, key, char_idx)) {
@@ -6015,9 +6019,11 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                 seh_read_char_interaction_array(spouse_cp, kCharInfoExtInteractionsPtrOffset, p218, c218, cap218);
                 seh_read_char_interact_entries_vec(spouse_cp, p2e0, c2e0);
                 nax::Logger::instance().info(
-                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u stageHooks=%u stageBypassHits=%u",
+                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u stageHooks=%u stageCalls=%u stageErrs=%u stageBypassHits=%u",
                     cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0,
                     g_hooked_inter_handler_count.load(std::memory_order_acquire),
+                    g_stage_hook_calls.load(std::memory_order_relaxed),
+                    g_stage_hook_stage_errs.load(std::memory_order_relaxed),
                     g_stage_bypass_hit_count.load(std::memory_order_relaxed));
                 for (uint32_t e = 0; e < c2e0 && e < 24u; ++e) {
                     uint16_t ek = kInvalidIndex16;
@@ -6097,6 +6103,12 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                         cond_desc.c_str());
                 }
             }
+            nax::Logger::instance().info(
+                "StageInteractionBypass post-audit: hooks=%u calls=%u stageErrs=%u bypassed=%u",
+                g_hooked_inter_handler_count.load(std::memory_order_acquire),
+                g_stage_hook_calls.load(std::memory_order_relaxed),
+                g_stage_hook_stage_errs.load(std::memory_order_relaxed),
+                g_stage_bypass_hit_count.load(std::memory_order_relaxed));
         }
     }
 }
