@@ -95,6 +95,40 @@ bool is_current_process_foreground() noexcept {
     return pid == GetCurrentProcessId();
 }
 
+struct EnumMainWinCtx {
+    DWORD pid = 0;
+    bool found = false;
+};
+
+BOOL CALLBACK enum_main_game_win_proc(HWND hwnd, LPARAM lp) noexcept {
+    auto* ctx = reinterpret_cast<EnumMainWinCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid || !IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0) {
+        return TRUE;
+    }
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) {
+        return TRUE;
+    }
+    if ((rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 200) {
+        ctx->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool has_visible_game_main_window() noexcept {
+    EnumMainWinCtx ctx{};
+    ctx.pid = GetCurrentProcessId();
+    EnumWindows(&enum_main_game_win_proc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
 void sync_hotkeys() noexcept {
     g_prev_menu_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_menu);
     g_prev_toggle_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle);
@@ -480,7 +514,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.8.1 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.9.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -547,6 +581,8 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     g_bridge.init_wardrobe(dir + L"\\NaxSpouseOutfits.ini");
 
     bool logged_ready = false;
+    bool seen_game_hwnd = false;
+    bool tearing_down_on_window_close = false;
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         if (!logged_ready) {
             if (g_bridge.ensure_tick_vtable_hook(&nax_sj_simulation_tick_hook, g_orig_tick_fn)) {
@@ -559,6 +595,17 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
                 continue;
             }
         }
+        const bool has_win = has_visible_game_main_window();
+        if (has_win) {
+            seen_game_hwnd = true;
+        } else if (seen_game_hwnd) {
+            nax::Logger::instance().info("Main game window closed; shutting down overlay threads cleanly.");
+            nax::Logger::instance().flush();
+            g_stop_requested.store(true, std::memory_order_release);
+            g_bridge.notify_shutdown();
+            tearing_down_on_window_close = true;
+            break;
+        }
         nax::Logger::instance().flush_if_dirty();
         Sleep(1000);
     }
@@ -566,7 +613,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     g_bridge.shutdown_wardrobe_ui();
     g_bridge.shutdown_banter_ui();
     nax::Logger::instance().shutdown();
-    if (thread_ref) {
+    if (!tearing_down_on_window_close && thread_ref) {
         FreeLibraryAndExitThread(thread_ref, 0);
     }
     return 0;

@@ -289,6 +289,30 @@ def run_all(exe_path: str) -> int:
         assert code[o_off - 0x97 : o_off - 0x92] == bytes.fromhex("44 89 4C 24 20")
         assert_in_code(cva + o_off - 0x97, "fn_vehicle_ride_off")
 
+        o_rstat = find_unique(
+            code, cva,
+            "48 8B CB E8 ?? ?? ?? ?? 0F B7 5D 57 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
+        )
+        assert code[o_rstat + 0x03] == 0xE8
+        assert code[o_rstat + 0x0E : o_rstat + 0x11] == bytes.fromhex("48 8B 0D")
+        assert code[o_rstat + 0x15] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_rstat + 0x03, 1, 5), "fn_get_actor_ride_stat_idx")
+        assert_writable(rip_rel(code, cva, o_rstat + 0x0E, 3, 7), "g_ride_stat_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_rstat + 0x15, 1, 5), "fn_get_ride_stat_info")
+
+        o_pfollow = find_unique(
+            code, cva,
+            "48 8D 15 ?? ?? ?? ?? 48 8D 4D 00 E8 ?? ?? ?? ?? 48 8B D0 48 8D 8D D0 00 00 00 E8 ?? ?? ?? ??"
+        )
+        assert code[o_pfollow : o_pfollow + 3] == bytes.fromhex("48 8D 15")
+        assert code[o_pfollow + 0x0B] == 0xE8
+        assert code[o_pfollow + 0x1A] == 0xE8
+        assert code[o_pfollow + 0x48] == 0xE8
+        assert_in_module(rip_rel(code, cva, o_pfollow, 3, 7), "g_ai_event_on_party_join_follow")
+        assert_in_code(rip_rel(code, cva, o_pfollow + 0x0B, 1, 5), "fn_make_ai_event_key")
+        assert_in_code(rip_rel(code, cva, o_pfollow + 0x1A, 1, 5), "fn_init_ai_event_payload")
+        assert_in_code(rip_rel(code, cva, o_pfollow + 0x48, 1, 5), "fn_send_actor_ai_event")
+
     def test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely():
         o_app = find_unique(
             code, cva,

@@ -63,13 +63,28 @@ struct SpouseOutfitPreset {
     }
 };
 
+constexpr size_t kMaxPartEngineSlots = 16;
+
 struct WardrobePartItem {
     std::string name;         // Exact engine PartPrefab key (e.g. "cd_phw_00_ub_0002")
     std::string label;        // Readable display label
     WardrobeSlot slot = WardrobeSlot::UpperBody;
     NpcGender gender = NpcGender::Unknown;
     void* engine_pa_str = nullptr; // Engine-owned PAString* from AppearanceTableLoader::_partPrefabMap
-    uint32_t engine_slot_id = 0xFFFFFFFFu; // Real engine part_slot_id from PartPrefab*+0x00 (verified at 0x30FEC0F)
+    std::array<uint32_t, kMaxPartEngineSlots> engine_slot_ids{};
+    uint8_t engine_slot_id_count = 0;
+
+    bool uses_engine_slot_id(uint32_t sid) const noexcept {
+        if (sid == 0xFFFFFFFFu) {
+            return false;
+        }
+        for (uint8_t i = 0; i < engine_slot_id_count && i < kMaxPartEngineSlots; ++i) {
+            if (engine_slot_ids[i] == sid) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct WardrobeOutfitStore {

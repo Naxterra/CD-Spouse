@@ -73,6 +73,18 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_ride_on_execute = 0;
     uintptr_t fn_vehicle_ride_off = 0;
 
+    // v1.9.0 ClientField proximity list offsets, RideStatInfo lookup, and OnPartyJoin_Follow AI event symbols.
+    uint32_t prox_entries_off = 0x2F8;
+    uint32_t prox_count_off = 0x300;
+    uint32_t prox_ready_off = 0x308;
+    uintptr_t fn_get_actor_ride_stat_idx = 0;
+    void** g_ride_stat_info_mgr = nullptr;
+    uintptr_t fn_get_ride_stat_info = 0;
+    uintptr_t g_ai_event_on_party_join_follow = 0;
+    uintptr_t fn_make_ai_event_key = 0;
+    uintptr_t fn_init_ai_event_payload = 0;
+    uintptr_t fn_send_actor_ai_event = 0;
+
     // Optional v1.6.0 Spouse Wardrobe (AppearanceTableLoader + CharacterPartManager::changePartPrefabs, zero code patches).
     void** g_appearance_mgr = nullptr;
     uintptr_t fn_change_part_prefabs = 0;
@@ -150,9 +162,9 @@ struct ResolvedSpouseSymbols {
         return can_dispatch_server_dynamic_guard() &&
                fn_get_active_living_together_entry != 0 &&
                g_vehicle_info_mgr != nullptr &&
-               fn_ride_on_init != 0 &&
-               fn_ride_on_execute != 0 &&
-               fn_vehicle_ride_off != 0;
+               g_ride_stat_info_mgr != nullptr &&
+               fn_get_actor_ride_stat_idx != 0 &&
+               fn_get_ride_stat_info != 0;
     }
 
     bool can_customize_spouse_wardrobe() const noexcept {
@@ -176,6 +188,13 @@ struct PatchedVehicleSeatEntry {
     uint8_t* active_ptr = nullptr;
     uint32_t active_cap = 0;
     bool uses_foreign_buffer = false;
+    bool is_patched = false;
+};
+
+struct PatchedRideStatEntry {
+    uint16_t ride_stat_idx = kInvalidIndex16;
+    uint8_t* ride_stat_ptr = nullptr;
+    uint8_t orig_max_seats = 1;
     bool is_patched = false;
 };
 
@@ -318,6 +337,7 @@ private:
 
     // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).
     std::unordered_map<uint16_t, PatchedVehicleSeatEntry> patched_vehicle_seats_;
+    std::unordered_map<uint16_t, PatchedRideStatEntry> patched_ride_stats_;
     std::unordered_map<uint32_t, uint16_t> vehicle_idx_by_key_;
     std::vector<std::unique_ptr<uint8_t[]>> retired_vehicle_seat_buffers_;
     uint32_t cached_weapon_item_key_ = 0;
@@ -341,6 +361,7 @@ private:
     std::vector<RomanceInteractionEntry> vanilla_romance_interactions_;
     std::vector<RomanceInteractionEntry> companion_order_interactions_;
     std::vector<RomanceInteractionEntry> active_romance_interactions_;
+    uint16_t generic_talk_interaction_idx_ = kInvalidIndex16;
     uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
     std::string affection_buff_skill_name_;
     uint64_t last_summon_ms_ = 0;
@@ -391,10 +412,11 @@ private:
     std::unordered_map<uint16_t, std::unordered_map<uint32_t, std::vector<std::string>>> vanilla_parts_by_slot_id_;
     // Tracks which engine part_slot_ids were stripped by each UI WardrobeSlot so Reset Slot / Reset All always restores them even after HideSlot.
     std::unordered_map<uint16_t, std::array<std::vector<uint32_t>, kWardrobeSlotCount>> overridden_slot_ids_by_char_idx_;
-    // Maps every PartPrefab name in AppearanceTableLoader (including unclassified unique NPC meshes) -> {pa_str, slot_id}.
+    // Maps every PartPrefab name in AppearanceTableLoader (including unclassified unique NPC meshes) -> {pa_str, slot_ids}.
     struct RawCatalogPartRef {
         void* pa_str = nullptr;
-        uint32_t engine_slot_id = 0xFFFFFFFFu;
+        std::array<uint32_t, kMaxPartEngineSlots> engine_slot_ids{};
+        uint8_t engine_slot_id_count = 0;
     };
     std::unordered_map<std::string, RawCatalogPartRef> all_catalog_parts_by_name_;
     bool interaction_check_probed_ = false;

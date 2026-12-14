@@ -280,6 +280,9 @@ LRESULT CALLBACK BanterSubtitleOverlay::wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
     switch (msg) {
         case WM_TIMER:
             if (wp == kTimerTickId && self) {
+                if (!self->active_hint_.load(std::memory_order_acquire) && !IsWindowVisible(hwnd)) {
+                    return 0;
+                }
                 self->render_layered(hwnd);
             }
             return 0;
@@ -365,10 +368,12 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
     uint8_t target_opacity = 225;
     uint32_t bottom_offset_px = 110;
     bool active = false;
+    bool was_dirty = false;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
         active = active_;
+        was_dirty = dirty_;
         if (active) {
             speaker = speaker_w_;
             text = text_w_;
@@ -503,10 +508,11 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
         RECT r_body{pad_x, cur_y, win_w - pad_x, win_h - pad_y};
         composite_text(font_body_, text, r_body, DT_CENTER | DT_WORDBREAK, 244, 246, 250);
 
-        // Compute smooth fade-in / fade-out alpha multiplier.
+        // Compute smooth fade-in / fade-out alpha multiplier (floor initial fade so frame 0 renders visibly).
+        const uint64_t elapsed = (now >= start_ms) ? (now - start_ms + kTimerIntervalMs) : kTimerIntervalMs;
         float fade = 1.0f;
-        if (now < start_ms + kFadeInMs) {
-            fade = static_cast<float>(now - start_ms) / static_cast<float>(kFadeInMs);
+        if (elapsed < kFadeInMs) {
+            fade = static_cast<float>(elapsed) / static_cast<float>(kFadeInMs);
         } else if (end_ms > now && (end_ms - now) < kFadeOutMs) {
             fade = static_cast<float>(end_ms - now) / static_cast<float>(kFadeOutMs);
         }
@@ -530,10 +536,10 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
         UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
         SelectObject(mem_dc, old_bmp);
 
-        if (!was_visible) {
+        if (!was_visible || was_dirty) {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(hwnd, HWND_TOPMOST, pos_x, pos_y, win_w, win_h,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 

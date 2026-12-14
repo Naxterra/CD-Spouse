@@ -64,6 +64,13 @@ using FnRideOnInit = void(__fastcall*)(void* ctx_out, void* rider_actor, void* v
     const uint16_t* vehicle_info_idx, uint32_t seat_idx, uint64_t arg5, uint32_t arg6);
 using FnRideOnExecute = uint32_t*(__fastcall*)(void* ctx, uint32_t* out_err);
 using FnVehicleRideOff = void(__fastcall*)(void* vehicle_comp, uint32_t* out_err, const uint32_t* rider_actor_key, uint32_t flags);
+using FnGetActorRideStatIdx = uint16_t*(__fastcall*)(const void* vehicle_actor, uint16_t* out_idx);
+using FnGetRideStatInfo = uint8_t*(__fastcall*)(void* ride_stat_mgr, uint32_t idx);
+using FnVehicleRideOn = uint32_t*(__fastcall*)(void* veh_ride_comp, uint32_t* out_err, void* rider_actor, uint8_t seat_idx, uint8_t flag);
+using FnVehicleCompleteRideOn = uint32_t*(__fastcall*)(void* veh_ride_comp, uint32_t* out_err, void* rider_actor, uint8_t seat_idx);
+using FnMakeAiEventKey = void*(__fastcall*)(void* out_key12, const void* static_desc);
+using FnInitAiEventPayload = void*(__fastcall*)(void* out_payload, const void* key12);
+using FnSendActorAiEvent = uint32_t*(__fastcall*)(void* server_actor, uint32_t* out_err, uint32_t priority, const void* payload, const uint8_t* zero_flag_ptr);
 
 // v1.6.0 Native CharacterPartManager::changePartPrefabs (verified at 0x30F6280, 0x30FED57, 0x30FEA90 on v1.0.0.4014).
 struct EngineRemovePartEntry {
@@ -168,6 +175,8 @@ enum class FeedbackKind : uint8_t {
     SpouseCombat = 5,
     SpouseRide = 6,
     WitchMagic = 7,
+    SpouseSpeak = 8,
+    AffectionBanterOnly = 9,
 };
 
 struct NaxServerSpouseCmd {
@@ -239,6 +248,75 @@ std::atomic<uint64_t> g_affection_buff_cooldown_ms{5000};
 std::atomic<uint64_t> g_last_affection_buff_ms{0};
 std::atomic<uint32_t> g_affection_keys[kMaxTrackedAffectionKeys]{};
 std::atomic<uint32_t> g_affection_key_count{0};
+
+constexpr size_t kMaxTrackedTalkKeys = 128;
+std::atomic<bool> g_spouse_speak_hook_enabled{false};
+std::atomic<uint32_t> g_spouse_talk_keys[kMaxTrackedTalkKeys]{};
+std::atomic<uint32_t> g_spouse_talk_key_count{0};
+std::atomic<uint64_t> g_last_spouse_speak_ms{0};
+std::atomic<uint64_t> g_last_affection_banter_ms{0};
+
+struct LazyPatchedRideStatSlot {
+    std::atomic<uint8_t*> ptr{nullptr};
+    uint16_t idx = kInvalidIndex16;
+    uint8_t orig_max_seats = 1;
+};
+constexpr size_t kMaxLazyPatchedRideStats = 64;
+LazyPatchedRideStatSlot g_lazy_patched_ride_stats[kMaxLazyPatchedRideStats]{};
+
+void record_lazy_ride_stat_patch_and_bump(uint16_t rs_idx, uint8_t* rinfo) noexcept {
+    if (!rinfo || rs_idx == kInvalidIndex16) {
+        return;
+    }
+    __try {
+        if (rinfo[0x12] != 1u) {
+            return;
+        }
+        for (size_t i = 0; i < kMaxLazyPatchedRideStats; ++i) {
+            uint8_t* cur = g_lazy_patched_ride_stats[i].ptr.load(std::memory_order_acquire);
+            if (cur == rinfo) {
+                rinfo[0x12] = 2u;
+                MemoryBarrier();
+                return;
+            }
+            if (cur == nullptr) {
+                uint8_t* expected = nullptr;
+                if (g_lazy_patched_ride_stats[i].ptr.compare_exchange_strong(
+                        expected, rinfo, std::memory_order_acq_rel)) {
+                    g_lazy_patched_ride_stats[i].idx = rs_idx;
+                    g_lazy_patched_ride_stats[i].orig_max_seats = 1u;
+                    rinfo[0x12] = 2u;
+                    MemoryBarrier();
+                    return;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool seh_read_u8(const uint8_t* p, uint8_t& out_val) noexcept {
+    out_val = 0;
+    if (!p) return false;
+    __try {
+        out_val = *p;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_val = 0;
+        return false;
+    }
+}
+
+bool seh_write_u8(uint8_t* p, uint8_t val) noexcept {
+    if (!p) return false;
+    __try {
+        *p = val;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 ServerFeedbackRing& feedback_ring() {
     static ServerFeedbackRing ring;
@@ -853,13 +931,104 @@ bool seh_read_char_static_interactions(const ResolvedSpouseSymbols& syms, uint16
     return true;
 }
 
+// Reads active Stage 3 LivingTogether / AI-state interaction keys from target_actor's current AI state
+// while the caller holds target_actor's exclusive write lock (verified at 0x0244D6AB..0x0244D942).
+bool seh_read_actor_stage3_ai_interactions(const uint8_t* target_actor,
+    uint16_t* out_keys, uint32_t max_keys, uint32_t& out_count) noexcept {
+    out_count = 0;
+    if (!target_actor || !out_keys || max_keys == 0) {
+        return false;
+    }
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(target_actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* ai_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x58);
+        if (!ai_comp || reinterpret_cast<uintptr_t>(ai_comp) < 0x10000u) return false;
+        const auto* ai_ctx = *reinterpret_cast<const uint8_t* const*>(ai_comp + 0x90);
+        if (!ai_ctx || reinterpret_cast<uintptr_t>(ai_ctx) < 0x10000u) return false;
+        const auto* sh = *reinterpret_cast<const uint8_t* const*>(ai_ctx + 0x08);
+        if (!sh || reinterpret_cast<uintptr_t>(sh) < 0x10000u) return false;
+
+        if (*reinterpret_cast<const uint32_t*>(sh + 0x00) == 0u ||
+            *reinterpret_cast<const int32_t*>(sh + 0x04) == -1) {
+            return true;
+        }
+        const int32_t state_idx = *reinterpret_cast<const int32_t*>(sh + 0x08);
+        if (state_idx < 0 || state_idx >= 4096) {
+            return true;
+        }
+        const auto* ai_graph = *reinterpret_cast<const uint8_t* const*>(sh + 0x10);
+        if (!ai_graph || reinterpret_cast<uintptr_t>(ai_graph) < 0x10000u) return false;
+        const auto* states_base = *reinterpret_cast<const uint8_t* const*>(ai_graph + 0x50);
+        if (!states_base || reinterpret_cast<uintptr_t>(states_base) < 0x10000u) return false;
+        const uint8_t* cur_state = states_base + static_cast<size_t>(state_idx) * 0x170u;
+
+        auto push_unique_s3 = [&](uint16_t k) noexcept {
+            if (k == kInvalidIndex16 || out_count >= max_keys) return;
+            for (uint32_t i = 0; i < out_count; ++i) {
+                if (out_keys[i] == k) return;
+            }
+            out_keys[out_count++] = k;
+        };
+
+        // 1. Current active AI node interaction (+0x42), if cursor != 0xFFFF.
+        const auto* cursor_ptr = *reinterpret_cast<const uint16_t* const*>(ai_ctx + 0x10);
+        if (cursor_ptr && reinterpret_cast<uintptr_t>(cursor_ptr) >= 0x10000u) {
+            const uint16_t cur = *cursor_ptr;
+            const uint8_t lo = static_cast<uint8_t>(cur & 0xFFu);
+            const uint8_t hi = static_cast<uint8_t>((cur >> 8) & 0xFFu);
+            if (lo != 0xFFu && hi != 0xFFu) {
+                const auto* nodes_arr = *reinterpret_cast<const uint8_t* const* const*>(cur_state + 0x30);
+                const uint32_t nodes_cnt = *reinterpret_cast<const uint32_t*>(cur_state + 0x38);
+                if (nodes_arr && reinterpret_cast<uintptr_t>(nodes_arr) >= 0x10000u &&
+                    lo < nodes_cnt && nodes_cnt <= 512u) {
+                    const uint8_t* node = nodes_arr[lo];
+                    if (node && reinterpret_cast<uintptr_t>(node) >= 0x10000u) {
+                        const uint8_t ntype = node[0x35];
+                        if (ntype == 0x11u || static_cast<uint8_t>(ntype - 0x12u) <= 4u) {
+                            const auto* sub_arr = *reinterpret_cast<const uint8_t* const* const*>(node + 0x98);
+                            const uint32_t sub_cnt = *reinterpret_cast<const uint32_t*>(node + 0xA0);
+                            if (sub_arr && reinterpret_cast<uintptr_t>(sub_arr) >= 0x10000u &&
+                                hi < sub_cnt && sub_cnt <= 512u) {
+                                node = sub_arr[hi];
+                            } else {
+                                node = nullptr;
+                            }
+                        }
+                        if (node && reinterpret_cast<uintptr_t>(node) >= 0x10000u) {
+                            push_unique_s3(*reinterpret_cast<const uint16_t*>(node + 0x42));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. State interaction array (cur_state + 0x20, count at +0x28).
+        const auto* inter_ptrs = *reinterpret_cast<const uint16_t* const* const*>(cur_state + 0x20);
+        const uint32_t inter_cnt = *reinterpret_cast<const uint32_t*>(cur_state + 0x28);
+        if (inter_ptrs && reinterpret_cast<uintptr_t>(inter_ptrs) >= 0x10000u &&
+            inter_cnt > 0 && inter_cnt <= 64u) {
+            for (uint32_t j = 0; j < inter_cnt; ++j) {
+                const uint16_t* kp = inter_ptrs[j];
+                if (kp && reinterpret_cast<uintptr_t>(kp) >= 0x10000u) {
+                    push_unique_s3(*kp);
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_count = 0;
+        return false;
+    }
+}
+
 // Appends one or more valid 0x38-byte DynamicInteractionData entries to comp_98 + 0x80 using the engine's native array grow.
 // Layout verified in CommonInteractionActorComponent::getInteractions (0x024306DB..0x02430719):
 //   +0x00: empty_pa_string_sentinel, +0x08: 0, +0x10: uint16_t interaction_key,
 //   +0x18: empty_pa_string_sentinel, +0x20: 0, +0x28: 0xFFFFFFFF, +0x2C: 2, +0x2E: 0xFFFF, +0x30: 0.
 // Returns: 0 = not applicable (count == 0 and !allow_seed), 1 = appended >=1, 2 = all already present, 4 = fault/invalid.
-uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, uint8_t* inter_comp,
-    uint16_t char_idx, const uint16_t* desired_keys, size_t desired_count,
+uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, const uint8_t* target_actor,
+    uint8_t* inter_comp, uint16_t char_idx, const uint16_t* desired_keys, size_t desired_count,
     const ResolvedJobInteractions& job_keys, bool allow_seed_from_char_info, uint32_t& out_new_count) noexcept {
     out_new_count = 0;
     if (!inter_comp || !desired_keys || desired_count == 0 ||
@@ -879,7 +1048,7 @@ uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, uint8
             return 4;
         }
 
-        // Build the flat list of keys to append (seed from CharacterInfo + 0x208 if starting from cnt == 0).
+        // Build the flat list of keys to append (seed from Stage 3 AI interactions first, or CharacterInfo + 0x208 fallback, if starting from cnt == 0).
         uint16_t to_append[kMaxSaneCharInteractions] = {};
         uint32_t append_cnt = 0;
 
@@ -897,13 +1066,19 @@ uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, uint8
         };
 
         if (cnt == 0 && allow_seed_from_char_info) {
-            uint16_t static_keys[kMaxSaneCharInteractions] = {};
+            uint16_t seed_keys[kMaxSaneCharInteractions] = {};
             uint32_t scnt = 0;
-            if (!seh_read_char_static_interactions(syms, char_idx, static_keys, kMaxSaneCharInteractions, scnt)) {
-                return 4; // Fail closed: never override CharacterInfo + 0x208 if we could not read it cleanly.
+            // Prefer live Stage 3 AI-state interactions (e.g. LivingTogether Speak/Hug) because getInteractions
+            // returns Stage 3 immediately before reading CharacterInfo + 0x208 (0x0244D956).
+            if (!seh_read_actor_stage3_ai_interactions(target_actor, seed_keys, kMaxSaneCharInteractions, scnt) ||
+                scnt == 0) {
+                scnt = 0;
+                if (!seh_read_char_static_interactions(syms, char_idx, seed_keys, kMaxSaneCharInteractions, scnt)) {
+                    return 4; // Fail closed: never override native interactions if we could not read Stage 3 or static fallback cleanly.
+                }
             }
             for (uint32_t i = 0; i < scnt && (cnt + append_cnt) < kMaxSaneCharInteractions; ++i) {
-                const uint16_t sk = static_keys[i];
+                const uint16_t sk = seed_keys[i];
                 if (sk != kInvalidIndex16 && !has_key_in_existing_or_pending(sk, false)) {
                     to_append[append_cnt++] = sk;
                 }
@@ -1008,7 +1183,7 @@ uint8_t seh_ensure_dynamic_interactions_locked(const ResolvedSpouseSymbols& syms
     }
 
     const uint8_t status = seh_ensure_dynamic_interactions(
-        syms, inter_comp, char_idx, desired_keys, desired_count, job_keys, allow_seed_from_char_info, out_new_count);
+        syms, target_actor, inter_comp, char_idx, desired_keys, desired_count, job_keys, allow_seed_from_char_info, out_new_count);
     seh_release_actor_write_lock(syms, guard);
     return status;
 }
@@ -1067,10 +1242,54 @@ bool seh_query_active_spouse_locked(const ResolvedSpouseSymbols& syms, const uin
     return ok;
 }
 
+bool seh_set_actor_party_leader_locked(const ResolvedSpouseSymbols& syms, const uint8_t* spouse_actor,
+    uint16_t leader_char_idx, uint32_t leader_actor_key) noexcept {
+    if (!spouse_actor || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return false;
+    }
+    ActorWriteLockGuard guard{};
+    bool locked = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08);
+        if (!actor_lock) {
+            return false;
+        }
+        const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+        if (!lock_vt ||
+            !is_in_range(lock_vt[3], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[4], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[6], syms.code_base, syms.code_size) ||
+            !is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+            return false;
+        }
+        reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&guard, actor_lock, 1u);
+        locked = (guard.lock_ptr != nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!locked) {
+        return false;
+    }
+    bool ok = false;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68);
+        auto* status_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x20) : nullptr;
+        if (status_comp) {
+            *reinterpret_cast<uint16_t*>(status_comp + 0x360) = leader_char_idx;
+            *reinterpret_cast<uint32_t*>(status_comp + 0x364) = leader_actor_key;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    seh_release_actor_write_lock(syms, guard);
+    return ok;
+}
+
 // Native ServerPartyActorComponent (comps + 0x108) vtable methods verified in CrimsonDesert.exe:
 //   vtable[+0x148] (0x3047C89): openParty(player_party_comp, uint32_t* out_err, uint32_t max_members, uint32_t flags, uint8_t notify)
 //   vtable[+0x158] (0x264A258, AIFunction_PartyJoin): joinParty(npc_party_comp, uint32_t* out_err, void* leader_player_actor)
-//   vtable[+0x190] (0x2D60D66): leaveParty(npc_party_comp, uint32_t* out_err, uint64_t arg2, uint64_t arg3)
+//   vtable[+0x190] (0x25158F0 via 0x1A6A340): leaveParty(npc_party_comp, uint32_t* out_err, const uint32_t* reason_ptr, uint8_t self_leave)
 bool seh_join_or_leave_spouse_party(const ResolvedSpouseSymbols& syms, const uint8_t* sp,
     uint32_t spouse_actor_key, bool join, uint32_t& out_err) noexcept {
     out_err = 0xFFFFFFFFu;
@@ -1096,27 +1315,53 @@ bool seh_join_or_leave_spouse_party(const ResolvedSpouseSymbols& syms, const uin
                 if (spouse_party && spouse_vt) {
                     if (join) {
                         const auto* player_comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+                        const auto* player_status = player_comps ? *reinterpret_cast<const uint8_t* const*>(player_comps + 0x20) : nullptr;
                         auto* player_party = player_comps ? *reinterpret_cast<uint8_t* const*>(player_comps + 0x108) : nullptr;
                         const auto* player_vt = player_party ? *reinterpret_cast<const uintptr_t* const*>(player_party) : nullptr;
                         const uintptr_t fn_open_va = (player_vt != nullptr) ? player_vt[0x148 / sizeof(uintptr_t)] : 0;
                         const uintptr_t fn_join_va = spouse_vt[0x158 / sizeof(uintptr_t)];
                         if (player_party && is_in_range(fn_open_va, syms.code_base, syms.code_size) &&
                             is_in_range(fn_join_va, syms.code_base, syms.code_size)) {
+                            const uint16_t leader_char_idx = player_status
+                                ? *reinterpret_cast<const uint16_t*>(player_status + 0x30)
+                                : kInvalidIndex16;
+                            const uint32_t leader_actor_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+                            if (leader_char_idx != kInvalidIndex16 && leader_actor_key != 0) {
+                                seh_set_actor_party_leader_locked(syms, spouse_actor, leader_char_idx, leader_actor_key);
+                            }
+
                             using FnOpenParty = void(__fastcall*)(void*, uint32_t*, uint32_t, uint32_t, uint8_t);
                             using FnJoinParty = void(__fastcall*)(void*, uint32_t*, void*);
                             uint32_t open_err = 0;
                             reinterpret_cast<FnOpenParty>(fn_open_va)(player_party, &open_err, 100u, 0u, 1u);
                             uint32_t join_err = 0;
                             reinterpret_cast<FnJoinParty>(fn_join_va)(spouse_party, &join_err, const_cast<uint8_t*>(sp));
+
+                            // Dispatch OnPartyJoin_Follow (0x02D0808B..0x02D080D8) so town/Witch AI graphs enter follow/combat state.
+                            if (syms.g_ai_event_on_party_join_follow != 0 && syms.fn_make_ai_event_key != 0 &&
+                                syms.fn_init_ai_event_payload != 0 && syms.fn_send_actor_ai_event != 0) {
+                                alignas(16) uint8_t key12[0x20] = {};
+                                alignas(16) uint8_t payload[0x120] = {};
+                                uint8_t zero_flag = 0;
+                                uint32_t ai_err = 0;
+                                void* kptr = reinterpret_cast<FnMakeAiEventKey>(syms.fn_make_ai_event_key)(
+                                    key12, reinterpret_cast<const void*>(syms.g_ai_event_on_party_join_follow));
+                                reinterpret_cast<FnInitAiEventPayload>(syms.fn_init_ai_event_payload)(payload, kptr);
+                                reinterpret_cast<FnSendActorAiEvent>(syms.fn_send_actor_ai_event)(
+                                    const_cast<uint8_t*>(spouse_actor), &ai_err, 0x3E8u, payload, &zero_flag);
+                            }
+
                             out_err = join_err;
                             ok = true;
                         }
                     } else {
                         const uintptr_t fn_leave_va = spouse_vt[0x190 / sizeof(uintptr_t)];
                         if (is_in_range(fn_leave_va, syms.code_base, syms.code_size)) {
-                            using FnLeaveParty = void(__fastcall*)(void*, uint32_t*, uint64_t, uint64_t);
+                            seh_set_actor_party_leader_locked(syms, spouse_actor, kInvalidIndex16, 0u);
+                            using FnLeaveParty = void(__fastcall*)(void*, uint32_t*, const uint32_t*, uint8_t);
                             uint32_t leave_err = 0;
-                            reinterpret_cast<FnLeaveParty>(fn_leave_va)(spouse_party, &leave_err, 0ull, 0ull);
+                            uint32_t leave_reason = 0;
+                            reinterpret_cast<FnLeaveParty>(fn_leave_va)(spouse_party, &leave_err, &leave_reason, 1u);
                             out_err = leave_err;
                             ok = true;
                         }
@@ -1223,8 +1468,8 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
     if (!got_pos) {
         return false;
     }
-    // Offset slightly beside the player so the spouse does not clip into the player's capsule.
-    target_pos.x += 140.0f;
+    // Offset slightly beside the player (world units are meters) so the spouse does not clip into the player's capsule.
+    target_pos.x += 1.4f;
 
     alignas(16) uint8_t spouse_ref[0x28] = {};
     bool ref_acquired = false;
@@ -1465,9 +1710,79 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
     push_server_feedback(fb);
 }
 
-// v1.7.0: Casts the married Witch spouse's elemental combat spell onto the player's engaged hostile enemy
-// (read from player's ServerAggroActorComponent + 0x140/0x148 under read lock) and optionally applies her
-// elemental combat blessing to the player, using zero heap allocations on the 0x080E server worker shard.
+void collect_aggro_targets_locked(const uint8_t* aggro_comp, uint32_t self_actor_key, uint32_t spouse_actor_key,
+    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept {
+    if (!aggro_comp || !out_keys || io_cnt >= max_keys) {
+        return;
+    }
+    auto push_enemy = [&](uint32_t ek) noexcept {
+        if (ek == 0 || ek == self_actor_key || ek == spouse_actor_key || io_cnt >= max_keys) {
+            return;
+        }
+        for (uint32_t i = 0; i < io_cnt; ++i) {
+            if (out_keys[i] == ek) return;
+        }
+        out_keys[io_cnt++] = ek;
+    };
+
+    // Primary aggro arrays (+0x120 and +0x130, stride 0x14, key at +0x00, verified at 0x0C8F32E0).
+    for (size_t vec_off = 0x120; vec_off <= 0x130; vec_off += 0x10) {
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(aggro_comp + vec_off);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + vec_off + 0x08);
+        if (entries && reinterpret_cast<uintptr_t>(entries) >= 0x10000u && cnt > 0 && cnt <= 256u) {
+            const uint32_t take = std::min<uint32_t>(cnt, max_keys);
+            for (uint32_t i = 0; i < take && io_cnt < max_keys; ++i) {
+                push_enemy(*reinterpret_cast<const uint32_t*>(entries + static_cast<size_t>(i) * 0x14u));
+            }
+        }
+    }
+
+    // Secondary aggro array (+0x140/+0x148, stride 4).
+    const auto* keys_ptr = *reinterpret_cast<const uint32_t* const*>(aggro_comp + 0x140);
+    const uint32_t raw_cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + 0x148);
+    if (keys_ptr && reinterpret_cast<uintptr_t>(keys_ptr) >= 0x10000u && raw_cnt > 0 && raw_cnt <= 256u) {
+        const uint32_t take = std::min<uint32_t>(raw_cnt, max_keys);
+        for (uint32_t i = 0; i < take && io_cnt < max_keys; ++i) {
+            push_enemy(keys_ptr[i]);
+        }
+    }
+}
+
+bool seh_snapshot_actor_aggro_keys(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint32_t self_actor_key, uint32_t spouse_actor_key, uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept {
+    if (!actor || !syms.fn_actor_read_lock || io_cnt >= max_keys) {
+        return false;
+    }
+    void* lock_obj = nullptr;
+    bool ok = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        const auto* aggro_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x90) : nullptr;
+        if (actor_lock && aggro_comp) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_obj, actor_lock);
+                if (lock_obj) {
+                    collect_aggro_targets_locked(aggro_comp, self_actor_key, spouse_actor_key, out_keys, max_keys, io_cnt);
+                    ok = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (lock_obj) {
+        seh_release_actor_read_lock(lock_obj);
+    }
+    return ok;
+}
+
+// v1.7.0+: Casts the married Witch spouse's elemental combat spell onto engaged hostile enemies
+// (read from both player and spouse ServerAggroActorComponent +0x120/+0x130/+0x140 under read lock)
+// and optionally applies her elemental combat blessing to the player, using zero heap allocations on 0x080E.
 void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
@@ -1481,7 +1796,6 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
     uint32_t spouse_spawned_key = 0;
     uint32_t self_actor_key = 0;
     void* player_skill_comp = nullptr;
-    void* player_lock_obj = nullptr;
     const uint8_t* sp_ptr = nullptr;
 
     __try {
@@ -1497,12 +1811,11 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
         if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !comps) {
             return;
         }
-        self_actor_key = *reinterpret_cast<const uint32_t*>(sp + 0x20);
+        self_actor_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
         const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
         const auto* misc_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x168);
-        const auto* aggro_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x90);
         player_skill_comp = *reinterpret_cast<void* const*>(comps + 0xF0);
-        if (!status_comp || !misc_comp || !aggro_comp) {
+        if (!status_comp || !misc_comp) {
             return;
         }
         const uint16_t self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
@@ -1513,36 +1826,30 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
             fb.status = 2;
             return;
         }
-
-        // Validate actor lock vtable and snapshot hostile enemy actor_keys from ServerAggroActorComponent + 0x140/0x148.
-        void* actor_lock = *reinterpret_cast<void* const*>(sp + 0x08);
-        if (actor_lock) {
-            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
-            if (lock_vt &&
-                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
-                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
-                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&player_lock_obj, actor_lock);
-                if (player_lock_obj) {
-                    const auto* keys_ptr = *reinterpret_cast<const uint32_t* const*>(aggro_comp + 0x140);
-                    const uint32_t raw_cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + 0x148);
-                    if (keys_ptr && raw_cnt > 0 && raw_cnt <= 256u) {
-                        const uint32_t take = (raw_cnt < 16u) ? raw_cnt : 16u;
-                        for (uint32_t i = 0; i < take; ++i) {
-                            const uint32_t ek = keys_ptr[i];
-                            if (ek != 0 && ek != self_actor_key && ek != spouse_spawned_key) {
-                                enemy_keys[enemy_cnt++] = ek;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        seh_snapshot_actor_aggro_keys(syms, sp, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         fb.status = 4;
     }
 
-    if (player_lock_obj) {
-        seh_release_actor_read_lock(player_lock_obj);
+    if (fb.status != 2 && fb.status != 4 && enemy_cnt < 16u && spouse_spawned_key != 0) {
+        alignas(16) uint8_t spouse_ref[0x28] = {};
+        bool spouse_ref_acq = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spouse_spawned_key);
+                spouse_ref_acq = true;
+                if (spouse_ref[0x10] != 0) {
+                    const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                    seh_snapshot_actor_aggro_keys(
+                        syms, sp_actor, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (spouse_ref_acq) {
+            seh_release_actor_ref(syms, spouse_ref);
+        }
     }
 
     if (enemy_cnt == 0 || fb.status == 2 || fb.status == 4) {
@@ -1596,7 +1903,7 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
         }
     }
 
-    if (cast_ok && fb.status == 1 && cmd.witch_blessing_enabled != 0 &&
+    if (enemy_cnt > 0 && cmd.witch_blessing_enabled != 0 &&
         cmd.witch_blessing_skill_idx != kInvalidIndex16 && player_skill_comp) {
         __try {
             uint32_t berr = 0;
@@ -1612,8 +1919,42 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
     }
 }
 
-// v1.5.0: Mounts the player's spawned married spouse onto seat >= 1 of the player's Horse or Wyvern
-// via native RideOnContext::init (0x24432A0) + RideOnContext::execute (0x2443840).
+bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    EngineWorldPosition& out_pos) noexcept {
+    out_pos = EngineWorldPosition{};
+    if (!actor || !syms.fn_actor_read_lock) {
+        return false;
+    }
+    void* lock_holder = nullptr;
+    bool got = false;
+    __try {
+        void* p_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        const auto* move_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x1A0) : nullptr;
+        if (p_lock && move_comp) {
+            const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(p_lock);
+            if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_holder, p_lock);
+                if (lock_holder) {
+                    std::memcpy(&out_pos, move_comp + 0xB4, sizeof(EngineWorldPosition));
+                    got = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        got = false;
+    }
+    if (lock_holder) {
+        seh_release_actor_read_lock(lock_holder);
+    }
+    return got;
+}
+
+// v1.5.0+: Mounts the player's spawned married spouse onto seat >= 1 of the player's Horse or Wyvern:
+//   1) Ensures RideStatInfo + 0x12 >= 2 (bypassing single-seat check at 0x0C911926).
+//   2) Warps spouse beside vehicle (+1.4m) so both actors share the same physics scene (+0x520).
+//   3) Executes ServerVehicleActorComponent::rideOn (vtable[+0x1A8]) + completeRideOn (vtable[+0x1B0]).
 void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
@@ -1629,8 +1970,7 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
 
     __try {
         if (server_self_player && cmd.self_char_idx != kInvalidIndex16 &&
-            cmd.vehicle_actor_key != 0 && cmd.vehicle_info_idx != kInvalidIndex16 &&
-            syms.can_ride_together()) {
+            cmd.vehicle_actor_key != 0 && syms.can_ride_together()) {
             const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
             const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
             const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
@@ -1661,7 +2001,7 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
                                 const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
                                 const auto* veh_comps = vehicle_actor ? *reinterpret_cast<const uint8_t* const*>(vehicle_actor + 0x68) : nullptr;
                                 const auto* spouse_ride = spouse_comps ? *reinterpret_cast<const uint8_t* const*>(spouse_comps + 0x48) : nullptr;
-                                const auto* veh_ride = veh_comps ? *reinterpret_cast<const uint8_t* const*>(veh_comps + 0x48) : nullptr;
+                                auto* veh_ride = veh_comps ? *reinterpret_cast<uint8_t* const*>(veh_comps + 0x48) : nullptr;
 
                                 uint32_t already_veh = 0;
                                 if (spouse_ride) {
@@ -1674,39 +2014,60 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
                                     fb.detail = 0;
                                     fb.status = 1;
                                 } else if (already_veh == 0 && veh_ride && veh_ride[0xEB] != 0) {
-                                    InfoMgrView vview{};
-                                    uint32_t seat_count = 0;
-                                    if (seh_get_info_mgr_view(syms.g_vehicle_info_mgr, vview) && cmd.vehicle_info_idx < vview.count) {
-                                        uint32_t vkey = 0;
-                                        const uint8_t* vnm = nullptr;
-                                        uint8_t* vinfo = nullptr;
-                                        if (seh_read_info_entry(vview, cmd.vehicle_info_idx, vkey, vnm, vinfo) && vinfo) {
-                                            seat_count = *reinterpret_cast<const uint32_t*>(vinfo + kVehicleInfoSeatsCountOffset);
+                                    // 1. Ensure RideStatInfo + 0x12 (max_seats) >= 2 for this vehicle.
+                                    if (syms.fn_get_actor_ride_stat_idx != 0 && syms.g_ride_stat_info_mgr != nullptr &&
+                                        *syms.g_ride_stat_info_mgr != nullptr && syms.fn_get_ride_stat_info != 0) {
+                                        uint16_t rs_idx = kInvalidIndex16;
+                                        reinterpret_cast<FnGetActorRideStatIdx>(syms.fn_get_actor_ride_stat_idx)(vehicle_actor, &rs_idx);
+                                        if (rs_idx != kInvalidIndex16) {
+                                            uint8_t* rinfo = reinterpret_cast<FnGetRideStatInfo>(syms.fn_get_ride_stat_info)(
+                                                *syms.g_ride_stat_info_mgr, rs_idx);
+                                            if (rinfo) {
+                                                record_lazy_ride_stat_patch_and_bump(rs_idx, rinfo);
+                                            }
                                         }
                                     }
-                                    const uint32_t max_seat = std::min<uint32_t>(seat_count, kMaxSaneVehicleSeats);
-                                    auto fn_init = reinterpret_cast<FnRideOnInit>(syms.fn_ride_on_init);
-                                    auto fn_exec = reinterpret_cast<FnRideOnExecute>(syms.fn_ride_on_execute);
-                                    const uint16_t veh_idx = cmd.vehicle_info_idx;
-                                    uint32_t last_err = 0xFFFFFFFFu;
-                                    for (uint32_t seat = 1u; seat < max_seat; ++seat) {
-                                        const uint32_t occupant = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + seat * 4u);
-                                        if (occupant != 0) {
-                                            continue;
-                                        }
-                                        alignas(16) uint8_t ride_ctx[0x100] = {};
-                                        fn_init(ride_ctx, spouse_actor, vehicle_actor, &veh_idx, seat, 0ull, 0u);
-                                        uint32_t err = 0;
-                                        fn_exec(ride_ctx, &err);
-                                        last_err = err;
-                                        if (err == 0) {
-                                            fb.detail = seat;
-                                            fb.status = 1;
-                                            break;
+
+                                    // 2. Sync physics scene by teleporting spouse beside the vehicle (+1.4m).
+                                    EngineWorldPosition veh_pos{};
+                                    if (seh_read_actor_world_pos_locked(syms, vehicle_actor, veh_pos)) {
+                                        veh_pos.x += 1.4f;
+                                        void* sp_move = spouse_comps ? *reinterpret_cast<void* const*>(spouse_comps + 0x1A0) : nullptr;
+                                        const auto* mvt = sp_move ? *reinterpret_cast<const uintptr_t* const*>(sp_move) : nullptr;
+                                        if (mvt && is_in_range(mvt[0x198 / sizeof(uintptr_t)], syms.code_base, syms.code_size)) {
+                                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(sp_move, &veh_pos, 0.0f);
                                         }
                                     }
-                                    if (fb.status != 1) {
-                                        fb.detail = last_err;
+
+                                    // 3. Call ServerVehicleActorComponent::rideOn (vtable[+0x1A8]) + completeRideOn (vtable[+0x1B0]).
+                                    const auto* veh_vt = *reinterpret_cast<const uintptr_t* const*>(veh_ride);
+                                    const uintptr_t fn_ride_on_va = veh_vt ? veh_vt[0x1A8 / sizeof(uintptr_t)] : 0;
+                                    const uintptr_t fn_complete_va = veh_vt ? veh_vt[0x1B0 / sizeof(uintptr_t)] : 0;
+                                    if (is_in_range(fn_ride_on_va, syms.code_base, syms.code_size) &&
+                                        is_in_range(fn_complete_va, syms.code_base, syms.code_size)) {
+                                        uint32_t last_err = 0xFFFFFFFFu;
+                                        for (uint8_t seat = 1u; seat < 4u; ++seat) {
+                                            const uint32_t occupant = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + static_cast<size_t>(seat) * 4u);
+                                            if (occupant != 0) {
+                                                continue;
+                                            }
+                                            uint32_t err1 = 0;
+                                            reinterpret_cast<FnVehicleRideOn>(fn_ride_on_va)(veh_ride, &err1, spouse_actor, seat, 0u);
+                                            last_err = err1;
+                                            if (err1 == 0) {
+                                                uint32_t err2 = 0;
+                                                reinterpret_cast<FnVehicleCompleteRideOn>(fn_complete_va)(veh_ride, &err2, spouse_actor, seat);
+                                                last_err = err2;
+                                                if (err2 == 0) {
+                                                    fb.detail = seat;
+                                                    fb.status = 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (fb.status != 1) {
+                                            fb.detail = last_err;
+                                        }
                                     }
                                 }
                             }
@@ -1789,7 +2150,7 @@ void seh_execute_server_dismount_cmd(const ResolvedSpouseSymbols& syms, const vo
                                         const auto* veh_actor = *reinterpret_cast<const uint8_t* const*>(vehicle_ref + 0x08);
                                         const auto* veh_comps = veh_actor ? *reinterpret_cast<const uint8_t* const*>(veh_actor + 0x68) : nullptr;
                                         auto* veh_ride = veh_comps ? *reinterpret_cast<uint8_t* const*>(veh_comps + 0x48) : nullptr;
-                                        if (veh_ride) {
+                                        if (veh_ride && syms.fn_vehicle_ride_off != 0) {
                                             reinterpret_cast<FnVehicleRideOff>(syms.fn_vehicle_ride_off)(
                                                 veh_ride, &err, &spawned_key, 0u);
                                             dismounted = (err == 0);
@@ -1906,9 +2267,25 @@ bool is_tracked_affection_key_lockfree(uint32_t interaction_key) noexcept {
     return false;
 }
 
+bool is_tracked_talk_key_lockfree(uint32_t interaction_key) noexcept {
+    if (interaction_key == 0) return false;
+    const uint32_t cnt = g_spouse_talk_key_count.load(std::memory_order_acquire);
+    const uint32_t limit = (cnt < kMaxTrackedTalkKeys) ? cnt : static_cast<uint32_t>(kMaxTrackedTalkKeys);
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (g_spouse_talk_keys[i].load(std::memory_order_relaxed) == interaction_key) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms, const void* ctx) noexcept {
     const uint16_t skill_idx = g_affection_buff_skill_idx.load(std::memory_order_acquire);
-    if (skill_idx == kInvalidIndex16 || !syms.can_apply_affection_buff()) {
+    const bool buff_enabled = (skill_idx != kInvalidIndex16 && syms.can_apply_affection_buff() &&
+        g_affection_buff_enabled.load(std::memory_order_acquire));
+    const bool speak_enabled = (g_spouse_speak_hook_enabled.load(std::memory_order_acquire) &&
+        syms.can_summon_spouse());
+    if (!buff_enabled && !speak_enabled) {
         return;
     }
 
@@ -1931,19 +2308,30 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
         return;
     }
 
-    if (target_actor_key == 0 || !is_tracked_affection_key_lockfree(interaction_key)) {
+    if (target_actor_key == 0) {
+        return;
+    }
+
+    const bool is_affection = buff_enabled && is_tracked_affection_key_lockfree(interaction_key);
+    const bool is_talk = speak_enabled && is_tracked_talk_key_lockfree(interaction_key);
+    if (!is_affection && !is_talk) {
         return;
     }
 
     const uint64_t now_ms = GetTickCount64();
     const uint64_t cooldown = g_affection_buff_cooldown_ms.load(std::memory_order_relaxed);
     const uint64_t prev_ms = g_last_affection_buff_ms.load(std::memory_order_relaxed);
-    if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < cooldown) {
-        return;
+    const bool skill_cd_ready = (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= cooldown);
+
+    if (is_talk && !is_affection) {
+        const uint64_t prev_sp = g_last_spouse_speak_ms.load(std::memory_order_relaxed);
+        if (prev_sp != 0 && now_ms >= prev_sp && (now_ms - prev_sp) < 750u) {
+            return;
+        }
     }
 
     ServerSpouseFeedback fb{};
-    fb.kind = static_cast<uint8_t>(FeedbackKind::AffectionBuff);
+    fb.kind = static_cast<uint8_t>(is_affection ? FeedbackKind::AffectionBuff : FeedbackKind::SpouseSpeak);
     fb.actor_key = target_actor_key;
     fb.primary_key = skill_idx;
     fb.detail = interaction_key;
@@ -1959,7 +2347,7 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
         const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
         const auto* misc_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x168);
         auto* skill_comp = *reinterpret_cast<uint8_t* const*>(comps + 0xF0);
-        if (!status_comp || !misc_comp || !skill_comp) {
+        if (!status_comp || !misc_comp) {
             return;
         }
         const uint16_t self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
@@ -2002,14 +2390,29 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
             return;
         }
 
-        uint32_t err = 0;
-        const uint16_t sidx_local = skill_idx;
-        reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(skill_comp, &err, &sidx_local, 1u, 1u, 1u);
-        g_last_affection_buff_ms.store(now_ms, std::memory_order_relaxed);
-        fb.status = (err == 0) ? 1u : 4u;
-        fb.new_count = err;
+        if (is_talk && !is_affection) {
+            g_last_spouse_speak_ms.store(now_ms, std::memory_order_relaxed);
+            fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseSpeak);
+            fb.status = 1;
+        } else if (is_affection) {
+            if (skill_cd_ready && skill_comp) {
+                uint32_t err = 0;
+                const uint16_t sidx_local = skill_idx;
+                reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(skill_comp, &err, &sidx_local, 1u, 1u, 1u);
+                g_last_affection_buff_ms.store(now_ms, std::memory_order_relaxed);
+                fb.status = (err == 0) ? 1u : 4u;
+                fb.new_count = err;
+            } else {
+                const uint64_t prev_ab = g_last_affection_banter_ms.load(std::memory_order_relaxed);
+                if (prev_ab == 0 || now_ms < prev_ab || (now_ms - prev_ab) >= 1500u) {
+                    g_last_affection_banter_ms.store(now_ms, std::memory_order_relaxed);
+                    fb.kind = static_cast<uint8_t>(FeedbackKind::AffectionBanterOnly);
+                    fb.status = 1;
+                }
+            }
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        fb.status = 4;
+        fb.status = is_affection ? 4u : 0u;
     }
 
     if (fb.status != 0) {
@@ -2018,7 +2421,7 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
 }
 
 // Zero-code-patch vtable wrapper on TrocTrInteractionDoStepReq (0x0B3D) singleton in writable .trace.
-// Calls original handler first; on success for a tracked romance interaction on a married spouse, applies Affection Buff.
+// Calls original handler first; on success for a tracked romance or speak interaction on a married spouse, applies Affection Buff / Banter.
 // Never allocates heap memory or throws.
 uint32_t* __fastcall nax_troc_dostep_wrapper(void* handler, uint32_t* out_err, const void* ctx) noexcept {
     uint32_t* res = out_err;
@@ -2030,11 +2433,9 @@ uint32_t* __fastcall nax_troc_dostep_wrapper(void* handler, uint32_t* out_err, c
 
     if (g_server_shutdown.load(std::memory_order_acquire) ||
         !g_server_syms_ready.load(std::memory_order_acquire) ||
-        !g_affection_buff_enabled.load(std::memory_order_acquire) ||
+        (!g_affection_buff_enabled.load(std::memory_order_acquire) &&
+         !g_spouse_speak_hook_enabled.load(std::memory_order_acquire)) ||
         !ctx) {
-        return res;
-    }
-    if (out_err && *out_err != 0) {
         return res;
     }
 
@@ -2278,12 +2679,13 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     static constexpr uint8_t kMovRcxRip[3] = {0x48, 0x8B, 0x0D};
     static constexpr uint8_t kMovR8dRip[3] = {0x44, 0x8B, 0x05};
     static constexpr uint8_t kLeaRaxRip[3] = {0x48, 0x8D, 0x05};
+    static constexpr uint8_t kLeaRdxRip[3] = {0x48, 0x8D, 0x15};
     static constexpr uint8_t kLeaRsiRip[3] = {0x48, 0x8D, 0x35};
     static constexpr uint8_t kCallOp[1] = {0xE8};
 
     size_t hit = 0;
 
-    // 1. g_game_client (verified unique AOB).
+    // 1. g_game_client (verified unique AOB, plus dynamic ClientField prox_list displacements).
     if (find_unique_pat("g_game_client",
             "48 8B 05 ?? ?? ?? ?? 48 8B 88 C8 00 00 00 48 8B 01 48 8D 4D 80 48 89 4C 24 70 C7 44 24 78 00 00 00 00",
             hit)) {
@@ -2291,6 +2693,22 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kMovRaxRip, 3, 3, 7, target) &&
             is_in_module(target, module_base, image_size)) {
             syms_.g_game_client = reinterpret_cast<void**>(target);
+            if (hit + 0x52 <= code_sec.size &&
+                code_bytes[hit + 0x32] == 0x80 && code_bytes[hit + 0x33] == 0xB8 &&
+                code_bytes[hit + 0x43] == 0x48 && code_bytes[hit + 0x44] == 0x8B && code_bytes[hit + 0x45] == 0x98 &&
+                code_bytes[hit + 0x4A] == 0x8B && code_bytes[hit + 0x4B] == 0x80) {
+                uint32_t rdy = 0, ent = 0, cnt = 0;
+                std::memcpy(&rdy, code_bytes + hit + 0x34, sizeof(rdy));
+                std::memcpy(&ent, code_bytes + hit + 0x46, sizeof(ent));
+                std::memcpy(&cnt, code_bytes + hit + 0x4C, sizeof(cnt));
+                if (rdy >= 0x100u && rdy <= 0x1000u &&
+                    ent >= 0x100u && ent <= 0x1000u &&
+                    cnt >= 0x100u && cnt <= 0x1000u) {
+                    syms_.prox_ready_off = rdy;
+                    syms_.prox_entries_off = ent;
+                    syms_.prox_count_off = cnt;
+                }
+            }
         }
     }
 
@@ -2571,8 +2989,47 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             "40 32 F6 8B 0B 0F 1F 40 00 44 0F B6 FE 43 8B 44 BE 48 3B C1 74 74 40 FE C6 40 80 FE 10 7C EA",
             hit) && hit >= 0x97) {
         static constexpr uint8_t kRideOffPrologue[5] = {0x44, 0x89, 0x4C, 0x24, 0x20};
-        if (std::memcmp(code_bytes + hit - 0x97, kRideOffPrologue, sizeof(kRideOffPrologue)) == 0) {
+        const uint8_t first_op = code_bytes[hit - 0x97];
+        if (std::memcmp(code_bytes + hit - 0x97, kRideOffPrologue, sizeof(kRideOffPrologue)) == 0 ||
+            first_op == 0xE9u || first_op == 0xFFu) {
             syms_.fn_vehicle_ride_off = code_va + hit - 0x97;
+        }
+    }
+
+    // 23. v1.9.0 RideStatInfo lookup (fn_get_actor_ride_stat_idx 0x1A52C80, g_ride_stat_info_mgr 0x70A7048, fn_get_ride_stat_info 0x3F1C70).
+    if (find_unique_pat("ride_stat_lookup",
+            "48 8B CB E8 ?? ?? ?? ?? 0F B7 5D 57 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??",
+            hit) && hit + 0x1A <= code_sec.size) {
+        uintptr_t fn_idx = 0, rstat_mgr = 0, fn_get = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x03, code_va + hit + 0x03, kCallOp, 1, 1, 5, fn_idx) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x0E, code_va + hit + 0x0E, kMovRcxRip, 3, 3, 7, rstat_mgr) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x15, code_va + hit + 0x15, kCallOp, 1, 1, 5, fn_get) &&
+            is_in_range(fn_idx, code_va, code_sec.size) &&
+            is_in_module(rstat_mgr, module_base, image_size) &&
+            is_in_range(fn_get, code_va, code_sec.size)) {
+            syms_.fn_get_actor_ride_stat_idx = fn_idx;
+            syms_.g_ride_stat_info_mgr = reinterpret_cast<void**>(rstat_mgr);
+            syms_.fn_get_ride_stat_info = fn_get;
+        }
+    }
+
+    // 24. v1.9.0 OnPartyJoin_Follow AI event dispatch (0x2D0808B..0x2D080D8).
+    if (find_unique_pat("on_party_join_follow",
+            "48 8D 15 ?? ?? ?? ?? 48 8D 4D 00 E8 ?? ?? ?? ?? 48 8B D0 48 8D 8D D0 00 00 00 E8 ?? ?? ?? ??",
+            hit) && hit + 0x4D <= code_sec.size) {
+        uintptr_t desc = 0, fn_key = 0, fn_init = 0, fn_send = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kLeaRdxRip, 3, 3, 7, desc) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x0B, code_va + hit + 0x0B, kCallOp, 1, 1, 5, fn_key) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_init) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x48, code_va + hit + 0x48, kCallOp, 1, 1, 5, fn_send) &&
+            is_in_module(desc, module_base, image_size) &&
+            is_in_range(fn_key, code_va, code_sec.size) &&
+            is_in_range(fn_init, code_va, code_sec.size) &&
+            is_in_range(fn_send, code_va, code_sec.size)) {
+            syms_.g_ai_event_on_party_join_follow = desc;
+            syms_.fn_make_ai_event_key = fn_key;
+            syms_.fn_init_ai_event_payload = fn_init;
+            syms_.fn_send_actor_ai_event = fn_send;
         }
     }
 
@@ -2635,6 +3092,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 void SpouseJobsBridge::notify_shutdown() noexcept {
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
+    g_spouse_speak_hook_enabled.store(false, std::memory_order_release);
     banter_overlay_.request_stop_async();
     wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
@@ -2779,6 +3237,8 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     job_keys_ = ResolvedJobInteractions{};
     vanilla_romance_interactions_.clear();
     companion_order_interactions_.clear();
+    generic_talk_interaction_idx_ = kInvalidIndex16;
+    uint32_t talk_pub_cnt = 0;
     std::vector<std::string> audit_interactions;
     const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
     for (uint32_t i = 0; i < ii_limit; ++i) {
@@ -2786,7 +3246,19 @@ bool SpouseJobsBridge::build_static_catalog_once() {
         const uint8_t* nm_obj = nullptr;
         uint8_t* ip = nullptr;
         if (!seh_read_info_entry(ii_view, i, ikey, nm_obj, ip)) continue;
+        uint8_t itype = 0;
+        seh_read_u8(ip + 0x1Au, itype);
         const std::string nm = read_pa_str(nm_obj);
+        if ((itype == 12u || itype == 3u) && ikey != 0) {
+            if (talk_pub_cnt < kMaxTrackedTalkKeys) {
+                g_spouse_talk_keys[talk_pub_cnt++].store(ikey, std::memory_order_relaxed);
+            }
+            if (itype == 12u && generic_talk_interaction_idx_ == kInvalidIndex16) {
+                generic_talk_interaction_idx_ = static_cast<uint16_t>(i);
+            } else if (itype == 12u && (nm == "Npc_Talk" || nm == "Speak" || nm == "Talk")) {
+                generic_talk_interaction_idx_ = static_cast<uint16_t>(i);
+            }
+        }
         if (nm == "Npc_Shop_360") {
             job_keys_.shop_360_idx = static_cast<uint16_t>(i);
         } else if (nm == "Npc_Shop_120") {
@@ -2821,6 +3293,7 @@ bool SpouseJobsBridge::build_static_catalog_once() {
             }
         }
     }
+    g_spouse_talk_key_count.store(talk_pub_cnt, std::memory_order_release);
     if (!audit_interactions.empty()) {
         nax::Logger::instance().info("Unfiltered InteractionInfo audit (%zu kiss/romance/party/follow entries):",
             audit_interactions.size());
@@ -3143,9 +3616,20 @@ bool seh_copy_vehicle_seat_bytes(const uint8_t* src_ptr, uint8_t* dst_buf) noexc
         if (!src_ptr || !dst_buf) return false;
         std::memcpy(dst_buf, src_ptr, kVehicleSeatStride);
         std::memcpy(dst_buf + kVehicleSeatStride, src_ptr, kVehicleSeatStride);
+        // Set physical seat_index = 1 on cloned step/seat 1 (verified at 0x02443428).
+        dst_buf[kVehicleSeatStride + 0x98] = 1u;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+uint32_t seh_read_skill_effect_count(const uint8_t* skill_info) noexcept {
+    if (!skill_info) return 0;
+    __try {
+        return *reinterpret_cast<const uint32_t*>(skill_info + 0xA8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
     }
 }
 
@@ -3254,6 +3738,12 @@ void SpouseJobsBridge::reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool
         if (!seh_read_info_entry(vview, i, vkey, vnm, vinfo) || !vinfo) {
             continue;
         }
+        // Only InteractionType == 1 || InteractionType == 2 (+0x1A) are Ride interactions
+        // (verified in RideOnContext::checkCanRideOn at 0x0C6B57E0). Never modify chests, drawers, wardrobes, or puzzles.
+        uint8_t inter_type = 0;
+        if (!seh_read_u8(vinfo + 0x1Au, inter_type) || (inter_type != 1u && inter_type != 2u)) {
+            continue;
+        }
         if (vkey != 0) {
             vehicle_idx_by_key_[vkey] = static_cast<uint16_t>(i);
         }
@@ -3333,14 +3823,92 @@ void SpouseJobsBridge::reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool
         }
     }
 
-    if (augmented_count > 0 || restored_count > 0) {
+    for (size_t i = 0; i < kMaxLazyPatchedRideStats; ++i) {
+        uint8_t* p = g_lazy_patched_ride_stats[i].ptr.load(std::memory_order_acquire);
+        const uint16_t rs_idx = g_lazy_patched_ride_stats[i].idx;
+        if (p && rs_idx != kInvalidIndex16 && patched_ride_stats_.find(rs_idx) == patched_ride_stats_.end()) {
+            PatchedRideStatEntry re{};
+            re.ride_stat_idx = rs_idx;
+            re.ride_stat_ptr = p;
+            re.orig_max_seats = g_lazy_patched_ride_stats[i].orig_max_seats;
+            re.is_patched = true;
+            patched_ride_stats_.emplace(rs_idx, re);
+        }
+    }
+
+    size_t ride_stat_bumped = 0;
+    size_t ride_stat_restored = 0;
+    if (syms_.g_ride_stat_info_mgr) {
+        InfoMgrView rs_view{};
+        if (seh_get_info_mgr_view(syms_.g_ride_stat_info_mgr, rs_view)) {
+            const uint32_t rs_limit = std::min<uint32_t>(rs_view.count, 0xFFFEu);
+            for (uint32_t i = 0; i < rs_limit; ++i) {
+                uint32_t rkey = 0;
+                const uint8_t* rnm = nullptr;
+                uint8_t* rinfo = nullptr;
+                if (!seh_read_info_entry(rs_view, i, rkey, rnm, rinfo) || !rinfo) {
+                    continue;
+                }
+                const uint16_t rs_idx = static_cast<uint16_t>(i);
+                if (patched_ride_stats_.find(rs_idx) == patched_ride_stats_.end()) {
+                    uint8_t cur_max = 0;
+                    if (seh_read_u8(rinfo + 0x12u, cur_max) && cur_max == 1u) {
+                        PatchedRideStatEntry re{};
+                        re.ride_stat_idx = rs_idx;
+                        re.ride_stat_ptr = rinfo;
+                        re.orig_max_seats = cur_max;
+                        re.is_patched = false;
+                        patched_ride_stats_.emplace(rs_idx, re);
+                    }
+                }
+            }
+        }
+    }
+    for (auto& kv : patched_ride_stats_) {
+        auto& rse = kv.second;
+        if (want_seats) {
+            if (!rse.is_patched && seh_write_u8(rse.ride_stat_ptr + 0x12u, 2u)) {
+                rse.is_patched = true;
+                ++ride_stat_bumped;
+            }
+        } else {
+            if (rse.is_patched && seh_write_u8(rse.ride_stat_ptr + 0x12u, rse.orig_max_seats)) {
+                rse.is_patched = false;
+                ++ride_stat_restored;
+            }
+        }
+    }
+
+    if (augmented_count > 0 || restored_count > 0 || ride_stat_bumped > 0 || ride_stat_restored > 0) {
         nax::Logger::instance().info(
-            "Reconciled VehicleInfo passenger seats (EnableRideTogether=%d quiesced=%d): augmented=%zu restored=%zu tracked=%zu.",
-            want_seats ? 1 : 0, allow_pointer_restore ? 1 : 0, augmented_count, restored_count, patched_vehicle_seats_.size());
+            "Reconciled Ride passenger seats (EnableRideTogether=%d quiesced=%d): rideInfos=%zu/%zu (restored=%zu) rideStats=%zu (bumped=%zu restored=%zu).",
+            want_seats ? 1 : 0, allow_pointer_restore ? 1 : 0,
+            augmented_count, patched_vehicle_seats_.size(), restored_count,
+            patched_ride_stats_.size(), ride_stat_bumped, ride_stat_restored);
     }
 }
 
 void SpouseJobsBridge::restore_all_vehicle_seats_quiesced() noexcept {
+    for (size_t i = 0; i < kMaxLazyPatchedRideStats; ++i) {
+        uint8_t* p = g_lazy_patched_ride_stats[i].ptr.load(std::memory_order_acquire);
+        const uint16_t rs_idx = g_lazy_patched_ride_stats[i].idx;
+        if (p && rs_idx != kInvalidIndex16 && patched_ride_stats_.find(rs_idx) == patched_ride_stats_.end()) {
+            PatchedRideStatEntry re{};
+            re.ride_stat_idx = rs_idx;
+            re.ride_stat_ptr = p;
+            re.orig_max_seats = g_lazy_patched_ride_stats[i].orig_max_seats;
+            re.is_patched = true;
+            patched_ride_stats_.emplace(rs_idx, re);
+        }
+    }
+    size_t rs_restored = 0;
+    for (auto& kv : patched_ride_stats_) {
+        auto& rse = kv.second;
+        if (rse.is_patched && seh_write_u8(rse.ride_stat_ptr + 0x12u, rse.orig_max_seats)) {
+            rse.is_patched = false;
+            ++rs_restored;
+        }
+    }
     size_t restored = 0;
     for (auto& kv : patched_vehicle_seats_) {
         auto& entry = kv.second;
@@ -3352,8 +3920,10 @@ void SpouseJobsBridge::restore_all_vehicle_seats_quiesced() noexcept {
             }
         }
     }
-    if (restored > 0) {
-        nax::Logger::instance().info("Quiesced world exit: restored %zu VehicleInfo seat tables to original engine pointers.", restored);
+    if (restored > 0 || rs_restored > 0) {
+        nax::Logger::instance().info(
+            "Quiesced world exit: restored %zu Ride InteractionInfo table(s) and %zu RideStatInfo max_seats entry(s).",
+            restored, rs_restored);
     }
 }
 
@@ -3443,12 +4013,12 @@ bool SpouseJobsBridge::ensure_do_step_vtable_hook_once() noexcept {
     if (g_dostep_handler_obj.load(std::memory_order_acquire) != nullptr) {
         return true;
     }
-    if (!syms_.can_apply_affection_buff()) {
+    if (!syms_.can_dispatch_server_dynamic_guard()) {
         return false;
     }
     if (seh_install_dostep_vtable_hook(syms_)) {
         nax::Logger::instance().info(
-            "Installed zero-code-patch TrocTrInteractionDoStepReq (0x0B3D) vtable hook for Affection Buff.");
+            "Installed zero-code-patch TrocTrInteractionDoStepReq (0x0B3D) vtable hook for Affection Buff & Speak.");
         return true;
     }
     return false;
@@ -3557,8 +4127,11 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
         std::memory_order_relaxed);
     const bool buff_on = cfg.enabled && cfg.enable_affection_buff &&
         affection_buff_skill_idx_ != kInvalidIndex16 && pub_cnt > 0 && syms_.can_apply_affection_buff();
+    const bool speak_on = cfg.enabled && cfg.enable_banter &&
+        g_spouse_talk_key_count.load(std::memory_order_acquire) > 0 && syms_.can_summon_spouse();
     g_affection_buff_enabled.store(buff_on, std::memory_order_release);
-    if (buff_on) {
+    g_spouse_speak_hook_enabled.store(speak_on, std::memory_order_release);
+    if (buff_on || speak_on) {
         ensure_do_step_vtable_hook_once();
     }
 
@@ -3601,7 +4174,10 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
                 witch_spells_[s].offense_skill_name = sname;
                 best_off_score[s] = 10000;
             } else if (best_off_score[s] < 10000) {
-                const int sc = score_witch_offense_skill(school, sname);
+                int sc = score_witch_offense_skill(school, sname);
+                if (sc > 0 && sp != nullptr && seh_read_skill_effect_count(sp) > 0u) {
+                    sc += 25;
+                }
                 if (sc > best_off_score[s]) {
                     best_off_score[s] = sc;
                     witch_spells_[s].offense_skill_idx = static_cast<uint16_t>(i);
@@ -3960,10 +4536,6 @@ bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
     if (!want_dismount) {
         const uint8_t* veh_actor = seh_find_client_actor_by_key(actors, actor_cnt, player_veh_key);
         veh_info_idx = resolve_vehicle_idx_for_actor(veh_actor);
-        if (veh_info_idx == kInvalidIndex16) {
-            nax::Logger::instance().warn("ToggleSpouseRide: could not resolve VehicleInfo index for mount actor=0x%X.", player_veh_key);
-            return false;
-        }
     }
 
     const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
@@ -4025,6 +4597,13 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         return;
     }
 
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    seh_get_actor_container(ps.actor_mgr, actors, actor_cnt);
+    const uint8_t* spouse_client = (actors != nullptr && actor_cnt > 0)
+        ? seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key)
+        : nullptr;
+
     // 1. Auto-equip configured combat weapon when spouse spawns in Fight mode.
     if (cfg.enable_spouse_combat && cfg.auto_equip_weapon && cfg.spouse_weapon_item_key != 0 &&
         cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.can_equip_spouse_weapon()) {
@@ -4037,10 +4616,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         }
     }
 
-    // 2. Periodic combat mode sync (Passive clears aggro; Fight optionally mirrors player aggro while following).
+    // 2. Periodic combat mode sync (Passive clears aggro; Fight optionally mirrors player aggro while following or loaded).
     if (cfg.enable_spouse_combat && syms_.can_control_spouse_combat()) {
         const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
-        const bool want_sync = is_passive || (spouse_following_ && cfg.sync_player_aggro_in_fight_mode);
+        const bool want_sync = is_passive || ((spouse_following_ || spouse_client != nullptr) && cfg.sync_player_aggro_in_fight_mode);
         const uint64_t interval_ms = is_passive ? 1500u : 2000u;
         if (want_sync && (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
             request_sync_spouse_combat(cfg, now_ms);
@@ -4053,22 +4632,17 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.fn_apply_self_skill) {
         const uint64_t cd_ms = static_cast<uint64_t>(cfg.witch_magic_cooldown_seconds) * 1000ull;
         if (last_witch_magic_ms_ == 0 || (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms)) {
-            uint8_t* const* actors = nullptr;
-            uint32_t actor_cnt = 0;
-            if (seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
-                const uint8_t* spouse_client = seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key);
-                uint16_t sp_char_idx = kInvalidIndex16;
-                if (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx)) {
-                    WitchSchool school = WitchSchool::None;
-                    for (const auto& rec : catalog_) {
-                        if (rec.char_idx == sp_char_idx) {
-                            school = classify_witch_school(rec.char_name, rec.store_name);
-                            break;
-                        }
+            uint16_t sp_char_idx = kInvalidIndex16;
+            if (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx)) {
+                WitchSchool school = WitchSchool::None;
+                for (const auto& rec : catalog_) {
+                    if (rec.char_idx == sp_char_idx) {
+                        school = classify_witch_school(rec.char_name, rec.store_name);
+                        break;
                     }
-                    if (school != WitchSchool::None) {
-                        request_cast_witch_magic(cfg, school, now_ms);
-                    }
+                }
+                if (school != WitchSchool::None) {
+                    request_cast_witch_magic(cfg, school, now_ms);
                 }
             }
         }
@@ -4076,16 +4650,13 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
 
     // 3. Track live spouse mount state whenever EnableRideTogether is on, and auto-mount/dismount if AutoRideWithPlayer=1.
     if (cfg.enable_ride_together && syms_.can_ride_together()) {
-        uint8_t* const* actors = nullptr;
-        uint32_t actor_cnt = 0;
-        if (!seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+        if (!actors || actor_cnt == 0) {
             return;
         }
         uint32_t player_veh_key = 0;
         seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
 
         uint32_t spouse_veh_key = 0;
-        const uint8_t* spouse_client = seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key);
         if (spouse_client) {
             seh_read_actor_riding_vehicle(spouse_client, spouse_veh_key);
             spouse_mounted_vehicle_key_ = spouse_veh_key;
@@ -4111,13 +4682,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         if (player_veh_key != 0 && spouse_eligible_for_auto_ride && spouse_veh_key != player_veh_key && !mount_already_failed) {
             const uint8_t* veh_actor = seh_find_client_actor_by_key(actors, actor_cnt, player_veh_key);
             const uint16_t veh_idx = resolve_vehicle_idx_for_actor(veh_actor);
-            if (veh_idx == kInvalidIndex16) {
-                failed_auto_mount_spouse_key_ = spouse_actor_key;
-                failed_auto_mount_vehicle_key_ = player_veh_key;
-                nax::Logger::instance().warn(
-                    "AutoRideWithPlayer: could not resolve VehicleInfo index for vehicle actor=0x%X.",
-                    player_veh_key);
-            } else if (init_server_handler_once()) {
+            if (init_server_handler_once()) {
                 const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
                 const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
                 auto& slot = g_server_cmd_slots[slot_idx];
@@ -4339,7 +4904,12 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             const auto& rec = catalog_[cit->second];
             cname = rec.char_name.c_str();
             if (should_preserve_character_job(rec, cfg)) {
-                job_key = select_job_interaction_key(rec, job_keys_);
+                const uint16_t selected = select_job_interaction_key(rec, job_keys_);
+                // Inject Shop interactions (Handler[5] UIShop) on married spouses; skip Npc_FuncNpcTalk_360 (Handler[3])
+                // because Handler[3] finds no married dialog lines (0x01D4C780) and would shadow Stage 3 Speak.
+                if (selected == job_keys_.shop_360_idx || selected == job_keys_.shop_120_idx) {
+                    job_key = selected;
+                }
             }
         }
 
@@ -4393,12 +4963,12 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             desired_sig *= 1099511628211ull;
         }
 
-        // CRITICAL (verified in CommonInteractionActorComponent::getInteractions at 0x0244D487..0x0244D503):
-        // Never seed an empty inter_comp+0x80 dynamic array (cnt == 0). Making inter_comp+0x88 non-zero causes
-        // getInteractions to early-return ONLY inter_comp+0x80 and skip all 2,300 bytes of 0x0244D503..0x0244DE2E
-        // (which gathers native AI, Talk, Gift, LivingTogether, and CharacterInfo+0x208 interactions), wiping out
-        // spouse interactions except Hug. Only append when the engine itself already populated inter_comp+0x88 > 0.
-        const bool allow_seed = false;
+        // CRITICAL (verified in CommonInteractionActorComponent::getInteractions at 0x0244D487..0x0244D956):
+        // Stage 3 LivingTogether AI interactions early-return at 0x0244D956 and skip CharacterInfo + 0x208,
+        // hiding Witch shops, CheekKiss, and Companion Follow orders. Setting allow_seed = true on confirmed
+        // married spouses seeds inter_comp + 0x80 from Stage 3 AI interactions FIRST (fallback CharacterInfo + 0x208)
+        // and then appends Shop, Romance, and Follow interactions on both Client and Server.
+        const bool allow_seed = true;
         uint32_t new_cnt = 0;
         const uint8_t st = seh_ensure_dynamic_interactions_locked(
             syms_, npc.actor, npc.inter_comp, npc.char_idx, desired, desired_cnt, job_keys_, allow_seed, new_cnt);
@@ -4502,11 +5072,28 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             continue;
         }
 
-        if (fb.kind == static_cast<uint8_t>(FeedbackKind::AffectionBuff)) {
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseSpeak)) {
             if (fb.status == 1) {
                 nax::Logger::instance().info(
-                    "AffectionBuff: applied skillIdx=%u after interactionKey=%u on spouse actor=0x%X.",
-                    static_cast<unsigned>(fb.primary_key), fb.detail, fb.actor_key);
+                    "SpouseSpeak: radial Talk/Speak interactionKey=%u triggered banter on spouse actor=0x%X.",
+                    fb.detail, fb.actor_key);
+                try {
+                    fire_spouse_banter(BanterEvent::ManualBanter, cfg, now_ms, true);
+                } catch (...) {
+                }
+            }
+            continue;
+        }
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::AffectionBuff) ||
+            fb.kind == static_cast<uint8_t>(FeedbackKind::AffectionBanterOnly)) {
+            const bool banter_only = (fb.kind == static_cast<uint8_t>(FeedbackKind::AffectionBanterOnly));
+            if (fb.status == 1) {
+                if (!banter_only) {
+                    nax::Logger::instance().info(
+                        "AffectionBuff: applied skillIdx=%u after interactionKey=%u on spouse actor=0x%X.",
+                        static_cast<unsigned>(fb.primary_key), fb.detail, fb.actor_key);
+                }
                 BanterEvent aff_ev = BanterEvent::AffectionHug;
                 for (const auto& rint : active_romance_interactions_) {
                     if (rint.key == fb.detail) {
@@ -4522,7 +5109,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     fire_spouse_banter(aff_ev, cfg, now_ms);
                 } catch (...) {
                 }
-            } else {
+            } else if (!banter_only) {
                 nax::Logger::instance().warn(
                     "AffectionBuff: failed to apply skillIdx=%u (err=0x%X) after interactionKey=%u.",
                     static_cast<unsigned>(fb.primary_key), fb.new_count, fb.detail);
@@ -4764,9 +5351,9 @@ bool seh_probe_closest_npc_gender(const ResolvedSpouseSymbols& syms, float max_d
         const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
         if (!prox_holder) return false;
         const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
-        if (!prox_list || prox_list[0x2F8] == 0) return false;
-        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + 0x2E8);
-        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + 0x2F0);
+        if (!prox_list || prox_list[syms.prox_ready_off] == 0) return false;
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms.prox_entries_off);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + syms.prox_count_off);
         if (!entries || count == 0 || count > 16384u) return false;
 
         const auto* char_mgr = reinterpret_cast<const uint8_t*>(*syms.g_char_info_mgr);
@@ -4902,8 +5489,8 @@ void SpouseJobsBridge::update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t
     }
     NpcGender desired = NpcGender::Unknown;
     uint16_t char_idx = kInvalidIndex16;
-    // Match closest living NPC within 6.0 meters (600 cm in BlackSpace world units).
-    if (!seh_probe_closest_npc_gender(syms_, 600.0f * 600.0f, desired, char_idx)) {
+    // Match closest living NPC within 6.0 meters (1.0f = 1.0 meter in world units).
+    if (!seh_probe_closest_npc_gender(syms_, 6.0f * 6.0f, desired, char_idx)) {
         return;
     }
     if (desired != active_prompt_gender_) {
@@ -4942,9 +5529,9 @@ bool seh_find_live_married_spouse(
         const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
         if (!prox_holder) return false;
         const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
-        if (!prox_list || prox_list[0x2F8] == 0) return false;
-        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + 0x2E8);
-        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + 0x2F0);
+        if (!prox_list || prox_list[syms.prox_ready_off] == 0) return false;
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms.prox_entries_off);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + syms.prox_count_off);
         if (!entries || count == 0 || count > 16384u) return false;
 
         for (uint32_t i = 0; i < count; ++i) {
@@ -5039,16 +5626,23 @@ bool seh_probe_ai_dialog_type_entries(
     out_entry_count = 0;
     __try {
         if (!syms.can_play_native_voice_barks() || !self_player || !spouse_actor) return false;
-        const auto* wm = reinterpret_cast<const uint8_t*>(*syms.g_world_mgr);
-        if (!wm) return false;
+        // Verified at 0x007B5B1A..0x007B5B24: g_world_mgr -> WorldManager* -> +0x08 -> +0x190 (AIDialogManager).
+        const auto* const* wm_holder = reinterpret_cast<const uint8_t* const*>(*syms.g_world_mgr);
+        if (!wm_holder || reinterpret_cast<uintptr_t>(wm_holder) < 0x10000u) return false;
+        const auto* wm = *wm_holder;
+        if (!wm || reinterpret_cast<uintptr_t>(wm) < 0x10000u) return false;
         const auto* world_inner = *reinterpret_cast<const uint8_t* const*>(wm + 0x08);
-        if (!world_inner) return false;
+        if (!world_inner || reinterpret_cast<uintptr_t>(world_inner) < 0x10000u) return false;
         void* ai_dialog_mgr = *reinterpret_cast<void* const*>(world_inner + 0x190);
         if (!ai_dialog_mgr) return false;
 
         auto fn_find = reinterpret_cast<FnFindAiDialogEntries>(syms.fn_find_ai_dialog_entries);
-        uint32_t group_id = 0;
+        uint32_t group_id = 0xFFFFFFFFu;
         const AiDialogEntryVec* vec = fn_find(ai_dialog_mgr, self_player, spouse_actor, type_idx, &group_id);
+        if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
+            group_id = 0xFFFFFFFFu;
+            vec = fn_find(ai_dialog_mgr, nullptr, spouse_actor, type_idx, &group_id);
+        }
         if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
             return false;
         }
@@ -5070,10 +5664,12 @@ bool seh_play_native_ai_dialog(
         if (!syms.can_play_native_voice_barks() || !self_player || !spouse_actor || spouse_actor_key == 0) {
             return false;
         }
-        const auto* wm = reinterpret_cast<const uint8_t*>(*syms.g_world_mgr);
-        if (!wm) return false;
+        const auto* const* wm_holder = reinterpret_cast<const uint8_t* const*>(*syms.g_world_mgr);
+        if (!wm_holder || reinterpret_cast<uintptr_t>(wm_holder) < 0x10000u) return false;
+        const auto* wm = *wm_holder;
+        if (!wm || reinterpret_cast<uintptr_t>(wm) < 0x10000u) return false;
         const auto* world_inner = *reinterpret_cast<const uint8_t* const*>(wm + 0x08);
-        if (!world_inner) return false;
+        if (!world_inner || reinterpret_cast<uintptr_t>(world_inner) < 0x10000u) return false;
         void* ai_dialog_mgr = *reinterpret_cast<void* const*>(world_inner + 0x190);
         if (!ai_dialog_mgr) return false;
 
@@ -5085,8 +5681,12 @@ bool seh_play_native_ai_dialog(
         if (!ai_dialog_player) return false;
 
         auto fn_find = reinterpret_cast<FnFindAiDialogEntries>(syms.fn_find_ai_dialog_entries);
-        uint32_t group_id = 0;
+        uint32_t group_id = 0xFFFFFFFFu;
         const AiDialogEntryVec* vec = fn_find(ai_dialog_mgr, self_player, spouse_actor, type_idx, &group_id);
+        if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
+            group_id = 0xFFFFFFFFu;
+            vec = fn_find(ai_dialog_mgr, nullptr, spouse_actor, type_idx, &group_id);
+        }
         if (!vec || !vec->data || vec->count == 0 || vec->count > 1024u) {
             return false;
         }
@@ -5255,7 +5855,7 @@ bool SpouseJobsBridge::fire_spouse_banter(
     // Require married spouse to be alive and nearby (22m proximity list, with direct actor_mgr fallback
     // matching update_wardrobe so freshly summoned or indoor spouses still respond to Speak Banter).
     LiveMarriedSpouseInfo spouse{};
-    bool found_spouse = seh_find_live_married_spouse(syms_, 2200.0f * 2200.0f, spouse);
+    bool found_spouse = seh_find_live_married_spouse(syms_, 22.0f * 22.0f, spouse);
     if (!found_spouse) {
         RawPlayerState ps{};
         if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
@@ -5371,15 +5971,15 @@ void SpouseJobsBridge::update_banter(const SpouseJobsConfig& cfg, uint64_t now_m
 
     // 2. Check proximity to married spouse for Greeting (approach) and ambient IdleFollow / IdleHome chatter.
     LiveMarriedSpouseInfo spouse{};
-    if (!seh_find_live_married_spouse(syms_, 2400.0f * 2400.0f, spouse)) {
+    if (!seh_find_live_married_spouse(syms_, 24.0f * 24.0f, spouse)) {
         spouse_was_near_for_greeting_ = false;
         return;
     }
 
-    constexpr float kGreetEnterDistSq = 600.0f * 600.0f;    // 6.0 meters
-    constexpr float kGreetResetDistSq = 1800.0f * 1800.0f;  // 18.0 meters
-    constexpr float kIdleFollowDistSq = 1400.0f * 1400.0f;  // 14.0 meters
-    constexpr float kIdleHomeDistSq = 800.0f * 800.0f;      // 8.0 meters
+    constexpr float kGreetEnterDistSq = 6.0f * 6.0f;    // 6.0 meters
+    constexpr float kGreetResetDistSq = 18.0f * 18.0f;  // 18.0 meters
+    constexpr float kIdleFollowDistSq = 14.0f * 14.0f;  // 14.0 meters
+    constexpr float kIdleHomeDistSq = 8.0f * 8.0f;      // 8.0 meters
 
     if (spouse.dist_sq > kGreetResetDistSq) {
         spouse_was_near_for_greeting_ = false;
@@ -5565,12 +6165,14 @@ bool seh_read_part_map_entry(
     uint32_t sub_idx,
     uint32_t& out_bucket_len,
     void*& out_pa_str,
-    uint32_t& out_engine_slot_id,
+    std::array<uint32_t, kMaxPartEngineSlots>& out_slot_ids,
+    uint8_t& out_slot_id_cnt,
     char* out_name,
     size_t out_name_cap) noexcept {
     out_bucket_len = 0;
     out_pa_str = nullptr;
-    out_engine_slot_id = 0xFFFFFFFFu;
+    out_slot_ids.fill(0xFFFFFFFFu);
+    out_slot_id_cnt = 0;
     if (out_name && out_name_cap > 0) out_name[0] = '\0';
     __try {
         const uint8_t* bucket = map.buckets + static_cast<size_t>(bucket_idx) * 0x100u;
@@ -5588,12 +6190,20 @@ bool seh_read_part_map_entry(
         if (!seh_read_pa_payload_cstr(pa_str, out_name, out_name_cap, slen) || slen == 0) {
             return false;
         }
-        // Verified at 0x30FEADC..0x30FEC0F: node+0x10 -> holder -> PartPrefabData -> uint32_t part_slot_id at +0x00.
+        // Verified at 0x03100778..0x031007D9: node+0x10 -> PartPrefabHolder{ uint8_t* sub_arr (+0x00), uint32_t sub_cnt (+0x08) },
+        // where each 8-byte sub-entry holds uint32_t part_slot_id at +0x00 (dresses occupy 2+ slots).
         const auto* holder = *reinterpret_cast<const uint8_t* const*>(node + 0x10);
         if (holder && reinterpret_cast<uintptr_t>(holder) >= 0x10000u) {
-            const auto* data = *reinterpret_cast<const uint8_t* const*>(holder);
-            if (data && reinterpret_cast<uintptr_t>(data) >= 0x10000u) {
-                out_engine_slot_id = *reinterpret_cast<const uint32_t*>(data);
+            const auto* sub_arr = *reinterpret_cast<const uint8_t* const*>(holder + 0x00);
+            const uint32_t sub_cnt = *reinterpret_cast<const uint32_t*>(holder + 0x08);
+            if (sub_arr && reinterpret_cast<uintptr_t>(sub_arr) >= 0x10000u && sub_cnt > 0u && sub_cnt <= 64u) {
+                const uint32_t take = std::min<uint32_t>(sub_cnt, static_cast<uint32_t>(kMaxPartEngineSlots));
+                for (uint32_t k = 0; k < take; ++k) {
+                    const uint32_t sid = *reinterpret_cast<const uint32_t*>(sub_arr + static_cast<size_t>(k) * 8u);
+                    if (sid != 0xFFFFFFFFu) {
+                        out_slot_ids[out_slot_id_cnt++] = sid;
+                    }
+                }
             }
         }
         out_pa_str = const_cast<uint8_t*>(pa_str);
@@ -5601,6 +6211,7 @@ bool seh_read_part_map_entry(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out_bucket_len = 0;
         out_pa_str = nullptr;
+        out_slot_id_cnt = 0;
         if (out_name && out_name_cap > 0) out_name[0] = '\0';
         return false;
     }
@@ -5791,9 +6402,10 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
     std::unordered_set<std::string> seen;
     seen.reserve(4096);
 
-    auto record_part = [&](void* pa_str, uint32_t engine_slot_id, const char* nm) {
+    auto record_part = [&](void* pa_str, const std::array<uint32_t, kMaxPartEngineSlots>& slot_ids,
+        uint8_t slot_id_cnt, const char* nm) {
         if (!pa_str || !nm || nm[0] == '\0') return;
-        all_catalog_parts_by_name_.emplace(nm, RawCatalogPartRef{pa_str, engine_slot_id});
+        all_catalog_parts_by_name_.emplace(nm, RawCatalogPartRef{pa_str, slot_ids, slot_id_cnt});
         WardrobeSlot slot = WardrobeSlot::UpperBody;
         NpcGender gender = NpcGender::Unknown;
         if (classify_part_prefab_name(nm, slot, gender) && seen.insert(nm).second) {
@@ -5803,7 +6415,8 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
             item.slot = slot;
             item.gender = gender;
             item.engine_pa_str = pa_str;
-            item.engine_slot_id = engine_slot_id;
+            item.engine_slot_ids = slot_ids;
+            item.engine_slot_id_count = slot_id_cnt;
             wardrobe_catalog_.push_back(std::move(item));
         }
     };
@@ -5811,23 +6424,26 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
     for (uint32_t b = 0; b < map.bucket_count; ++b) {
         uint32_t blen = 0;
         void* pa_str = nullptr;
-        uint32_t engine_slot_id = 0xFFFFFFFFu;
+        std::array<uint32_t, kMaxPartEngineSlots> slot_ids{};
+        slot_ids.fill(0xFFFFFFFFu);
+        uint8_t slot_id_cnt = 0;
         // Probe slot 0 first to get bucket length cheaply.
-        if (!seh_read_part_map_entry(map, b, 0u, blen, pa_str, engine_slot_id, name_buf, sizeof(name_buf))) {
+        if (!seh_read_part_map_entry(map, b, 0u, blen, pa_str, slot_ids, slot_id_cnt, name_buf, sizeof(name_buf))) {
             if (blen == 0) {
                 continue;
             }
         } else {
-            record_part(pa_str, engine_slot_id, name_buf);
+            record_part(pa_str, slot_ids, slot_id_cnt, name_buf);
         }
         for (uint32_t s = 1u; s < blen; ++s) {
             uint32_t dummy_len = 0;
             pa_str = nullptr;
-            engine_slot_id = 0xFFFFFFFFu;
-            if (!seh_read_part_map_entry(map, b, s, dummy_len, pa_str, engine_slot_id, name_buf, sizeof(name_buf))) {
+            slot_ids.fill(0xFFFFFFFFu);
+            slot_id_cnt = 0;
+            if (!seh_read_part_map_entry(map, b, s, dummy_len, pa_str, slot_ids, slot_id_cnt, name_buf, sizeof(name_buf))) {
                 continue;
             }
-            record_part(pa_str, engine_slot_id, name_buf);
+            record_part(pa_str, slot_ids, slot_id_cnt, name_buf);
         }
     }
 
@@ -5933,14 +6549,41 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
         return false;
     }
 
-    // 1. Determine the real engine part_slot_id of the target Custom part (if any) so we remove EVERY
-    // colliding attached mesh in part_mgr+0x58 (even unclassified unique Witch meshes), preventing 0x30FF970
-    // from silently dropping the replacement part on a slot_id collision.
-    uint32_t target_engine_slot_id = 0xFFFFFFFFu;
+    // 1. Determine all real engine part_slot_ids of the target Custom part (multi-slot PartPrefabHolder can
+    // occupy 2+ slots), plus any previously overridden slot IDs for this UI slot, so we remove EVERY
+    // colliding or async-queued mesh instead of letting outfits pile up on top of each other.
+    std::unordered_set<uint32_t> target_engine_slot_ids;
+    auto collect_part_slot_ids = [&](const std::string& pname) {
+        const auto ait = all_catalog_parts_by_name_.find(pname);
+        if (ait != all_catalog_parts_by_name_.end()) {
+            for (uint8_t k = 0; k < ait->second.engine_slot_id_count && k < kMaxPartEngineSlots; ++k) {
+                if (ait->second.engine_slot_ids[k] != 0xFFFFFFFFu) {
+                    target_engine_slot_ids.insert(ait->second.engine_slot_ids[k]);
+                }
+            }
+        }
+    };
     if (choice.mode == WardrobeSlotMode::Custom) {
-        const auto cit = wardrobe_by_name_.find(choice.part_name);
-        if (cit != wardrobe_by_name_.end()) {
-            target_engine_slot_id = wardrobe_catalog_[cit->second].engine_slot_id;
+        collect_part_slot_ids(choice.part_name);
+    }
+    const auto oit_prev = overridden_slot_ids_by_char_idx_.find(spouse_char_idx);
+    if (oit_prev != overridden_slot_ids_by_char_idx_.end()) {
+        for (uint32_t sid : oit_prev->second[static_cast<size_t>(slot)]) {
+            if (sid != 0xFFFFFFFFu) {
+                target_engine_slot_ids.insert(sid);
+            }
+        }
+    }
+    void* prev_custom_pa_str = nullptr;
+    if (const auto* preset = wardrobe_outfits_.find_for_spouse(spouse_char_idx)) {
+        const auto& prev_choice = preset->slots[static_cast<size_t>(slot)];
+        if (prev_choice.mode == WardrobeSlotMode::Custom &&
+            (choice.mode != WardrobeSlotMode::Custom || prev_choice.part_name != choice.part_name)) {
+            collect_part_slot_ids(prev_choice.part_name);
+            const auto ait = all_catalog_parts_by_name_.find(prev_choice.part_name);
+            if (ait != all_catalog_parts_by_name_.end()) {
+                prev_custom_pa_str = ait->second.pa_str;
+            }
         }
     }
 
@@ -5958,7 +6601,7 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
         NpcGender pgender = NpcGender::Unknown;
         const bool matches_ui_slot = (classify_part_prefab_name(attached[i].name, pslot, pgender) && pslot == slot);
         const bool matches_engine_slot =
-            (target_engine_slot_id != 0xFFFFFFFFu && attached[i].engine_slot_id == target_engine_slot_id);
+            (attached[i].engine_slot_id != 0xFFFFFFFFu && target_engine_slot_ids.count(attached[i].engine_slot_id) != 0);
         if ((matches_ui_slot || matches_engine_slot) && removed_ptrs.insert(attached[i].pa_str).second) {
             EngineRemovePartEntry re{};
             re.part_name_pa_str = attached[i].pa_str;
@@ -5968,6 +6611,11 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
                 removed_engine_slot_ids.insert(attached[i].engine_slot_id);
             }
         }
+    }
+    if (prev_custom_pa_str != nullptr && removed_ptrs.insert(prev_custom_pa_str).second) {
+        EngineRemovePartEntry re{};
+        re.part_name_pa_str = prev_custom_pa_str;
+        removes.push_back(re);
     }
 
     if (choice.mode == WardrobeSlotMode::Custom &&
@@ -6101,23 +6749,40 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
     uint32_t exc_code = 0;
     uintptr_t exc_rva = 0;
     bool tls_ok = false;
-    const bool ok = seh_call_change_part_prefabs(
-        syms_,
-        part_mgr,
-        removes.empty() ? nullptr : removes.data(),
-        static_cast<uint32_t>(removes.size()),
-        adds.empty() ? nullptr : adds.data(),
-        static_cast<uint32_t>(adds.size()),
-        exc_code,
-        exc_rva,
-        tls_ok);
+    bool ok = true;
+    // Perform a 2-step remove-then-add swap when both removes and adds are non-empty so changePartPrefabs
+    // synchronously detaches old 3D meshes before attaching the async replacement PartPrefab.
+    if (!removes.empty() && !adds.empty()) {
+        ok = seh_call_change_part_prefabs(
+            syms_, part_mgr, removes.data(), static_cast<uint32_t>(removes.size()),
+            nullptr, 0u, exc_code, exc_rva, tls_ok);
+        if (ok) {
+            ok = seh_call_change_part_prefabs(
+                syms_, part_mgr, nullptr, 0u, adds.data(), static_cast<uint32_t>(adds.size()),
+                exc_code, exc_rva, tls_ok);
+        }
+    } else {
+        ok = seh_call_change_part_prefabs(
+            syms_,
+            part_mgr,
+            removes.empty() ? nullptr : removes.data(),
+            static_cast<uint32_t>(removes.size()),
+            adds.empty() ? nullptr : adds.data(),
+            static_cast<uint32_t>(adds.size()),
+            exc_code,
+            exc_rva,
+            tls_ok);
+    }
     if (!ok) {
+        const uint32_t first_target_sid = target_engine_slot_ids.empty()
+            ? 0xFFFFFFFFu
+            : *target_engine_slot_ids.begin();
         nax::Logger::instance().warn(
-            "Wardrobe: changePartPrefabs failed (slot=%s rem=%zu add=%zu targetSlotId=%u tls=%d exc=0x%X rva=0x%llX).",
+            "Wardrobe: changePartPrefabs failed (slot=%s rem=%zu add=%zu firstSlotId=%u tls=%d exc=0x%X rva=0x%llX).",
             wardrobe_slot_key(slot),
             removes.size(),
             adds.size(),
-            target_engine_slot_id,
+            first_target_sid,
             tls_ok ? 1 : 0,
             exc_code,
             static_cast<unsigned long long>(exc_rva));
@@ -6227,7 +6892,7 @@ void SpouseJobsBridge::update_wardrobe(
     // for freshly summoned spouses not yet sorted into ClientField's proximity list) and resolve CharacterPartManager.
     LiveMarriedSpouseInfo spouse{};
     void* part_mgr = nullptr;
-    bool found_spouse = seh_find_live_married_spouse(syms_, 6000.0f * 6000.0f, spouse);
+    bool found_spouse = seh_find_live_married_spouse(syms_, 60.0f * 60.0f, spouse);
     if (!found_spouse) {
         RawPlayerState ps{};
         if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
