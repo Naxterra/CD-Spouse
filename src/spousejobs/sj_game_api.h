@@ -94,6 +94,14 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_check_marital_state = 0;
     uintptr_t vt_has_living_together = 0;
 
+    // Optional v1.9.3 Client/Server InteractionHandler managers for zero-patch StageInteraction bypass.
+    uint32_t client_inter_handler_mgr_offset = 0;
+    void** g_server_inter_handler_root = nullptr;
+
+    // Optional v1.9.3 LoadingManager state layout (verified +0x254, terminal=25 in v2.07.01).
+    uint32_t loading_state_offset = 0x254u;
+    uint8_t loading_terminal_state = 25u;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -322,6 +330,7 @@ private:
     void restore_all_vehicle_seats_quiesced() noexcept;
     void reconcile_marital_shop_conditions(const SpouseJobsConfig& cfg);
     void restore_all_marital_conditions() noexcept;
+    void reconcile_stage_interaction_bypass(const SpouseJobsConfig& cfg) noexcept;
     bool apply_char_vec_keys(
         uint8_t* char_info_ptr,
         size_t vec_offset,

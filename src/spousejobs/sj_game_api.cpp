@@ -80,6 +80,226 @@ using FnMakeAiEventKey = void*(__fastcall*)(void* out_key12, const void* static_
 using FnInitAiEventPayload = void*(__fastcall*)(void* out_payload, const void* key12);
 using FnSendActorAiEvent = uint32_t*(__fastcall*)(void* server_actor, uint32_t* out_err, uint32_t priority, const void* payload, const uint8_t* zero_flag_ptr);
 
+struct EngineInteractionCheckResult {
+    uint8_t state = 2u;
+    uint8_t pad1[3] = {};
+    uint32_t err_code = 0u;
+    int32_t failed_cond_idx = -1;
+    uint8_t cond_source = 0u;
+    uint8_t pad2[3] = {};
+};
+static_assert(sizeof(EngineInteractionCheckResult) == 0x10, "EngineInteractionCheckResult must be 16 bytes");
+
+// v1.9.3 Zero-code-patch Client & Server InteractionHandler::checkCanInteract (vtable[+0x18], slot 3) hook
+// to bypass eErrNoInvalidStageInteraction (0x16E3ED6C, verified via pa_hash at 0x0253B643) on preserved
+// Witch/Job NPC shop interactions while letting distance, angle, facing, and condition checks run natively.
+constexpr uint32_t kErrNoInvalidStageInteraction = 0x16E3ED6Cu;
+constexpr size_t kInterHandlerVtableSlots = 9u;
+constexpr size_t kInterHandlerCheckSlot = 3u; // +0x18
+constexpr size_t kMaxHookedInterHandlers = 8u;
+
+using FnHandlerCheckCanInteract = void(__fastcall*)(
+    void* handler,
+    void* self_player,
+    void* target_actor,
+    const uint16_t* inter_key_ptr,
+    EngineInteractionCheckResult* out_res);
+
+struct HookedInterHandlerSlot {
+    std::atomic<void*> handler_obj{nullptr};
+    uintptr_t orig_vt = 0;
+    uintptr_t orig_fn = 0;
+    uintptr_t cloned_vt[kInterHandlerVtableSlots]{};
+    uint8_t handler_type = 0xFFu;
+    bool is_server = false;
+};
+
+static HookedInterHandlerSlot g_hooked_inter_handlers[kMaxHookedInterHandlers]{};
+static std::atomic<uint32_t> g_hooked_inter_handler_count{0};
+static std::atomic<bool> g_stage_bypass_active{false};
+static std::atomic<uint16_t> g_stage_bypass_keys[3]{kInvalidIndex16, kInvalidIndex16, kInvalidIndex16};
+static std::atomic<uint64_t> g_stage_bypass_char_bitset[1024]{};
+static std::atomic<uint32_t> g_stage_bypass_hit_count{0};
+
+bool seh_read_stage_bypass_target(const void* target_actor, const uint16_t* inter_key_ptr,
+    uint16_t& out_key, uint16_t& out_char_idx) noexcept {
+    out_key = kInvalidIndex16;
+    out_char_idx = kInvalidIndex16;
+    __try {
+        if (!target_actor || !inter_key_ptr) return false;
+        out_key = *inter_key_ptr;
+        const auto* ta = reinterpret_cast<const uint8_t*>(target_actor);
+        const auto* tinfo = *reinterpret_cast<const uint8_t* const*>(ta + 0x88);
+        if (!tinfo || tinfo[1] != 1u) return false; // NPC / Character actors only
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(ta + 0x68);
+        const auto* status = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
+        if (!status) return false;
+        out_char_idx = *reinterpret_cast<const uint16_t*>(status + 0x30);
+        return out_char_idx != kInvalidIndex16;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall nax_sj_handler_check_can_interact_hook(
+    void* handler,
+    void* self_player,
+    void* target_actor,
+    const uint16_t* inter_key_ptr,
+    EngineInteractionCheckResult* out_res) {
+    uintptr_t orig_fn = 0;
+    const uint32_t cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < cnt && i < kMaxHookedInterHandlers; ++i) {
+        if (g_hooked_inter_handlers[i].handler_obj.load(std::memory_order_relaxed) == handler) {
+            orig_fn = g_hooked_inter_handlers[i].orig_fn;
+            break;
+        }
+    }
+    if (orig_fn == 0) {
+        return;
+    }
+    reinterpret_cast<FnHandlerCheckCanInteract>(orig_fn)(
+        handler, self_player, target_actor, inter_key_ptr, out_res);
+
+    if (!g_stage_bypass_active.load(std::memory_order_acquire) ||
+        out_res == nullptr) {
+        return;
+    }
+    if (out_res->state != 0u || out_res->err_code != kErrNoInvalidStageInteraction) {
+        return;
+    }
+    uint16_t key = kInvalidIndex16;
+    uint16_t char_idx = kInvalidIndex16;
+    if (!seh_read_stage_bypass_target(target_actor, inter_key_ptr, key, char_idx)) {
+        return;
+    }
+    if (key == kInvalidIndex16) {
+        return;
+    }
+    const bool is_job_key =
+        (key == g_stage_bypass_keys[0].load(std::memory_order_relaxed) ||
+         key == g_stage_bypass_keys[1].load(std::memory_order_relaxed) ||
+         key == g_stage_bypass_keys[2].load(std::memory_order_relaxed));
+    if (!is_job_key) {
+        return;
+    }
+    const uint64_t mask = 1ULL << (char_idx & 63u);
+    const uint64_t word = g_stage_bypass_char_bitset[char_idx >> 6u].load(std::memory_order_relaxed);
+    if ((word & mask) == 0ULL) {
+        return;
+    }
+    out_res->state = 2u;
+    out_res->err_code = 0u;
+    out_res->failed_cond_idx = -1;
+    out_res->cond_source = 0u;
+    g_stage_bypass_hit_count.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool seh_resolve_inter_handler_obj(void* const* table, uint8_t handler_type, void*& out_handler) noexcept {
+    out_handler = nullptr;
+    __try {
+        if (!table) return false;
+        void* h = (handler_type < 0x15u) ? table[handler_type] : nullptr;
+        if (!h) {
+            h = table[0x15u];
+        }
+        out_handler = h;
+        return h != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_client_inter_handler_table(const ResolvedSpouseSymbols& syms, void* const*& out_table) noexcept {
+    out_table = nullptr;
+    __try {
+        if (!syms.g_game_client || syms.client_inter_handler_mgr_offset == 0) return false;
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+        const auto* sub = *reinterpret_cast<const uint8_t* const*>(gc + 0x20);
+        if (!sub) return false;
+        out_table = *reinterpret_cast<void* const* const*>(sub + syms.client_inter_handler_mgr_offset);
+        return out_table != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_server_inter_handler_table(const ResolvedSpouseSymbols& syms, void* const*& out_table) noexcept {
+    out_table = nullptr;
+    __try {
+        if (!syms.g_server_inter_handler_root) return false;
+        const auto* root = reinterpret_cast<const uint8_t*>(*syms.g_server_inter_handler_root);
+        if (!root) return false;
+        out_table = *reinterpret_cast<void* const* const*>(root + 0x08);
+        return out_table != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_install_inter_handler_vtable_hook(const ResolvedSpouseSymbols& syms, void* handler_obj,
+    uint8_t handler_type, bool is_server, uintptr_t& out_orig_vt) noexcept {
+    out_orig_vt = 0;
+    if (!handler_obj) return false;
+    const uint32_t cur_cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < cur_cnt && i < kMaxHookedInterHandlers; ++i) {
+        if (g_hooked_inter_handlers[i].handler_obj.load(std::memory_order_relaxed) == handler_obj) {
+            out_orig_vt = g_hooked_inter_handlers[i].orig_vt;
+            return true;
+        }
+    }
+    if (cur_cnt >= kMaxHookedInterHandlers) {
+        return false;
+    }
+    __try {
+        auto* vt_slot = reinterpret_cast<uintptr_t*>(handler_obj);
+        const uintptr_t orig_vt = *vt_slot;
+        if (orig_vt < 0x10000u) return false;
+        const auto* orig_entries = reinterpret_cast<const uintptr_t*>(orig_vt);
+        const uintptr_t orig_fn = orig_entries[kInterHandlerCheckSlot];
+        if (orig_fn < syms.code_base || (orig_fn - syms.code_base) >= syms.code_size) {
+            return false;
+        }
+        auto& slot = g_hooked_inter_handlers[cur_cnt];
+        for (size_t k = 0; k < kInterHandlerVtableSlots; ++k) {
+            slot.cloned_vt[k] = orig_entries[k];
+        }
+        slot.orig_vt = orig_vt;
+        slot.orig_fn = orig_fn;
+        slot.handler_type = handler_type;
+        slot.is_server = is_server;
+        slot.cloned_vt[kInterHandlerCheckSlot] = reinterpret_cast<uintptr_t>(&nax_sj_handler_check_can_interact_hook);
+        slot.handler_obj.store(handler_obj, std::memory_order_release);
+        g_hooked_inter_handler_count.store(cur_cnt + 1u, std::memory_order_release);
+        MemoryBarrier();
+        *vt_slot = reinterpret_cast<uintptr_t>(slot.cloned_vt);
+        MemoryBarrier();
+        out_orig_vt = orig_vt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void seh_restore_inter_handler_vtable_hooks() noexcept {
+    g_stage_bypass_active.store(false, std::memory_order_release);
+    const uint32_t cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < cnt && i < kMaxHookedInterHandlers; ++i) {
+        auto& slot = g_hooked_inter_handlers[i];
+        void* obj = slot.handler_obj.load(std::memory_order_acquire);
+        if (!obj || slot.orig_vt == 0) continue;
+        __try {
+            auto* vt_slot = reinterpret_cast<uintptr_t*>(obj);
+            if (*vt_slot == reinterpret_cast<uintptr_t>(slot.cloned_vt)) {
+                *vt_slot = slot.orig_vt;
+                MemoryBarrier();
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
 // v1.6.0 Native CharacterPartManager::changePartPrefabs (verified at 0x30F6280, 0x30FED57, 0x30FEA90 on v1.0.0.4014).
 struct EngineRemovePartEntry {
     void* part_name_pa_str = nullptr; // +0x00: engine-owned PAStringPayload*
@@ -721,11 +941,11 @@ bool seh_read_player_state(const ResolvedSpouseSymbols& syms, RawPlayerState& ou
         const auto* game_client = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
         if (!game_client) return false;
 
-        // Loading screen guard 1: game_client + 0x60 -> +0x24C in 1..24.
+        // Loading screen guard 1: game_client + 0x60 -> +loading_state_offset (0x254 in v2.07.01) in 1..(term-1).
         const auto* loading_mgr = *reinterpret_cast<const uint8_t* const*>(game_client + 0x60);
         if (loading_mgr) {
-            const uint8_t load_state = loading_mgr[0x24C];
-            if (static_cast<uint8_t>(load_state - 1u) <= 0x17u) {
+            const uint8_t load_state = loading_mgr[syms.loading_state_offset];
+            if (load_state >= 1u && load_state < syms.loading_terminal_state) {
                 out.is_loading = true;
                 return false;
             }
@@ -3110,6 +3330,37 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 24. Optional v1.9.3 Client/Server InteractionHandler manager pointers for StageInteraction shop bypass.
+    if (find_unique_pat("client_inter_handlers",
+            "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B7 12 48 8B 48 20 48 8B 99 ?? ?? 00 00 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15",
+            hit) && hit + 0x1B <= code_sec.size) {
+        const uint32_t mgr_off = *reinterpret_cast<const uint32_t*>(code_bytes + hit + 0x17);
+        if (mgr_off >= 0x100u && mgr_off <= 0x4000u) {
+            syms_.client_inter_handler_mgr_offset = mgr_off;
+        }
+    }
+    if (find_unique_pat("server_inter_handlers",
+            "48 8B 05 ?? ?? ?? ?? 48 8B 58 08 0F B7 56 08 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15",
+            hit) && hit + 0x07 <= code_sec.size) {
+        uintptr_t srv_root = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kMovRaxRip, 3, 3, 7, srv_root) &&
+            is_in_module(srv_root, module_base, image_size)) {
+            syms_.g_server_inter_handler_root = reinterpret_cast<void**>(srv_root);
+        }
+    }
+
+    // 25. Optional v1.9.3 LoadingManager load_state offset + terminal state (0x254, term=25 on v2.07.01).
+    if (find_unique_pat("loading_state_offset",
+            "48 8B 05 ?? ?? ?? ?? 48 8B 48 10 80 B9 ?? ?? ?? ?? ?? 73 04 B0 01 EB 42 48 8B 47 08",
+            hit) && hit + 0x12 <= code_sec.size) {
+        const uint32_t st_off = *reinterpret_cast<const uint32_t*>(code_bytes + hit + 13);
+        const uint8_t term = code_bytes[hit + 17];
+        if (st_off >= 0x190u && st_off <= 0x1000u && term >= 2u && term <= 128u) {
+            syms_.loading_state_offset = st_off;
+            syms_.loading_terminal_state = term;
+        }
+    }
+
     nax::Logger::instance().info(
         "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
@@ -3144,6 +3395,7 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
     wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
+    seh_restore_inter_handler_vtable_hooks();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
         slot.ready_seq.store(0, std::memory_order_release);
@@ -4159,8 +4411,102 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
         out_summary.restored_count,
         out_summary.total_marriageable_job_npcs);
     reconcile_marital_shop_conditions(cfg);
+    reconcile_stage_interaction_bypass(cfg);
     reconcile_vehicle_seats(cfg, allow_pointer_restore);
     return true;
+}
+
+void SpouseJobsBridge::reconcile_stage_interaction_bypass(const SpouseJobsConfig& cfg) noexcept {
+    if (!cfg.enabled || !catalog_built_) {
+        g_stage_bypass_active.store(false, std::memory_order_release);
+        return;
+    }
+
+    // 1. Publish active job/shop interaction indices atomically.
+    g_stage_bypass_keys[0].store(job_keys_.shop_360_idx, std::memory_order_relaxed);
+    g_stage_bypass_keys[1].store(job_keys_.shop_120_idx, std::memory_order_relaxed);
+    g_stage_bypass_keys[2].store(job_keys_.func_talk_360_idx, std::memory_order_relaxed);
+
+    // 2. Rebuild lock-free preserved job-NPC bitset (65536 bits = 1024 uint64_t words).
+    uint64_t local_bits[1024]{};
+    for (const auto& rec : catalog_) {
+        if (should_preserve_character_job(rec, cfg)) {
+            local_bits[rec.char_idx >> 6u] |= (1ULL << (rec.char_idx & 63u));
+        }
+    }
+    for (size_t w = 0; w < 1024u; ++w) {
+        g_stage_bypass_char_bitset[w].store(local_bits[w], std::memory_order_relaxed);
+    }
+
+    // 3. Resolve distinct InteractionType bytes for shop_360, shop_120, and func_talk_360 from InteractionInfoManager.
+    uint8_t unique_types[3]{0xFFu, 0xFFu, 0xFFu};
+    size_t unique_cnt = 0;
+    InfoMgrView ii_view{};
+    if (syms_.g_interaction_info_mgr && seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view)) {
+        const uint16_t keys[3] = {job_keys_.shop_360_idx, job_keys_.shop_120_idx, job_keys_.func_talk_360_idx};
+        for (uint16_t k : keys) {
+            if (k == kInvalidIndex16 || k >= ii_view.count) continue;
+            uint32_t ikey = 0;
+            const uint8_t* nm = nullptr;
+            uint8_t* ip = nullptr;
+            uint8_t itype = 0xFFu;
+            if (seh_read_info_entry(ii_view, k, ikey, nm, ip) && ip && seh_read_u8(ip + 0x1Au, itype)) {
+                bool dup = false;
+                for (size_t j = 0; j < unique_cnt; ++j) {
+                    if (unique_types[j] == itype) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && unique_cnt < 3u) {
+                    unique_types[unique_cnt++] = itype;
+                }
+            }
+        }
+    }
+
+    void* const* client_table = nullptr;
+    void* const* server_table = nullptr;
+    seh_read_client_inter_handler_table(syms_, client_table);
+    seh_read_server_inter_handler_table(syms_, server_table);
+
+    size_t newly_hooked_client = 0;
+    size_t newly_hooked_server = 0;
+    const uint32_t prev_total = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < unique_cnt; ++i) {
+        const uint8_t t = unique_types[i];
+        void* ch = nullptr;
+        if (client_table && seh_resolve_inter_handler_obj(client_table, t, ch)) {
+            const uint32_t before = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+            uintptr_t orig_vt = 0;
+            if (seh_install_inter_handler_vtable_hook(syms_, ch, t, false, orig_vt) &&
+                g_hooked_inter_handler_count.load(std::memory_order_acquire) > before) {
+                ++newly_hooked_client;
+            }
+        }
+        void* sh = nullptr;
+        if (server_table && seh_resolve_inter_handler_obj(server_table, t, sh)) {
+            const uint32_t before = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+            uintptr_t orig_vt = 0;
+            if (seh_install_inter_handler_vtable_hook(syms_, sh, t, true, orig_vt) &&
+                g_hooked_inter_handler_count.load(std::memory_order_acquire) > before) {
+                ++newly_hooked_server;
+            }
+        }
+    }
+
+    const uint32_t total_hooked = g_hooked_inter_handler_count.load(std::memory_order_acquire);
+    g_stage_bypass_active.store(total_hooked > 0u, std::memory_order_release);
+    if (total_hooked > prev_total) {
+        nax::Logger::instance().info(
+            "StageInteractionBypass: hooked %zu client and %zu server InteractionHandler vtable(s) (total=%u, jobTypes=[%u,%u,%u]).",
+            newly_hooked_client,
+            newly_hooked_server,
+            total_hooked,
+            static_cast<unsigned>(unique_cnt > 0 ? unique_types[0] : 255u),
+            static_cast<unsigned>(unique_cnt > 1 ? unique_types[1] : 255u),
+            static_cast<unsigned>(unique_cnt > 2 ? unique_types[2] : 255u));
+    }
 }
 
 namespace {
@@ -4603,6 +4949,7 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
         nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo (+0x208/+0x218) interaction tables to original engine pointers.", restored);
     }
     restore_all_marital_conditions();
+    g_stage_bypass_active.store(false, std::memory_order_release);
     restore_all_vehicle_seats_quiesced();
 }
 
@@ -5447,16 +5794,6 @@ bool SpouseJobsBridge::dispatch_server_dynamic_append(uint32_t self_actor_key, u
     return true;
 }
 
-struct EngineInteractionCheckResult {
-    uint8_t state = 2u;
-    uint8_t pad1[3] = {};
-    uint32_t err_code = 0u;
-    int32_t failed_cond_idx = -1;
-    uint8_t cond_source = 0u;
-    uint8_t pad2[3] = {};
-};
-static_assert(sizeof(EngineInteractionCheckResult) == 0x10, "EngineInteractionCheckResult must be 16 bytes");
-
 // Verified 5-argument ABI at ClientInteractionActorComponent::checkCanInteract (0x00B5C530, caller 0x00B5D2A3..0x00B5D2D4):
 //   rcx = player ClientInteractionActorComponent, rdx = target_actor,
 //   r8 = const DynamicInteractionData* (0x38 bytes), r9b = mode (0), [rsp+0x20] = EngineInteractionCheckResult*.
@@ -5496,6 +5833,12 @@ bool seh_probe_client_check_interaction(const ResolvedSpouseSymbols& syms, const
 void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint64_t now_ms) {
     if (!cfg.enabled || !cfg.live_dynamic_guard || !catalog_built_ || !syms_.can_run_live_dynamic_guard()) {
         return;
+    }
+
+    // Retry installing Client/Server StageInteraction handler vtable hooks if either side initialized late.
+    if (g_hooked_inter_handler_count.load(std::memory_order_acquire) < 2u &&
+        (syms_.client_inter_handler_mgr_offset != 0 || syms_.g_server_inter_handler_root != nullptr)) {
+        reconcile_stage_interaction_bypass(cfg);
     }
 
     RawPlayerState ps{};
@@ -5672,8 +6015,10 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                 seh_read_char_interaction_array(spouse_cp, kCharInfoExtInteractionsPtrOffset, p218, c218, cap218);
                 seh_read_char_interact_entries_vec(spouse_cp, p2e0, c2e0);
                 nax::Logger::instance().info(
-                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u",
-                    cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0);
+                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u stageHooks=%u stageBypassHits=%u",
+                    cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0,
+                    g_hooked_inter_handler_count.load(std::memory_order_acquire),
+                    g_stage_bypass_hit_count.load(std::memory_order_relaxed));
                 for (uint32_t e = 0; e < c2e0 && e < 24u; ++e) {
                     uint16_t ek = kInvalidIndex16;
                     uint8_t* ec = nullptr;

@@ -358,6 +358,30 @@ def run_all(exe_path: str) -> int:
         assert code[o_opt + 0x17 : o_opt + 0x1A] == bytes.fromhex("48 8D 1D")
         assert_in_module(rip_rel(code, cva, o_opt + 0x17, 3, 7), "g_empty_part_opt_sentinel")
 
+    def test_stage_interaction_bypass_and_loading_state_aobs_resolve_uniquely():
+        o_ch = find_unique(
+            code, cva,
+            "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B7 12 48 8B 48 20 48 8B 99 ?? ?? 00 00 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15"
+        )
+        mgr_off = struct.unpack_from("<I", code, o_ch + 0x17)[0]
+        assert 0x100 <= mgr_off <= 0x4000, f"Unexpected client_inter_handler_mgr_offset: 0x{mgr_off:X}"
+
+        o_sh = find_unique(
+            code, cva,
+            "48 8B 05 ?? ?? ?? ?? 48 8B 58 08 0F B7 56 08 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15"
+        )
+        assert code[o_sh : o_sh + 3] == bytes.fromhex("48 8B 05")
+        assert_writable(rip_rel(code, cva, o_sh, 3, 7), "g_server_inter_handler_root")
+
+        o_ls = find_unique(
+            code, cva,
+            "48 8B 05 ?? ?? ?? ?? 48 8B 48 10 80 B9 ?? ?? ?? ?? ?? 73 04 B0 01 EB 42 48 8B 47 08"
+        )
+        st_off = struct.unpack_from("<I", code, o_ls + 13)[0]
+        term = code[o_ls + 17]
+        assert 0x190 <= st_off <= 0x1000, f"Unexpected loading_state_offset: 0x{st_off:X}"
+        assert 2 <= term <= 128, f"Unexpected loading_terminal_state: {term}"
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -412,6 +436,7 @@ def run_all(exe_path: str) -> int:
     check("native_banter_dialog_aobs_resolve_uniquely", test_native_banter_dialog_aobs_resolve_uniquely)
     check("combat_equip_and_ride_together_aobs_resolve_uniquely", test_combat_equip_and_ride_together_aobs_resolve_uniquely)
     check("spouse_wardrobe_part_prefab_aobs_resolve_uniquely", test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely)
+    check("stage_interaction_bypass_and_loading_state_aobs_resolve_uniquely", test_stage_interaction_bypass_and_loading_state_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 
