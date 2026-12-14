@@ -19,6 +19,14 @@ constexpr size_t kCharInfoNpcIdxOffset = 0xA4;
 constexpr size_t kCharInfoInteractionsPtrOffset = 0x208;
 constexpr size_t kCharInfoInteractionsCountOffset = 0x210;
 constexpr size_t kCharInfoInteractionsCapOffset = 0x214;
+constexpr size_t kCharInfoExtInteractionsPtrOffset = 0x218;
+constexpr size_t kCharInfoInteractEntriesPtrOffset = 0x2E0;
+constexpr size_t kInteractionInfoCondsPtrOffset = 0xA0;
+constexpr size_t kInteractionInfoCondsCountOffset = 0xA8;
+constexpr size_t kCharInteractEntryCondsPtrOffset = 0x50;
+constexpr size_t kCharInteractEntryCondsCountOffset = 0x58;
+constexpr size_t kConditionEntryStride = 0x20;
+constexpr size_t kConditionEntryBypassOffset = 0x18;
 constexpr size_t kVehicleInfoSeatsPtrOffset = 0x90;
 constexpr size_t kVehicleInfoSeatsCountOffset = 0x98;
 constexpr size_t kVehicleInfoSeatsCapOffset = 0x9C;
@@ -597,16 +605,16 @@ bool seh_read_npc_job_fields(const uint8_t* npc_info, uint16_t& out_store_idx, u
     }
 }
 
-bool seh_read_char_interaction_array(const uint8_t* char_info,
+bool seh_read_char_interaction_array(const uint8_t* char_info, size_t vec_offset,
     uint16_t*& out_ptr, uint32_t& out_count, uint32_t& out_cap) noexcept {
     out_ptr = nullptr;
     out_count = 0;
     out_cap = 0;
     if (!char_info) return false;
     __try {
-        out_ptr = *reinterpret_cast<uint16_t* const*>(char_info + kCharInfoInteractionsPtrOffset);
-        out_count = *reinterpret_cast<const uint32_t*>(char_info + kCharInfoInteractionsCountOffset);
-        out_cap = *reinterpret_cast<const uint32_t*>(char_info + kCharInfoInteractionsCapOffset);
+        out_ptr = *reinterpret_cast<uint16_t* const*>(char_info + vec_offset);
+        out_count = *reinterpret_cast<const uint32_t*>(char_info + vec_offset + 8u);
+        out_cap = *reinterpret_cast<const uint32_t*>(char_info + vec_offset + 12u);
         if (out_count > kMaxSaneCharInteractions) return false;
         if (out_count > 0 && !out_ptr) return false;
         return true;
@@ -629,15 +637,16 @@ bool seh_copy_char_interactions(const uint16_t* src, uint32_t count, uint16_t* d
     }
 }
 
-// Publishes an augmented interaction buffer onto CharacterInfo + 0x208.
+// Publishes an augmented interaction buffer onto CharacterInfo + vec_offset (+0x208 or +0x218).
 // Writes data pointer and capacity before publishing the larger count so concurrent readers never read past orig_ptr.
-bool seh_apply_char_interaction_array(uint8_t* char_info, uint16_t* new_ptr, uint32_t new_count, uint32_t new_cap) noexcept {
+bool seh_apply_char_interaction_array(uint8_t* char_info, size_t vec_offset,
+    uint16_t* new_ptr, uint32_t new_count, uint32_t new_cap) noexcept {
     if (!char_info || !new_ptr || new_count == 0 || new_count > new_cap) return false;
     __try {
-        *reinterpret_cast<uint16_t**>(char_info + kCharInfoInteractionsPtrOffset) = new_ptr;
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCapOffset) = new_cap;
+        *reinterpret_cast<uint16_t**>(char_info + vec_offset) = new_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 12u) = new_cap;
         MemoryBarrier();
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = new_count;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 8u) = new_count;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -647,10 +656,10 @@ bool seh_apply_char_interaction_array(uint8_t* char_info, uint16_t* new_ptr, uin
 
 // Shrinks count in-place while keeping a valid non-null buffer pointer alive during live gameplay toggles
 // so concurrent readers never observe nullptr with a non-zero count.
-bool seh_shrink_char_interaction_count_live(uint8_t* char_info, uint32_t orig_count) noexcept {
+bool seh_shrink_char_interaction_count_live(uint8_t* char_info, size_t vec_offset, uint32_t orig_count) noexcept {
     if (!char_info) return false;
     __try {
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 8u) = orig_count;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -658,13 +667,16 @@ bool seh_shrink_char_interaction_count_live(uint8_t* char_info, uint32_t orig_co
     }
 }
 
-// Writes job_key into an already-valid buffer with spare capacity and publishes the enlarged count without changing ptr.
-bool seh_append_char_interaction_inplace(uint8_t* char_info, uint16_t* buf_ptr, uint32_t orig_count, uint16_t job_key) noexcept {
-    if (!char_info || !buf_ptr) return false;
+// Writes extra keys into an already-valid buffer with spare capacity and publishes the enlarged count without changing ptr.
+bool seh_append_char_interactions_inplace(uint8_t* char_info, size_t vec_offset,
+    uint16_t* buf_ptr, uint32_t orig_count, const uint16_t* full_keys, uint32_t new_count) noexcept {
+    if (!char_info || !buf_ptr || !full_keys || new_count <= orig_count) return false;
     __try {
-        buf_ptr[orig_count] = job_key;
+        for (uint32_t i = orig_count; i < new_count; ++i) {
+            buf_ptr[i] = full_keys[i];
+        }
         MemoryBarrier();
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count + 1u;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 8u) = new_count;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -672,15 +684,16 @@ bool seh_append_char_interaction_inplace(uint8_t* char_info, uint16_t* buf_ptr, 
     }
 }
 
-// Restores the exact original pointer, count, and capacity onto CharacterInfo + 0x208.
+// Restores the exact original pointer, count, and capacity onto CharacterInfo + vec_offset (+0x208 or +0x218).
 // Must only be invoked while quiesced outside the live world (no world actors running getInteractions).
-bool seh_restore_char_interaction_array(uint8_t* char_info, uint16_t* orig_ptr, uint32_t orig_count, uint32_t orig_cap) noexcept {
+bool seh_restore_char_interaction_array(uint8_t* char_info, size_t vec_offset,
+    uint16_t* orig_ptr, uint32_t orig_count, uint32_t orig_cap) noexcept {
     if (!char_info) return false;
     __try {
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCountOffset) = orig_count;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 8u) = orig_count;
         MemoryBarrier();
-        *reinterpret_cast<uint16_t**>(char_info + kCharInfoInteractionsPtrOffset) = orig_ptr;
-        *reinterpret_cast<uint32_t*>(char_info + kCharInfoInteractionsCapOffset) = orig_cap;
+        *reinterpret_cast<uint16_t**>(char_info + vec_offset) = orig_ptr;
+        *reinterpret_cast<uint32_t*>(char_info + vec_offset + 12u) = orig_cap;
         MemoryBarrier();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -919,7 +932,7 @@ bool seh_read_char_static_interactions(const ResolvedSpouseSymbols& syms, uint16
     uint16_t* ptr = nullptr;
     uint32_t cnt = 0;
     uint32_t cap = 0;
-    if (!seh_read_char_interaction_array(cp, ptr, cnt, cap)) return false;
+    if (!seh_read_char_interaction_array(cp, kCharInfoInteractionsPtrOffset, ptr, cnt, cap)) return false;
     if (cnt == 0) {
         out_count = 0;
         return true;
@@ -1030,6 +1043,7 @@ bool seh_read_actor_stage3_ai_interactions(const uint8_t* target_actor,
 uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, const uint8_t* target_actor,
     uint8_t* inter_comp, uint16_t char_idx, const uint16_t* desired_keys, size_t desired_count,
     const ResolvedJobInteractions& job_keys, bool allow_seed_from_char_info, uint32_t& out_new_count) noexcept {
+    (void)char_idx;
     out_new_count = 0;
     if (!inter_comp || !desired_keys || desired_count == 0 ||
         !syms.fn_dyn_interaction_grow || !syms.g_empty_pa_string_sentinel) {
@@ -1068,14 +1082,13 @@ uint8_t seh_ensure_dynamic_interactions(const ResolvedSpouseSymbols& syms, const
         if (cnt == 0 && allow_seed_from_char_info) {
             uint16_t seed_keys[kMaxSaneCharInteractions] = {};
             uint32_t scnt = 0;
-            // Prefer live Stage 3 AI-state interactions (e.g. LivingTogether Speak/Hug) because getInteractions
-            // returns Stage 3 immediately before reading CharacterInfo + 0x208 (0x0244D956).
+            // ONLY seed inter_comp + 0x80 when live Stage 3 AI-state interactions actually exist (scnt > 0),
+            // because getInteractions (0x0244D487..0x0244DE28) returns ONLY inter_comp + 0x80 when cnt > 0 and skips
+            // Stage 4 (CharacterInfo + 0x218 + CharacterInfo + 0x2E0 custom chat/talk options). When Stage 3 is empty,
+            // return 0 so Stage 4 runs natively with our augmented CharacterInfo + 0x208/+0x218 arrays and full +0x2E0!
             if (!seh_read_actor_stage3_ai_interactions(target_actor, seed_keys, kMaxSaneCharInteractions, scnt) ||
                 scnt == 0) {
-                scnt = 0;
-                if (!seh_read_char_static_interactions(syms, char_idx, seed_keys, kMaxSaneCharInteractions, scnt)) {
-                    return 4; // Fail closed: never override native interactions if we could not read Stage 3 or static fallback cleanly.
-                }
+                return 0;
             }
             for (uint32_t i = 0; i < scnt && (cnt + append_cnt) < kMaxSaneCharInteractions; ++i) {
                 const uint16_t sk = seed_keys[i];
@@ -2666,9 +2679,13 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     const uintptr_t code_va = code_sec.base_va;
     const uint32_t image_size = code_sec.image_size;
 
-    auto find_unique_pat = [&](const char* label, const char* pat_str, size_t& out_off) -> bool {
+    auto try_unique_pat = [&](const char* pat_str, size_t& out_off) -> bool {
         const auto parsed = nax::parse_aob(pat_str);
-        if (!parsed.valid() || !nax::find_aob_unique_readable(code_bytes, code_sec.size, parsed, out_off)) {
+        return parsed.valid() && nax::find_aob_unique_readable(code_bytes, code_sec.size, parsed, out_off);
+    };
+
+    auto find_unique_pat = [&](const char* label, const char* pat_str, size_t& out_off) -> bool {
+        if (!try_unique_pat(pat_str, out_off)) {
             nax::Logger::instance().warn("AOB failed: %s.", label);
             return false;
         }
@@ -2893,14 +2910,26 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
-    // 12. Optional LocalizationManager (g_l10n_mgr, 0x730A0E8) for dynamic NPC pronoun fixes.
-    if (find_unique_pat("g_l10n_mgr",
-            "8B 41 18 48 8B 0D ?? ?? ?? ?? 3B 41 60 72 08 48 8D 05 ?? ?? ?? ?? C3",
-            hit) && hit + 10 <= code_sec.size) {
+    // 12. Optional LocalizationManager (g_l10n_mgr, 0x6FBD8A8) with hook-resistant fallbacks for dynamic NPC pronoun fixes.
+    {
         uintptr_t l10n_mgr = 0;
-        if (seh_resolve_rip_checked(code_bytes + hit + 3, code_va + hit + 3, kMovRcxRip, 3, 3, 7, l10n_mgr) &&
+        if (try_unique_pat("8B 41 18 48 8B 0D ?? ?? ?? ?? 3B 41 60 72 08 48 8D 05 ?? ?? ?? ?? C3", hit) &&
+            hit + 10 <= code_sec.size &&
+            seh_resolve_rip_checked(code_bytes + hit + 3, code_va + hit + 3, kMovRcxRip, 3, 3, 7, l10n_mgr) &&
             is_in_module(l10n_mgr, module_base, image_size)) {
             syms_.g_l10n_mgr = reinterpret_cast<void**>(l10n_mgr);
+        } else if (try_unique_pat("B2 1C 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 49 89 86 A0 01 00 00 48 8B 7D A0 33 DB", hit) &&
+                   hit + 9 <= code_sec.size &&
+                   seh_resolve_rip_checked(code_bytes + hit + 2, code_va + hit + 2, kMovRcxRip, 3, 3, 7, l10n_mgr) &&
+                   is_in_module(l10n_mgr, module_base, image_size)) {
+            syms_.g_l10n_mgr = reinterpret_cast<void**>(l10n_mgr);
+        } else if (try_unique_pat("89 44 24 28 B2 0B 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 44 24 20 48 8B 08 4C 8B 41 08 33 D2 48 8B C8", hit) &&
+                   hit + 13 <= code_sec.size &&
+                   seh_resolve_rip_checked(code_bytes + hit + 6, code_va + hit + 6, kMovRcxRip, 3, 3, 7, l10n_mgr) &&
+                   is_in_module(l10n_mgr, module_base, image_size)) {
+            syms_.g_l10n_mgr = reinterpret_cast<void**>(l10n_mgr);
+        } else {
+            nax::Logger::instance().warn("AOB failed: g_l10n_mgr.");
         }
     }
 
@@ -3063,6 +3092,24 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 23. Optional v1.9.1 ConditionData_CheckMaritalState (0x5F174D8) & ConditionData_HasLivingTogether (0x5F17588) vtables.
+    if (find_unique_pat("vt_check_marital_state",
+            "48 C7 41 10 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 01 C7 41 1A FF FF 00 00 48 8B C1 C3",
+            hit) && hit + 0x0F <= code_sec.size) {
+        uintptr_t vt_marital = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x08, code_va + hit + 0x08, kLeaRaxRip, 3, 3, 7, vt_marital) &&
+            is_in_module(vt_marital, module_base, image_size)) {
+            syms_.vt_check_marital_state = vt_marital;
+        }
+        // Adjacent constructor (+0x58 from hit, 0x257A6BF) initializes ConditionData_HasLivingTogether.
+        uintptr_t vt_has_lt = 0;
+        if (hit + 0x5F <= code_sec.size &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x58, code_va + hit + 0x58, kLeaRaxRip, 3, 3, 7, vt_has_lt) &&
+            is_in_module(vt_has_lt, module_base, image_size)) {
+            syms_.vt_has_living_together = vt_has_lt;
+        }
+    }
+
     nax::Logger::instance().info(
         "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
@@ -3130,6 +3177,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     client_appended_actors_.clear();
     server_mirrored_actors_.clear();
     actor_injected_sig_.clear();
+    married_char_table_sig_.clear();
+    interaction_check_probed_ = false;
     last_summon_ms_ = 0;
     last_follow_toggle_ms_ = 0;
     spouse_following_ = false;
@@ -3369,9 +3418,14 @@ bool SpouseJobsBridge::build_static_catalog_once() {
         uint16_t* orig_ptr = nullptr;
         uint32_t orig_cnt = 0;
         uint32_t orig_cap = 0;
-        if (!seh_read_char_interaction_array(cp, orig_ptr, orig_cnt, orig_cap)) {
+        if (!seh_read_char_interaction_array(cp, kCharInfoInteractionsPtrOffset, orig_ptr, orig_cnt, orig_cap)) {
             continue;
         }
+        uint16_t* ext_orig_ptr = nullptr;
+        uint32_t ext_orig_cnt = 0;
+        uint32_t ext_orig_cap = 0;
+        const bool has_ext = seh_read_char_interaction_array(
+            cp, kCharInfoExtInteractionsPtrOffset, ext_orig_ptr, ext_orig_cnt, ext_orig_cap);
 
         CharacterJobRecord rec{};
         rec.char_idx = static_cast<uint16_t>(i);
@@ -3396,9 +3450,16 @@ bool SpouseJobsBridge::build_static_catalog_once() {
         PatchedCharTableEntry entry{};
         entry.char_idx = rec.char_idx;
         entry.char_info_ptr = cp;
-        entry.orig_ptr = orig_ptr;
-        entry.orig_count = orig_cnt;
-        entry.orig_cap = orig_cap;
+        entry.base_vec.orig_ptr = orig_ptr;
+        entry.base_vec.orig_count = orig_cnt;
+        entry.base_vec.orig_cap = orig_cap;
+        entry.has_ext_vec = has_ext;
+        entry.is_job_catalog_npc = true;
+        if (has_ext) {
+            entry.ext_vec.orig_ptr = ext_orig_ptr;
+            entry.ext_vec.orig_count = ext_orig_cnt;
+            entry.ext_vec.orig_cap = ext_orig_cap;
+        }
         patched_entries_.emplace(rec.char_idx, entry);
 
         catalog_by_char_idx_[rec.char_idx] = catalog_.size();
@@ -3421,6 +3482,591 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     return true;
 }
 
+bool SpouseJobsBridge::apply_char_vec_keys(
+    uint8_t* char_info_ptr,
+    size_t vec_offset,
+    CharInteractionVecPatch& vec,
+    const uint16_t* desired_keys,
+    size_t desired_count,
+    bool dedup_job_family,
+    bool& out_already_present) {
+    out_already_present = false;
+    if (!char_info_ptr || !desired_keys || desired_count == 0) {
+        return false;
+    }
+
+    uint64_t sig = 14695981039346656037ull;
+    for (size_t i = 0; i < desired_count; ++i) {
+        sig ^= static_cast<uint64_t>(desired_keys[i]);
+        sig *= 1099511628211ull;
+    }
+    if (vec.is_patched && vec.applied_sig == sig) {
+        return true;
+    }
+
+    uint16_t orig_copy[kMaxSaneCharInteractions] = {};
+    if (vec.orig_count > 0 && !seh_copy_char_interactions(vec.orig_ptr, vec.orig_count, orig_copy)) {
+        return false;
+    }
+
+    std::vector<uint16_t> augmented;
+    augmented.reserve(std::min<size_t>(kMaxSaneCharInteractions, vec.orig_count + desired_count));
+    for (uint32_t i = 0; i < vec.orig_count && i < kMaxSaneCharInteractions; ++i) {
+        augmented.push_back(orig_copy[i]);
+    }
+    size_t newly_added = 0;
+    for (size_t i = 0; i < desired_count && augmented.size() < kMaxSaneCharInteractions; ++i) {
+        const uint16_t dk = desired_keys[i];
+        if (dk == kInvalidIndex16) continue;
+        const bool cand_is_job = dedup_job_family && is_job_interaction_key(dk, job_keys_);
+        bool exists = false;
+        for (uint16_t ex : augmented) {
+            if (ex == dk || (cand_is_job && is_job_interaction_key(ex, job_keys_))) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            augmented.push_back(dk);
+            ++newly_added;
+        }
+    }
+    if (newly_added == 0) {
+        out_already_present = true;
+        return false;
+    }
+
+    const uint32_t new_cnt = static_cast<uint32_t>(augmented.size());
+    if (vec.orig_ptr != nullptr && vec.orig_cap >= new_cnt && !vec.uses_foreign_buffer) {
+        if (seh_append_char_interactions_inplace(
+                char_info_ptr, vec_offset, vec.orig_ptr, vec.orig_count, augmented.data(), new_cnt)) {
+            vec.active_ptr = vec.orig_ptr;
+            vec.active_count = new_cnt;
+            vec.active_cap = vec.orig_cap;
+            vec.applied_sig = sig;
+            vec.is_patched = true;
+            return true;
+        }
+        return false;
+    }
+
+    if (vec.active_ptr != nullptr && vec.active_cap >= new_cnt && vec.uses_foreign_buffer) {
+        if (seh_append_char_interactions_inplace(
+                char_info_ptr, vec_offset, vec.active_ptr, vec.orig_count, augmented.data(), new_cnt)) {
+            vec.active_count = new_cnt;
+            vec.applied_sig = sig;
+            vec.is_patched = true;
+            return true;
+        }
+        return false;
+    }
+
+    uint16_t* raw_ptr = vec.active_ptr;
+    uint32_t raw_cap = vec.active_cap;
+    if (!raw_ptr || raw_cap < new_cnt) {
+        auto owned = std::make_unique<uint16_t[]>(augmented.size());
+        std::memcpy(owned.get(), augmented.data(), augmented.size() * sizeof(uint16_t));
+        raw_ptr = owned.get();
+        raw_cap = new_cnt;
+        retired_interaction_buffers_.push_back(std::move(owned));
+    } else {
+        std::memcpy(raw_ptr, augmented.data(), augmented.size() * sizeof(uint16_t));
+    }
+
+    if (seh_apply_char_interaction_array(char_info_ptr, vec_offset, raw_ptr, new_cnt, raw_cap)) {
+        vec.active_ptr = raw_ptr;
+        vec.active_count = new_cnt;
+        vec.active_cap = raw_cap;
+        vec.applied_sig = sig;
+        vec.uses_foreign_buffer = true;
+        vec.is_patched = true;
+        return true;
+    }
+    return false;
+}
+
+bool SpouseJobsBridge::restore_char_vec(
+    uint8_t* char_info_ptr,
+    size_t vec_offset,
+    CharInteractionVecPatch& vec,
+    bool allow_pointer_restore) noexcept {
+    if (!char_info_ptr) return false;
+    if (vec.is_patched) {
+        const bool ok = allow_pointer_restore
+            ? seh_restore_char_interaction_array(char_info_ptr, vec_offset, vec.orig_ptr, vec.orig_count, vec.orig_cap)
+            : seh_shrink_char_interaction_count_live(char_info_ptr, vec_offset, vec.orig_count);
+        if (ok) {
+            vec.is_patched = false;
+            vec.applied_sig = 0;
+            if (allow_pointer_restore) {
+                vec.uses_foreign_buffer = false;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (allow_pointer_restore && vec.uses_foreign_buffer) {
+        if (seh_restore_char_interaction_array(char_info_ptr, vec_offset, vec.orig_ptr, vec.orig_count, vec.orig_cap)) {
+            vec.uses_foreign_buffer = false;
+            vec.applied_sig = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SpouseJobsBridge::ensure_married_spouse_char_table_extras(
+    uint16_t char_idx,
+    const uint16_t* desired_keys,
+    size_t desired_count) {
+    if (char_idx == kInvalidIndex16 || !desired_keys || desired_count == 0) {
+        return false;
+    }
+    auto it = patched_entries_.find(char_idx);
+    if (it == patched_entries_.end()) {
+        // Married spouse outside the 171 job NPC catalog: snapshot her CharacterInfo + 0x208/+0x218 now so disable/exit restores cleanly.
+        InfoMgrView char_view{};
+        if (!seh_get_info_mgr_view(syms_.g_char_info_mgr, char_view) || char_idx >= char_view.count) {
+            return false;
+        }
+        uint32_t ckey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* cp = nullptr;
+        if (!seh_read_info_entry(char_view, char_idx, ckey, nm_obj, cp) || !cp) {
+            return false;
+        }
+        uint16_t* orig_ptr = nullptr;
+        uint32_t orig_cnt = 0;
+        uint32_t orig_cap = 0;
+        if (!seh_read_char_interaction_array(cp, kCharInfoInteractionsPtrOffset, orig_ptr, orig_cnt, orig_cap)) {
+            return false;
+        }
+        uint16_t* ext_ptr = nullptr;
+        uint32_t ext_cnt = 0;
+        uint32_t ext_cap = 0;
+        const bool has_ext = seh_read_char_interaction_array(cp, kCharInfoExtInteractionsPtrOffset, ext_ptr, ext_cnt, ext_cap);
+        PatchedCharTableEntry entry{};
+        entry.char_idx = char_idx;
+        entry.char_info_ptr = cp;
+        entry.base_vec.orig_ptr = orig_ptr;
+        entry.base_vec.orig_count = orig_cnt;
+        entry.base_vec.orig_cap = orig_cap;
+        entry.has_ext_vec = has_ext;
+        entry.is_job_catalog_npc = false;
+        if (has_ext) {
+            entry.ext_vec.orig_ptr = ext_ptr;
+            entry.ext_vec.orig_count = ext_cnt;
+            entry.ext_vec.orig_cap = ext_cap;
+        }
+        it = patched_entries_.emplace(char_idx, entry).first;
+    }
+
+    auto& entry = it->second;
+    bool already_base = false;
+    bool already_ext = false;
+    const bool base_ok = apply_char_vec_keys(
+        entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec,
+        desired_keys, desired_count, true, already_base);
+    bool ext_ok = false;
+    if (entry.has_ext_vec) {
+        ext_ok = apply_char_vec_keys(
+            entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec,
+            desired_keys, desired_count, true, already_ext);
+    }
+    return base_ok || ext_ok || already_base || already_ext;
+}
+
+namespace {
+
+bool seh_write_u8_checked(uint8_t* ptr, uint8_t val) noexcept {
+    if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u) return false;
+    __try {
+        *ptr = val;
+        MemoryBarrier();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_u8_checked(const uint8_t* ptr, uint8_t& out_val) noexcept {
+    out_val = 0;
+    if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u) return false;
+    __try {
+        out_val = *ptr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Safely decodes a ConditionData object's UTF-16LE name from vtable[+0xA0] ("lea rax, [rip+disp]; ret") without invoking virtual code.
+bool seh_read_condition_node_name_buf(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* cond_node,
+    char* out_buf,
+    size_t out_buf_cap) noexcept {
+    if (!out_buf || out_buf_cap == 0) return false;
+    out_buf[0] = '\0';
+    if (!cond_node || reinterpret_cast<uintptr_t>(cond_node) < 0x10000u) return false;
+    __try {
+        const uintptr_t vt_addr = *reinterpret_cast<const uintptr_t*>(cond_node);
+        if (!is_in_module(vt_addr, syms.module_base, syms.image_size)) return false;
+        const auto* vt = reinterpret_cast<const uintptr_t*>(vt_addr);
+        const uintptr_t fn_get_name = vt[0xA0 / sizeof(uintptr_t)];
+        if (!is_in_range(fn_get_name, syms.code_base, syms.code_size)) return false;
+        const auto* code = reinterpret_cast<const uint8_t*>(fn_get_name);
+        if (code[0] != 0x48u || code[1] != 0x8Du || code[2] != 0x05u || code[7] != 0xC3u) return false;
+        int32_t disp = 0;
+        std::memcpy(&disp, code + 3, sizeof(disp));
+        const uintptr_t str_addr = fn_get_name + 7u + static_cast<intptr_t>(disp);
+        if (!is_in_module(str_addr, syms.module_base, syms.image_size)) return false;
+        const auto* ws = reinterpret_cast<const uint16_t*>(str_addr);
+        size_t pos = 0;
+        const size_t max_chars = out_buf_cap - 1u;
+        for (size_t i = 0; i < 240 && pos < max_chars && ws[i] != 0; ++i) {
+            if (ws[i] >= 0x20u && ws[i] < 0x7Fu) {
+                out_buf[pos++] = static_cast<char>(ws[i]);
+            }
+        }
+        out_buf[pos] = '\0';
+        return pos > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+struct ConditionNodeProbe {
+    const uint8_t* node = nullptr;
+    uintptr_t vt = 0;
+    uint8_t param_byte_18 = 0;
+};
+
+bool seh_probe_condition_entry_branch(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* cond_entry,
+    size_t branch_off,
+    ConditionNodeProbe& out_probe) noexcept {
+    out_probe = ConditionNodeProbe{};
+    if (!cond_entry || reinterpret_cast<uintptr_t>(cond_entry) < 0x10000u) return false;
+    __try {
+        const auto* wrapper = *reinterpret_cast<const uint8_t* const*>(cond_entry + branch_off);
+        if (!wrapper || reinterpret_cast<uintptr_t>(wrapper) < 0x10000u) return false;
+        const auto* node = *reinterpret_cast<const uint8_t* const*>(wrapper);
+        if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000u) return false;
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(node);
+        if (!is_in_module(vt, syms.module_base, syms.image_size)) return false;
+        out_probe.node = node;
+        out_probe.vt = vt;
+        out_probe.param_byte_18 = node[0x18];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_probe = ConditionNodeProbe{};
+        return false;
+    }
+}
+
+bool seh_read_interaction_info_conds(
+    const uint8_t* inter_info,
+    uint8_t**& out_ptrs,
+    uint32_t& out_cnt) noexcept {
+    out_ptrs = nullptr;
+    out_cnt = 0;
+    if (!inter_info || reinterpret_cast<uintptr_t>(inter_info) < 0x10000u) return false;
+    __try {
+        out_ptrs = *reinterpret_cast<uint8_t***>(const_cast<uint8_t*>(inter_info + kInteractionInfoCondsPtrOffset));
+        out_cnt = *reinterpret_cast<const uint32_t*>(inter_info + kInteractionInfoCondsCountOffset);
+        return out_ptrs != nullptr && out_cnt > 0 && out_cnt <= 64u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_ptrs = nullptr;
+        out_cnt = 0;
+        return false;
+    }
+}
+
+uint8_t* seh_read_ptr_elem(uint8_t* const* arr, uint32_t idx) noexcept {
+    if (!arr || reinterpret_cast<uintptr_t>(arr) < 0x10000u) return nullptr;
+    __try {
+        return arr[idx];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool seh_read_char_interact_entries_vec(
+    const uint8_t* char_info,
+    uint8_t**& out_entries,
+    uint32_t& out_cnt) noexcept {
+    out_entries = nullptr;
+    out_cnt = 0;
+    if (!char_info || reinterpret_cast<uintptr_t>(char_info) < 0x10000u) return false;
+    __try {
+        const auto* vec = *reinterpret_cast<const uint8_t* const*>(char_info + kCharInfoInteractEntriesPtrOffset);
+        if (!vec || reinterpret_cast<uintptr_t>(vec) < 0x10000u) return false;
+        out_entries = *reinterpret_cast<uint8_t***>(const_cast<uint8_t*>(vec));
+        out_cnt = *reinterpret_cast<const uint32_t*>(vec + 8u);
+        return out_entries != nullptr && out_cnt > 0 && out_cnt <= kMaxSaneCharInteractions;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_entries = nullptr;
+        out_cnt = 0;
+        return false;
+    }
+}
+
+bool seh_read_char_interact_entry_header(
+    uint8_t* const* entries_ptr,
+    uint32_t idx,
+    uint16_t& out_inter_idx,
+    uint8_t*& out_conds_arr,
+    uint32_t& out_conds_cnt) noexcept {
+    out_inter_idx = kInvalidIndex16;
+    out_conds_arr = nullptr;
+    out_conds_cnt = 0;
+    if (!entries_ptr || reinterpret_cast<uintptr_t>(entries_ptr) < 0x10000u) return false;
+    __try {
+        uint8_t* ie = entries_ptr[idx];
+        if (!ie || reinterpret_cast<uintptr_t>(ie) < 0x10000u) return false;
+        out_inter_idx = *reinterpret_cast<const uint16_t*>(ie);
+        out_conds_arr = *reinterpret_cast<uint8_t**>(ie + kCharInteractEntryCondsPtrOffset);
+        out_conds_cnt = *reinterpret_cast<const uint32_t*>(ie + kCharInteractEntryCondsCountOffset);
+        return out_inter_idx != kInvalidIndex16 && out_conds_cnt <= 64u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_inter_idx = kInvalidIndex16;
+        out_conds_arr = nullptr;
+        out_conds_cnt = 0;
+        return false;
+    }
+}
+
+// Inspects a 0x20-byte ConditionEntry (used in InteractionInfo + 0xA0 and CharacterInfo + 0x2E0 [entry + 0x50])
+// to check whether either branch (+0x00 or +0x08) is ConditionData_CheckMaritalState requiring a non-married state
+// (node[0x18] != 2) or ConditionData_HasLivingTogether (when include_has_lt is true).
+bool is_marital_blocking_condition_entry(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* cond_entry,
+    bool include_has_lt,
+    std::string& out_desc) {
+    out_desc.clear();
+    for (size_t off : {size_t{0x00}, size_t{0x08}}) {
+        ConditionNodeProbe pr{};
+        if (!seh_probe_condition_entry_branch(syms, cond_entry, off, pr)) continue;
+
+        if (syms.vt_check_marital_state != 0 && pr.vt == syms.vt_check_marital_state) {
+            if (pr.param_byte_18 != kMaritalStateMarried) {
+                out_desc = "CheckMaritalState(expected=" + std::to_string(static_cast<unsigned>(pr.param_byte_18)) + ")";
+                return true;
+            }
+            continue;
+        }
+        if (include_has_lt && syms.vt_has_living_together != 0 && pr.vt == syms.vt_has_living_together) {
+            out_desc = "HasLivingTogether";
+            return true;
+        }
+        char name_buf[192] = {};
+        if (seh_read_condition_node_name_buf(syms, pr.node, name_buf, sizeof(name_buf))) {
+            const std::string nm(name_buf);
+            if (nm.find("CheckMaritalState") != std::string::npos) {
+                if (pr.param_byte_18 != kMaritalStateMarried) {
+                    out_desc = nm + "(expected=" + std::to_string(static_cast<unsigned>(pr.param_byte_18)) + ")";
+                    return true;
+                }
+            } else if (include_has_lt && nm.find("HasLivingTogether") != std::string::npos) {
+                out_desc = nm;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string describe_condition_entry(const ResolvedSpouseSymbols& syms, const uint8_t* cond_entry) {
+    std::string out;
+    for (size_t off : {size_t{0x00}, size_t{0x08}}) {
+        ConditionNodeProbe pr{};
+        if (!seh_probe_condition_entry_branch(syms, cond_entry, off, pr)) continue;
+        char name_buf[192] = {};
+        std::string part;
+        if (seh_read_condition_node_name_buf(syms, pr.node, name_buf, sizeof(name_buf))) {
+            part = name_buf;
+        } else {
+            char hex_buf[32] = {};
+            std::snprintf(hex_buf, sizeof(hex_buf), "vt+0x%llX",
+                static_cast<unsigned long long>(pr.vt - syms.module_base));
+            part = hex_buf;
+        }
+        if (!out.empty()) out += " | ";
+        out += part;
+    }
+    return out.empty() ? "<unknown>" : out;
+}
+
+bool is_romance_or_marriage_interaction_name(const std::string& name) noexcept {
+    if (name.empty()) return false;
+    std::string lower = name;
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    static constexpr const char* kSkipTokens[] = {
+        "hug", "kiss", "wedding", "marry", "marriage", "divorce", "propose",
+        "confess", "sleep", "bed", "romance", "dating", "breakup", "livingtogether"
+    };
+    for (const char* tok : kSkipTokens) {
+        if (lower.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool is_shop_or_workshop_interaction_name(const std::string& name) noexcept {
+    if (name.empty()) return false;
+    std::string lower = name;
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    static constexpr const char* kShopTokens[] = {
+        "shop", "store", "workshop", "witch", "craft", "trade", "merchant", "blacksmith", "stable", "funcnpctalk"
+    };
+    for (const char* tok : kShopTokens) {
+        if (lower.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool SpouseJobsBridge::record_and_bypass_condition(uint8_t* cond_entry_ptr) {
+    if (!cond_entry_ptr || reinterpret_cast<uintptr_t>(cond_entry_ptr) < 0x10000u) return false;
+    uint8_t* flag_ptr = cond_entry_ptr + kConditionEntryBypassOffset;
+    auto it = patched_conditions_by_ptr_.find(flag_ptr);
+    if (it != patched_conditions_by_ptr_.end()) {
+        auto& rec = patched_conditions_[it->second];
+        if (!rec.is_patched && seh_write_u8_checked(flag_ptr, 1u)) {
+            rec.is_patched = true;
+            return true;
+        }
+        return false;
+    }
+    uint8_t orig = 0;
+    if (!seh_read_u8_checked(flag_ptr, orig)) return false;
+    if (orig != 0u) return false; // Already bypassed by engine.
+    if (!seh_write_u8_checked(flag_ptr, 1u)) return false;
+    PatchedConditionEntry pce{};
+    pce.bypass_flag_ptr = flag_ptr;
+    pce.orig_val = orig;
+    pce.is_patched = true;
+    patched_conditions_by_ptr_[flag_ptr] = patched_conditions_.size();
+    patched_conditions_.push_back(pce);
+    return true;
+}
+
+void SpouseJobsBridge::restore_all_marital_conditions() noexcept {
+    size_t restored = 0;
+    for (auto& rec : patched_conditions_) {
+        if (rec.is_patched && seh_write_u8_checked(rec.bypass_flag_ptr, rec.orig_val)) {
+            rec.is_patched = false;
+            ++restored;
+        }
+    }
+    if (restored > 0) {
+        nax::Logger::instance().info("Restored %zu neutralized marital interaction condition(s).", restored);
+    }
+}
+
+void SpouseJobsBridge::reconcile_marital_shop_conditions(const SpouseJobsConfig& cfg) {
+    if (!cfg.enabled) {
+        restore_all_marital_conditions();
+        return;
+    }
+    if (!syms_.g_interaction_info_mgr) return;
+
+    InfoMgrView ii_view{};
+    if (!seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view)) return;
+
+    size_t global_bypassed = 0;
+    size_t char_bypassed = 0;
+
+    // 1. Inspect global InteractionInfo + 0xA0 condition arrays for shop/workshop/job interactions.
+    const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
+    for (uint32_t idx = 0; idx < ii_limit; ++idx) {
+        uint32_t ikey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* ip = nullptr;
+        if (!seh_read_info_entry(ii_view, idx, ikey, nm_obj, ip) || !ip) continue;
+        const bool is_core_job = (idx == job_keys_.shop_360_idx || idx == job_keys_.shop_120_idx || idx == job_keys_.func_talk_360_idx);
+        const std::string iname = read_pa_str(nm_obj);
+        if (!is_core_job && !is_shop_or_workshop_interaction_name(iname)) continue;
+        if (is_romance_or_marriage_interaction_name(iname)) continue;
+
+        uint8_t** cond_ptrs = nullptr;
+        uint32_t cond_cnt = 0;
+        if (!seh_read_interaction_info_conds(ip, cond_ptrs, cond_cnt)) continue;
+        for (uint32_t c = 0; c < cond_cnt; ++c) {
+            uint8_t* ce = seh_read_ptr_elem(cond_ptrs, c);
+            if (!ce) continue;
+            std::string desc;
+            if (is_marital_blocking_condition_entry(syms_, ce, is_core_job, desc)) {
+                if (record_and_bypass_condition(ce)) {
+                    ++global_bypassed;
+                    nax::Logger::instance().info(
+                        "MaritalConditionGuard: bypassed global condition #%u (%s) on InteractionInfo[%u] '%s'.",
+                        c, desc.c_str(), idx, iname.c_str());
+                }
+            }
+        }
+    }
+
+    // 2. Inspect per-character CharacterInfo + 0x2E0 condition arrays ([entry + 0x50], stride 0x20) on preserved job NPCs.
+    for (const auto& rec : catalog_) {
+        if (!should_preserve_character_job(rec, cfg)) continue;
+        const auto pit = patched_entries_.find(rec.char_idx);
+        if (pit == patched_entries_.end() || !pit->second.char_info_ptr) continue;
+        uint8_t* cp = pit->second.char_info_ptr;
+
+        uint8_t** entries_ptr = nullptr;
+        uint32_t entries_cnt = 0;
+        if (!seh_read_char_interact_entries_vec(cp, entries_ptr, entries_cnt)) continue;
+
+        for (uint32_t e = 0; e < entries_cnt; ++e) {
+            uint16_t inter_idx = kInvalidIndex16;
+            uint8_t* conds_arr = nullptr;
+            uint32_t conds_cnt = 0;
+            if (!seh_read_char_interact_entry_header(entries_ptr, e, inter_idx, conds_arr, conds_cnt)) continue;
+            if (!conds_arr || conds_cnt == 0) continue;
+
+            std::string iname;
+            uint32_t ikey = 0;
+            const uint8_t* inm = nullptr;
+            uint8_t* iptr = nullptr;
+            if (inter_idx < ii_view.count && seh_read_info_entry(ii_view, inter_idx, ikey, inm, iptr)) {
+                iname = read_pa_str(inm);
+            }
+            if (is_romance_or_marriage_interaction_name(iname)) continue;
+            const bool is_shop = (inter_idx == job_keys_.shop_360_idx || inter_idx == job_keys_.shop_120_idx ||
+                                  is_shop_or_workshop_interaction_name(iname));
+
+            for (uint32_t c = 0; c < conds_cnt; ++c) {
+                uint8_t* ce = conds_arr + static_cast<size_t>(c) * kConditionEntryStride;
+                std::string desc;
+                if (is_marital_blocking_condition_entry(syms_, ce, is_shop, desc)) {
+                    if (record_and_bypass_condition(ce)) {
+                        ++char_bypassed;
+                        nax::Logger::instance().info(
+                            "MaritalConditionGuard: bypassed per-character condition #%u (%s) on '%s' (charIdx=%u) for interaction[%u] '%s'.",
+                            c, desc.c_str(), rec.char_name.c_str(), static_cast<unsigned>(rec.char_idx),
+                            static_cast<unsigned>(inter_idx), iname.c_str());
+                    }
+                }
+            }
+        }
+    }
+
+    if (global_bypassed > 0 || char_bypassed > 0) {
+        nax::Logger::instance().info(
+            "MaritalConditionGuard: neutralized %zu global and %zu per-character marriage-blocking shop/job condition(s).",
+            global_bypassed, char_bypassed);
+    }
+}
+
 bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, bool allow_pointer_restore, ReconcileSummary& out_summary) {
     out_summary = ReconcileSummary{};
     if (!build_static_catalog_once()) {
@@ -3428,6 +4074,7 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
     }
 
     out_summary.total_marriageable_job_npcs = catalog_.size();
+    size_t ext_patched_count = 0;
     for (const auto& rec : catalog_) {
         if (rec.is_witch_store) {
             ++out_summary.witch_store_npcs;
@@ -3438,20 +4085,13 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
 
         const bool want_patch = should_preserve_character_job(rec, cfg);
         if (!want_patch) {
-            if (entry.is_patched) {
-                const bool ok = allow_pointer_restore
-                    ? seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)
-                    : seh_shrink_char_interaction_count_live(entry.char_info_ptr, entry.orig_count);
-                if (ok) {
-                    entry.is_patched = false;
-                    entry.injected_key = kInvalidIndex16;
-                    ++out_summary.restored_count;
-                }
-            } else if (allow_pointer_restore && entry.uses_foreign_buffer) {
-                // Quiesced outside world: restore exact engine pointer and capacity before menu or clean shutdown.
-                if (seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
-                    entry.uses_foreign_buffer = false;
-                }
+            const bool r_base = restore_char_vec(entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec, allow_pointer_restore);
+            const bool r_ext = entry.has_ext_vec
+                ? restore_char_vec(entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec, allow_pointer_restore)
+                : false;
+            if (r_base || r_ext) {
+                entry.injected_key = kInvalidIndex16;
+                ++out_summary.restored_count;
             }
             continue;
         }
@@ -3461,95 +4101,64 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
             continue;
         }
 
-        if (entry.is_patched && entry.injected_key == job_key) {
+        // Preserve any extra married-spouse keys if this char_idx is currently augmented as the active married spouse.
+        if (married_char_table_sig_.count(rec.char_idx) != 0 && entry.base_vec.is_patched) {
             ++out_summary.patched_count;
+            if (entry.ext_vec.is_patched) ++ext_patched_count;
             continue;
         }
 
-        // Snapshot original interactions safely.
-        uint16_t orig_copy[kMaxSaneCharInteractions] = {};
-        if (entry.orig_count > 0 && !seh_copy_char_interactions(entry.orig_ptr, entry.orig_count, orig_copy)) {
-            ++out_summary.skipped_capacity_count;
-            continue;
+        bool already_base = false;
+        bool already_ext = false;
+        const bool ok_base = apply_char_vec_keys(
+            entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec,
+            &job_key, 1u, true, already_base);
+        bool ok_ext = false;
+        if (entry.has_ext_vec) {
+            ok_ext = apply_char_vec_keys(
+                entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec,
+                &job_key, 1u, true, already_ext);
         }
-
-        if (array_contains_job_interaction(entry.orig_count > 0 ? orig_copy : nullptr, entry.orig_count, job_keys_)) {
-            ++out_summary.already_had_job_count;
-            continue;
+        if (ok_ext) {
+            ++ext_patched_count;
         }
-
-        std::vector<uint16_t> augmented;
-        if (!build_augmented_interaction_array(
-                entry.orig_count > 0 ? orig_copy : nullptr,
-                entry.orig_count,
-                job_key,
-                job_keys_,
-                augmented)) {
-            ++out_summary.skipped_capacity_count;
-            continue;
-        }
-
-        const uint32_t new_cnt = static_cast<uint32_t>(augmented.size());
-
-        // Prefer writing in-place into existing engine capacity (zero foreign pointer).
-        if (entry.orig_ptr != nullptr && entry.orig_cap >= new_cnt && !entry.uses_foreign_buffer) {
-            if (seh_append_char_interaction_inplace(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, job_key)) {
-                entry.active_ptr = entry.orig_ptr;
-                entry.active_count = new_cnt;
-                entry.active_cap = entry.orig_cap;
-                entry.injected_key = job_key;
-                entry.is_patched = true;
-                ++out_summary.patched_count;
-            }
-            continue;
-        }
-
-        // If our previously retained buffer is still installed on char_info + 0x208, just publish count in-place without pointer swap.
-        if (entry.active_ptr != nullptr && entry.active_cap >= new_cnt && entry.uses_foreign_buffer) {
-            if (seh_append_char_interaction_inplace(entry.char_info_ptr, entry.active_ptr, entry.orig_count, job_key)) {
-                entry.active_count = new_cnt;
-                entry.injected_key = job_key;
-                entry.is_patched = true;
-                ++out_summary.patched_count;
-            }
-            continue;
-        }
-
-        // Reuse existing retained buffer if we restored orig_ptr while quiesced, or allocate once and retain for process lifetime.
-        uint16_t* raw_ptr = entry.active_ptr;
-        uint32_t raw_cap = entry.active_cap;
-        if (!raw_ptr || raw_cap < new_cnt) {
-            auto owned = std::make_unique<uint16_t[]>(augmented.size());
-            std::memcpy(owned.get(), augmented.data(), augmented.size() * sizeof(uint16_t));
-            raw_ptr = owned.get();
-            raw_cap = new_cnt;
-            retired_interaction_buffers_.push_back(std::move(owned));
-        } else {
-            std::memcpy(raw_ptr, augmented.data(), augmented.size() * sizeof(uint16_t));
-        }
-
-        if (seh_apply_char_interaction_array(entry.char_info_ptr, raw_ptr, new_cnt, raw_cap)) {
-            entry.active_ptr = raw_ptr;
-            entry.active_count = new_cnt;
-            entry.active_cap = raw_cap;
+        if (ok_base || ok_ext) {
             entry.injected_key = job_key;
-            entry.uses_foreign_buffer = true;
-            entry.is_patched = true;
             ++out_summary.patched_count;
+        } else if (already_base && (!entry.has_ext_vec || already_ext)) {
+            ++out_summary.already_had_job_count;
+        } else {
+            ++out_summary.skipped_capacity_count;
         }
     }
 
+    // If mod is disabled, also restore any non-catalog married spouse CharacterInfo entries we augmented live.
+    if (!cfg.enabled) {
+        for (auto& kv : patched_entries_) {
+            auto& entry = kv.second;
+            if (!entry.is_job_catalog_npc) {
+                restore_char_vec(entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec, allow_pointer_restore);
+                if (entry.has_ext_vec) {
+                    restore_char_vec(entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec, allow_pointer_restore);
+                }
+            }
+        }
+        married_char_table_sig_.clear();
+    }
+
     nax::Logger::instance().info(
-        "Reconciled CharacterInfo fallback interactions (Enabled=%d Witches=%d AllJobs=%d quiesced=%d): patched=%zu alreadyHadJob=%zu skippedCap=%zu restored=%zu total=%zu",
+        "Reconciled CharacterInfo fallback interactions (Enabled=%d Witches=%d AllJobs=%d quiesced=%d): patched=%zu (ext218=%zu) alreadyHadJob=%zu skippedCap=%zu restored=%zu total=%zu",
         cfg.enabled ? 1 : 0,
         cfg.preserve_witches ? 1 : 0,
         cfg.preserve_all_job_npcs ? 1 : 0,
         allow_pointer_restore ? 1 : 0,
         out_summary.patched_count,
+        ext_patched_count,
         out_summary.already_had_job_count,
         out_summary.skipped_capacity_count,
         out_summary.restored_count,
         out_summary.total_marriageable_job_npcs);
+    reconcile_marital_shop_conditions(cfg);
     reconcile_vehicle_seats(cfg, allow_pointer_restore);
     return true;
 }
@@ -3980,18 +4589,20 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
     size_t restored = 0;
     for (auto& kv : patched_entries_) {
         auto& entry = kv.second;
-        if (entry.is_patched || entry.uses_foreign_buffer) {
-            if (seh_restore_char_interaction_array(entry.char_info_ptr, entry.orig_ptr, entry.orig_count, entry.orig_cap)) {
-                entry.is_patched = false;
-                entry.uses_foreign_buffer = false;
-                entry.injected_key = kInvalidIndex16;
-                ++restored;
-            }
+        const bool r_base = restore_char_vec(entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec, true);
+        const bool r_ext = entry.has_ext_vec
+            ? restore_char_vec(entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec, true)
+            : false;
+        if (r_base || r_ext) {
+            entry.injected_key = kInvalidIndex16;
+            ++restored;
         }
     }
+    married_char_table_sig_.clear();
     if (restored > 0) {
-        nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo interaction tables to original engine pointers.", restored);
+        nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo (+0x208/+0x218) interaction tables to original engine pointers.", restored);
     }
+    restore_all_marital_conditions();
     restore_all_vehicle_seats_quiesced();
 }
 
@@ -4846,13 +5457,16 @@ struct EngineInteractionCheckResult {
 };
 static_assert(sizeof(EngineInteractionCheckResult) == 0x10, "EngineInteractionCheckResult must be 16 bytes");
 
+// Verified 5-argument ABI at ClientInteractionActorComponent::checkCanInteract (0x00B5C530, caller 0x00B5D2A3..0x00B5D2D4):
+//   rcx = player ClientInteractionActorComponent, rdx = target_actor,
+//   r8 = const DynamicInteractionData* (0x38 bytes), r9b = mode (0), [rsp+0x20] = EngineInteractionCheckResult*.
 using FnClientCheckInteraction = void(__fastcall*)(
-    void* client_inter_comp, const void* target_actor, const uint16_t* key_ptr, EngineInteractionCheckResult* out_res);
+    void* client_inter_comp, const void* target_actor, const void* dyn_entry_0x38, uint8_t mode, EngineInteractionCheckResult* out_res);
 
 bool seh_probe_client_check_interaction(const ResolvedSpouseSymbols& syms, const void* self_player,
     const void* target_actor, uint16_t inter_key, EngineInteractionCheckResult& out_res) noexcept {
     out_res = EngineInteractionCheckResult{};
-    if (!self_player || !target_actor || inter_key == kInvalidIndex16) return false;
+    if (!self_player || !target_actor || inter_key == kInvalidIndex16 || !syms.g_empty_pa_string_sentinel) return false;
     __try {
         const auto* sp = reinterpret_cast<const uint8_t*>(self_player);
         const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
@@ -4860,8 +5474,19 @@ bool seh_probe_client_check_interaction(const ResolvedSpouseSymbols& syms, const
         if (!inter_comp) return false;
         const auto* vt = *reinterpret_cast<const uintptr_t* const*>(inter_comp);
         if (!vt || !is_in_range(vt[0x170 / 8], syms.code_base, syms.code_size)) return false;
-        uint16_t k = inter_key;
-        reinterpret_cast<FnClientCheckInteraction>(vt[0x170 / 8])(inter_comp, target_actor, &k, &out_res);
+
+        alignas(8) uint8_t dyn_entry[kDynamicInteractionStride] = {};
+        *reinterpret_cast<uintptr_t*>(dyn_entry + 0x00) = syms.g_empty_pa_string_sentinel;
+        *reinterpret_cast<uint64_t*>(dyn_entry + 0x08) = 0;
+        *reinterpret_cast<uint16_t*>(dyn_entry + 0x10) = inter_key;
+        *reinterpret_cast<uintptr_t*>(dyn_entry + 0x18) = syms.g_empty_pa_string_sentinel;
+        *reinterpret_cast<uint64_t*>(dyn_entry + 0x20) = 0;
+        *reinterpret_cast<uint32_t*>(dyn_entry + 0x28) = 0xFFFFFFFFu;
+        dyn_entry[0x2C] = 2u;
+        *reinterpret_cast<uint16_t*>(dyn_entry + 0x2E) = kInvalidIndex16;
+        dyn_entry[0x30] = 0u;
+
+        reinterpret_cast<FnClientCheckInteraction>(vt[0x170 / 8])(inter_comp, target_actor, dyn_entry, 0u, &out_res);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -4916,9 +5541,6 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
         if (job_key == kInvalidIndex16 && !want_extra_interactions) {
             continue;
         }
-        if (npc.dyn_count == 0 && !want_extra_interactions) {
-            continue; // Tier 3 CharacterInfo + 0x208 already covers job-only actors with dyn_count == 0.
-        }
 
         bool found_lt = false;
         uint8_t marital_state = 0;
@@ -4930,7 +5552,7 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             continue;
         }
 
-        // Build desired key list (job key first if any, then active romance keys, deduplicated).
+        // Build desired key list (job key first if any, then active romance keys and companion orders, deduplicated).
         uint16_t desired[kMaxRomanceKeysPerCmd] = {};
         size_t desired_cnt = 0;
         auto push_unique = [&](uint16_t k) {
@@ -4963,16 +5585,33 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
             desired_sig *= 1099511628211ull;
         }
 
-        // CRITICAL (verified in CommonInteractionActorComponent::getInteractions at 0x0244D487..0x0244D956):
-        // Stage 3 LivingTogether AI interactions early-return at 0x0244D956 and skip CharacterInfo + 0x208,
-        // hiding Witch shops, CheekKiss, and Companion Follow orders. Setting allow_seed = true on confirmed
-        // married spouses seeds inter_comp + 0x80 from Stage 3 AI interactions FIRST (fallback CharacterInfo + 0x208)
-        // and then appends Shop, Romance, and Follow interactions on both Client and Server.
+        // Verified in CommonInteractionActorComponent::getInteractions (0x0244D487..0x0244DE28):
+        // - If inter_comp + 0x88 > 0 (or Stage 3 AI interactions are non-empty), getInteractions stops before Stage 4,
+        //   so we append desired keys onto inter_comp + 0x80 (seeding ONLY from non-empty Stage 3, NEVER from +0x208!).
+        // - If inter_comp + 0x88 == 0 and Stage 3 is empty, getInteractions runs Stage 4 natively: reading
+        //   CharacterInfo + 0x218 (include_ext == 1) PLUS CharacterInfo + 0x2E0 (all married chat/talk options).
+        //   In that case we keep inter_comp + 0x88 == 0 and augment CharacterInfo + 0x208/+0x218 so 100% of +0x2E0 stays intact!
         const bool allow_seed = true;
         uint32_t new_cnt = 0;
         const uint8_t st = seh_ensure_dynamic_interactions_locked(
             syms_, npc.actor, npc.inter_comp, npc.char_idx, desired, desired_cnt, job_keys_, allow_seed, new_cnt);
-        if (st == 1) {
+        if (st == 0) {
+            const auto msit = married_char_table_sig_.find(npc.char_idx);
+            if (msit == married_char_table_sig_.end() || msit->second != desired_sig) {
+                if (ensure_married_spouse_char_table_extras(npc.char_idx, desired, desired_cnt)) {
+                    married_char_table_sig_[npc.char_idx] = desired_sig;
+                    nax::Logger::instance().info(
+                        "LiveDynamicGuard: augmented CharacterInfo (+0x208/+0x218) with %zu interaction(s) (primary=%u, romance=%d) on married spouse '%s' (actor=0x%X charIdx=%u npcId=%u), preserving native +0x2E0 chat options.",
+                        desired_cnt,
+                        static_cast<unsigned>(desired[0]),
+                        want_romance ? 1 : 0,
+                        cname,
+                        npc.actor_key,
+                        static_cast<unsigned>(npc.char_idx),
+                        npc.npc_id);
+                }
+            }
+        } else if (st == 1) {
             client_appended_actors_.insert(npc.actor_key);
             actor_injected_sig_[npc.actor_key] = desired_sig;
             server_mirrored_actors_.erase(npc.actor_key);
@@ -4989,21 +5628,6 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                 npc.npc_id,
                 new_cnt,
                 mirrored ? 1 : 0);
-            if (!interaction_check_probed_) {
-                interaction_check_probed_ = true;
-                for (size_t j = 0; j < desired_cnt; ++j) {
-                    EngineInteractionCheckResult res{};
-                    if (seh_probe_client_check_interaction(syms_, ps.self_player, npc.actor, desired[j], res)) {
-                        nax::Logger::instance().info(
-                            "InteractionCheckAudit: key=%u state=%u err=0x%X failedCond=%d condSrc=%u",
-                            static_cast<unsigned>(desired[j]),
-                            static_cast<unsigned>(res.state),
-                            res.err_code,
-                            res.failed_cond_idx,
-                            static_cast<unsigned>(res.cond_source));
-                    }
-                }
-            }
         } else if (st == 2 && client_appended_actors_.count(npc.actor_key) != 0) {
             const auto sig_it = actor_injected_sig_.find(npc.actor_key);
             const bool sig_changed = (sig_it == actor_injected_sig_.end() || sig_it->second != desired_sig);
@@ -5015,6 +5639,117 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                         ps.self_actor_key, ps.self_session_id, npc.actor_key, npc.char_idx,
                         desired, desired_cnt, allow_seed, now_ms)) {
                     actor_injected_sig_[npc.actor_key] = desired_sig;
+                }
+            }
+        }
+
+        // Single-shot real 5-arg ClientInteractionActorComponent::checkCanInteract audit + live shop condition check.
+        if (!interaction_check_probed_) {
+            interaction_check_probed_ = true;
+            InfoMgrView ii_view{};
+            const bool has_ii = seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view);
+            auto get_ii_name = [&](uint16_t k) -> std::string {
+                if (!has_ii || k >= ii_view.count) return "<unknown>";
+                uint32_t ikey = 0;
+                const uint8_t* inm = nullptr;
+                uint8_t* iptr = nullptr;
+                return seh_read_info_entry(ii_view, k, ikey, inm, iptr) ? read_pa_str(inm) : "<unknown>";
+            };
+
+            // Log CharacterInfo + 0x208, +0x218, and +0x2E0 counts for this married spouse.
+            InfoMgrView char_view{};
+            uint8_t* spouse_cp = nullptr;
+            if (seh_get_info_mgr_view(syms_.g_char_info_mgr, char_view) && npc.char_idx < char_view.count) {
+                uint32_t ckey = 0;
+                const uint8_t* cnm = nullptr;
+                seh_read_info_entry(char_view, npc.char_idx, ckey, cnm, spouse_cp);
+            }
+            if (spouse_cp) {
+                uint16_t* p208 = nullptr; uint32_t c208 = 0, cap208 = 0;
+                uint16_t* p218 = nullptr; uint32_t c218 = 0, cap218 = 0;
+                uint8_t** p2e0 = nullptr; uint32_t c2e0 = 0;
+                seh_read_char_interaction_array(spouse_cp, kCharInfoInteractionsPtrOffset, p208, c208, cap208);
+                seh_read_char_interaction_array(spouse_cp, kCharInfoExtInteractionsPtrOffset, p218, c218, cap218);
+                seh_read_char_interact_entries_vec(spouse_cp, p2e0, c2e0);
+                nax::Logger::instance().info(
+                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u",
+                    cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0);
+                for (uint32_t e = 0; e < c2e0 && e < 24u; ++e) {
+                    uint16_t ek = kInvalidIndex16;
+                    uint8_t* ec = nullptr;
+                    uint32_t ec_cnt = 0;
+                    if (!seh_read_char_interact_entry_header(p2e0, e, ek, ec, ec_cnt)) continue;
+                    EngineInteractionCheckResult er{};
+                    seh_probe_client_check_interaction(syms_, ps.self_player, npc.actor, ek, er);
+                    nax::Logger::instance().info(
+                        "  custom2E0[%u]: key=%u '%s' conds=%u -> state=%u err=0x%X failedCond=%d condSrc=%u",
+                        e, static_cast<unsigned>(ek), get_ii_name(ek).c_str(), ec_cnt,
+                        static_cast<unsigned>(er.state), er.err_code, er.failed_cond_idx,
+                        static_cast<unsigned>(er.cond_source));
+                }
+            }
+
+            for (size_t j = 0; j < desired_cnt; ++j) {
+                const uint16_t dk = desired[j];
+                EngineInteractionCheckResult res{};
+                if (seh_probe_client_check_interaction(syms_, ps.self_player, npc.actor, dk, res)) {
+                    const std::string dname = get_ii_name(dk);
+                    std::string cond_desc;
+                    if (res.state == 0 && res.failed_cond_idx >= 0) {
+                        uint8_t* failed_ce = nullptr;
+                        if (res.cond_source == 0 && has_ii && dk < ii_view.count) {
+                            uint32_t ikey = 0; const uint8_t* inm = nullptr; uint8_t* iptr = nullptr;
+                            if (seh_read_info_entry(ii_view, dk, ikey, inm, iptr)) {
+                                uint8_t** cptrs = nullptr; uint32_t ccnt = 0;
+                                if (seh_read_interaction_info_conds(iptr, cptrs, ccnt) &&
+                                    static_cast<uint32_t>(res.failed_cond_idx) < ccnt) {
+                                    failed_ce = seh_read_ptr_elem(cptrs, static_cast<uint32_t>(res.failed_cond_idx));
+                                }
+                            }
+                        } else if (res.cond_source == 1 && spouse_cp) {
+                            uint8_t** p2e0 = nullptr; uint32_t c2e0 = 0;
+                            if (seh_read_char_interact_entries_vec(spouse_cp, p2e0, c2e0)) {
+                                for (uint32_t e = 0; e < c2e0; ++e) {
+                                    uint16_t ek = kInvalidIndex16; uint8_t* ec = nullptr; uint32_t ec_cnt = 0;
+                                    if (seh_read_char_interact_entry_header(p2e0, e, ek, ec, ec_cnt) &&
+                                        ek == dk && ec && static_cast<uint32_t>(res.failed_cond_idx) < ec_cnt) {
+                                        failed_ce = ec + static_cast<size_t>(res.failed_cond_idx) * kConditionEntryStride;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (failed_ce) {
+                            cond_desc = describe_condition_entry(syms_, failed_ce);
+                            // If a core Shop interaction (Npc_Shop_360 / Npc_Shop_120) failed on a marital condition
+                            // (or per-character Shop condition), neutralize it live and re-probe immediately.
+                            const bool is_core_shop = (dk == job_keys_.shop_360_idx || dk == job_keys_.shop_120_idx);
+                            std::string mdesc;
+                            if (is_core_shop &&
+                                (is_marital_blocking_condition_entry(syms_, failed_ce, true, mdesc) ||
+                                 res.cond_source == 1)) {
+                                if (record_and_bypass_condition(failed_ce)) {
+                                    EngineInteractionCheckResult res2{};
+                                    seh_probe_client_check_interaction(syms_, ps.self_player, npc.actor, dk, res2);
+                                    nax::Logger::instance().info(
+                                        "InteractionCheckAudit: bypassed failing Shop condition #%d (%s, condSrc=%u) on key=%u '%s' -> newState=%u err=0x%X",
+                                        res.failed_cond_idx, cond_desc.c_str(), static_cast<unsigned>(res.cond_source),
+                                        static_cast<unsigned>(dk), dname.c_str(),
+                                        static_cast<unsigned>(res2.state), res2.err_code);
+                                    res = res2;
+                                }
+                            }
+                        }
+                    }
+                    nax::Logger::instance().info(
+                        "InteractionCheckAudit: key=%u '%s' state=%u err=0x%X failedCond=%d condSrc=%u cond='%s'",
+                        static_cast<unsigned>(dk),
+                        dname.c_str(),
+                        static_cast<unsigned>(res.state),
+                        res.err_code,
+                        res.failed_cond_idx,
+                        static_cast<unsigned>(res.cond_source),
+                        cond_desc.c_str());
                 }
             }
         }
@@ -5212,7 +5947,7 @@ void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
     size_t witch_patches = 0;
     for (const auto& rec : catalog_) {
         const auto it = patched_entries_.find(rec.char_idx);
-        if (it != patched_entries_.end() && it->second.is_patched) {
+        if (it != patched_entries_.end() && (it->second.base_vec.is_patched || it->second.ext_vec.is_patched)) {
             ++active_patches;
             if (rec.is_witch_store) {
                 ++witch_patches;

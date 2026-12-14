@@ -176,6 +176,8 @@ def run_all(exe_path: str) -> int:
         assert_in_module(rip_rel(code, cva, o_empty, 3, 7), "g_empty_pa_string_sentinel")
         assert bytes.fromhex("49 81 C4 08 02 00 00") in code[max(0, o_empty - 0x300) : o_empty], \
             "CharacterInfo static interaction vector offset (+0x208) not found in getInteractions"
+        assert bytes.fromhex("49 81 C4 18 02 00 00") in code[max(0, o_empty - 0x300) : o_empty], \
+            "CharacterInfo extended interaction vector offset (+0x218) not found in getInteractions"
 
     def test_server_mirror_dispatch_aobs_resolve_uniquely():
         o_sam = find_unique(code, cva, "44 8B 45 80 48 8D 55 D8 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8 ?? ?? ?? ?? 90 80 7D E8 00")
@@ -226,7 +228,29 @@ def run_all(exe_path: str) -> int:
             "8B 41 18 48 8B 0D ?? ?? ?? ?? 3B 41 60 72 08 48 8D 05 ?? ?? ?? ?? C3"
         )
         assert code[o_l10n + 3 : o_l10n + 6] == bytes.fromhex("48 8B 0D")
-        assert_writable(rip_rel(code, cva, o_l10n + 3, 3, 7), "g_l10n_mgr")
+        rva_l10n = rip_rel(code, cva, o_l10n + 3, 3, 7)
+        assert_writable(rva_l10n, "g_l10n_mgr")
+
+        o_l10n_fb1 = find_unique(
+            code, cva,
+            "B2 1C 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 49 89 86 A0 01 00 00 48 8B 7D A0 33 DB"
+        )
+        assert rip_rel(code, cva, o_l10n_fb1 + 2, 3, 7) == rva_l10n, "g_l10n_mgr fallback 1 mismatch"
+
+        o_l10n_fb2 = find_unique(
+            code, cva,
+            "89 44 24 28 B2 0B 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 44 24 20 48 8B 08 4C 8B 41 08 33 D2 48 8B C8"
+        )
+        assert rip_rel(code, cva, o_l10n_fb2 + 6, 3, 7) == rva_l10n, "g_l10n_mgr fallback 2 mismatch"
+
+        o_mcond = find_unique(
+            code, cva,
+            "48 C7 41 10 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 01 C7 41 1A FF FF 00 00 48 8B C1 C3"
+        )
+        assert code[o_mcond + 0x08 : o_mcond + 0x0B] == bytes.fromhex("48 8D 05")
+        assert_in_module(rip_rel(code, cva, o_mcond + 0x08, 3, 7), "vt_check_marital_state")
+        assert code[o_mcond + 0x58 : o_mcond + 0x5B] == bytes.fromhex("48 8D 05")
+        assert_in_module(rip_rel(code, cva, o_mcond + 0x58, 3, 7), "vt_has_living_together")
 
     def test_native_banter_dialog_aobs_resolve_uniquely():
         o_find = find_unique(

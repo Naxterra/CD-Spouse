@@ -90,6 +90,10 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_change_part_prefabs = 0;
     uintptr_t g_empty_part_opt_sentinel = 0;
 
+    // Optional v1.9.1 Marital condition vtables (ConditionData_CheckMaritalState / ConditionData_HasLivingTogether).
+    uintptr_t vt_check_marital_state = 0;
+    uintptr_t vt_has_living_together = 0;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -198,17 +202,31 @@ struct PatchedRideStatEntry {
     bool is_patched = false;
 };
 
-struct PatchedCharTableEntry {
-    uint16_t char_idx = kInvalidIndex16;
-    uint8_t* char_info_ptr = nullptr;
+struct CharInteractionVecPatch {
     uint16_t* orig_ptr = nullptr;
     uint32_t orig_count = 0;
     uint32_t orig_cap = 0;
     uint16_t* active_ptr = nullptr;
     uint32_t active_count = 0;
     uint32_t active_cap = 0;
-    uint16_t injected_key = kInvalidIndex16;
+    uint64_t applied_sig = 0;
     bool uses_foreign_buffer = false;
+    bool is_patched = false;
+};
+
+struct PatchedCharTableEntry {
+    uint16_t char_idx = kInvalidIndex16;
+    uint8_t* char_info_ptr = nullptr;
+    CharInteractionVecPatch base_vec{}; // CharacterInfo + 0x208 (include_ext == 0)
+    CharInteractionVecPatch ext_vec{};  // CharacterInfo + 0x218 (include_ext == 1, used by radial menu)
+    bool has_ext_vec = false;
+    bool is_job_catalog_npc = false;
+    uint16_t injected_key = kInvalidIndex16;
+};
+
+struct PatchedConditionEntry {
+    uint8_t* bypass_flag_ptr = nullptr; // ConditionEntry + 0x18 (checked at 0x027762D6)
+    uint8_t orig_val = 0;
     bool is_patched = false;
 };
 
@@ -302,6 +320,26 @@ private:
     void snapshot_spouse_vanilla_parts_once(void* part_mgr, uint16_t spouse_char_idx);
     void reconcile_vehicle_seats(const SpouseJobsConfig& cfg, bool allow_pointer_restore);
     void restore_all_vehicle_seats_quiesced() noexcept;
+    void reconcile_marital_shop_conditions(const SpouseJobsConfig& cfg);
+    void restore_all_marital_conditions() noexcept;
+    bool apply_char_vec_keys(
+        uint8_t* char_info_ptr,
+        size_t vec_offset,
+        CharInteractionVecPatch& vec,
+        const uint16_t* desired_keys,
+        size_t desired_count,
+        bool dedup_job_family,
+        bool& out_already_present);
+    bool restore_char_vec(
+        uint8_t* char_info_ptr,
+        size_t vec_offset,
+        CharInteractionVecPatch& vec,
+        bool allow_pointer_restore) noexcept;
+    bool ensure_married_spouse_char_table_extras(
+        uint16_t char_idx,
+        const uint16_t* desired_keys,
+        size_t desired_count);
+    bool record_and_bypass_condition(uint8_t* cond_entry_ptr);
     uint16_t resolve_item_idx_by_key(uint32_t item_key);
     uint16_t resolve_vehicle_idx_for_actor(const uint8_t* vehicle_actor) const noexcept;
     bool build_pronoun_slots_once();
@@ -334,6 +372,9 @@ private:
     std::unordered_map<uint16_t, PatchedCharTableEntry> patched_entries_;
     // Retain every allocated uint16_t interaction buffer for process lifetime so concurrent readers never hit freed memory.
     std::vector<std::unique_ptr<uint16_t[]>> retired_interaction_buffers_;
+    std::vector<PatchedConditionEntry> patched_conditions_;
+    std::unordered_map<uint8_t*, size_t> patched_conditions_by_ptr_;
+    std::unordered_map<uint16_t, uint64_t> married_char_table_sig_;
 
     // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).
     std::unordered_map<uint16_t, PatchedVehicleSeatEntry> patched_vehicle_seats_;
