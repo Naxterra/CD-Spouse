@@ -1087,9 +1087,9 @@ TEST_CASE(lip_kiss_anchor_adapts_to_height_difference_slopes_and_opposing_nose_t
     REQUIRE(anchor.valid);
     // Contact height sits comfortably between the shorter and taller partner's lip heights.
     REQUIRE(anchor.lip_contact_world.y > 1.54f && anchor.lip_contact_world.y < 1.66f);
-    // Player and spouse target lip pivots are separated by 3.6cm (outer lip skin contact, zero forehead/face clipping).
+    // Player and spouse target lip pivots are separated by 2.2cm (direct outer lip contact with lifted-chin forehead clearance).
     const float lip_sep = nax::sj::vec_len(nax::sj::vec_sub(anchor.spouse_target_lip, anchor.player_target_lip));
-    REQUIRE(std::fabs(lip_sep - 0.036f) < 0.001f);
+    REQUIRE(std::fabs(lip_sep - 0.022f) < 0.001f);
 
     // Verify complementary head roll tilt puts top-of-heads leaning in opposite world lateral directions.
     nax::sj::Vec3 p_fwd{}, p_up{}, s_fwd{}, s_up{};

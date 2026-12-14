@@ -559,9 +559,9 @@ KissAnchor compute_kiss_anchor(
 
     anchor.lip_contact_world = Vec3{anchor.mid_xz.x, contact_y, anchor.mid_xz.z};
 
-    // Keep 3.6cm center-to-center lip bone pivot spacing (1.8cm each side of contact plane) so the outer lip
-    // skin surfaces touch gently without foreheads, noses, or faces sinking into each other.
-    constexpr float kHalfLipThicknessM = 0.018f;
+    // Keep 2.2cm center-to-center lip bone pivot spacing (1.1cm each side of contact plane) so outer lip
+    // skin surfaces press together directly in a real lip-to-lip kiss while lifted chins keep foreheads clear.
+    constexpr float kHalfLipThicknessM = 0.011f;
     anchor.player_target_lip = vec_sub(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
     anchor.spouse_target_lip = vec_add(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
 
@@ -580,9 +580,10 @@ void compute_kiss_face_basis(
     const Vec3 base_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
     const Vec3 target_lip = is_player ? anchor.spouse_target_lip : anchor.player_target_lip;
 
-    // Gentle pitch adjustment based on vertical difference between this character's head and the contact lip height.
+    // Natural kissing chin-lift (+8 deg bias) plus height-adaptive pitch so the LIPS project forward as the
+    // primary contact point while foreheads angle gently back and never bump.
     const float dy = target_lip.y - (own_head_world.y - 0.015f);
-    const float pitch_rad = std::clamp(dy * 1.10f, -0.22f, 0.24f);
+    const float pitch_rad = std::clamp(dy * 1.10f + 0.14f, -0.10f, 0.36f);
 
     const Vec3 world_up{0.0f, 1.0f, 0.0f};
     // Right-handed Y-up, -Z forward, +X left: Left = Fwd x Up, Up = Left x Fwd.
@@ -629,8 +630,8 @@ void compute_embrace_hand_targets(
         const Vec3 spouse_waist = vec_add(
             partner.pelvis_world,
             vec_add(
-                vec_scale(own_left, 0.115f),
-                vec_add(vec_scale(own_fwd, 0.020f), Vec3{0.0f, 0.12f, 0.0f})));
+                vec_scale(own_left, 0.105f),
+                vec_add(vec_scale(own_fwd, -0.015f), Vec3{0.0f, 0.12f, 0.0f})));
 
         out_left_hand_world = spouse_waist;
         out_right_hand_world = spouse_jaw;

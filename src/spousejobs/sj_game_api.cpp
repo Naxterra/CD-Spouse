@@ -10252,22 +10252,9 @@ void sample_live_face_state(
     if (bc.lod_level == 0 && idx_lip_l >= 0 && idx_lip_r >= 0 &&
         bc.read_world(idx_lip_l, lip_l_w) && bc.read_world(idx_lip_r, lip_r_w)) {
         out_lip_pos = vec_lerp(mat4_translation(lip_l_w), mat4_translation(lip_r_w), 0.5f);
-        Mat4 eye_l_w{}, eye_r_w{};
-        if (idx_eye_l >= 0 && idx_eye_r >= 0 &&
-            bc.read_world(idx_eye_l, eye_l_w) && bc.read_world(idx_eye_r, eye_r_w)) {
-            const Vec3 el = mat4_translation(eye_l_w);
-            const Vec3 er = mat4_translation(eye_r_w);
-            const Vec3 eye_mid = vec_lerp(el, er, 0.5f);
-            const Vec3 up_ref = vec_normalize(vec_sub(eye_mid, out_lip_pos), out_face_up);
-            const Vec3 left_ref = vec_normalize(vec_sub(el, er), out_face_left);
-            const Vec3 fwd_ref = vec_normalize(vec_cross(up_ref, left_ref), out_face_fwd);
-            if (vec_dot(fwd_ref, out_face_fwd) > 0.2f) {
-                out_face_up = up_ref;
-                out_face_left = left_ref;
-                out_face_fwd = fwd_ref;
-            }
-        }
     }
+    (void)idx_eye_l;
+    (void)idx_eye_r;
 }
 
 void seh_publish_and_apply_kiss_pose(
