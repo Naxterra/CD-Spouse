@@ -380,11 +380,20 @@ def run_all(exe_path: str) -> int:
         )
         assert_in_code(cva + o_buy, "fn_npc_buy_store_on_open")
 
-        o_open_view = find_unique(
+        o_enter_stage = find_unique(
             code, cva,
-            "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 60 48 8B D9 48 8B B1 20 01 00 00 48 8B 46 58 48 8B A8 C8 12 03 00 48 85 F6 74 6D 33 FF 48 8B D6 48 8B CD"
+            "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 F9 48 81 EC D0 00 00 00"
         )
-        assert_in_code(cva + o_open_view, "fn_open_ui_view")
+        assert_in_code(cva + o_enter_stage, "fn_enter_ui_stage")
+
+        o_stage_mgrs = find_unique(
+            code, cva,
+            "41 0F B7 55 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 1A 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
+        )
+        assert code[o_stage_mgrs + 0x05 : o_stage_mgrs + 0x08] == bytes.fromhex("48 8B 0D")
+        assert code[o_stage_mgrs + 0x23 : o_stage_mgrs + 0x26] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x05, 3, 7), "g_ui_stage_info_mgr")
+        assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x23, 3, 7), "g_ui_view_info_mgr")
 
         o_is_open = find_unique(
             code, cva,

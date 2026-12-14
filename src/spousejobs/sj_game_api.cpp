@@ -140,26 +140,28 @@ using FnUiOpenEventNotify = void(__fastcall*)(
     const uint64_t* stage_uid_ptr,
     const NativeOpenUIArgs* open_args);
 
-using FnStoreOpenCallback = void(__fastcall*)(
-    void* receiver,
-    uint32_t self_actor_key,
-    const NativePaString* root_view_name,
-    const NativePaString* child_control_name,
-    const uint64_t* stage_uid_ptr,
-    const NativeOpenUIArgs* open_args);
+using FnEnterUiStage = uint32_t*(__fastcall*)(
+    void* ui_stage_mgr,
+    uint32_t* out_err,
+    uint16_t ui_stage_idx,
+    uint32_t target_actor_key,
+    int32_t arg5,
+    int32_t arg6,
+    void* arg7,
+    const NativePaString* view_name,
+    const uint8_t* ui_mode_ptr);
 
-using FnOpenUiView = bool(__fastcall*)(void* view_ctrl);
 using FnIsUiViewOpen = bool(__fastcall*)(void* view_stack_mgr, void* view_node);
 
-// Zero-code-patch UI-thread callback wrapper on NpcStoreBuyView's single heap handler slot in channel->handlers.
-static std::atomic<uintptr_t> g_store_cb_orig_thunk{0};
-static std::atomic<uintptr_t> g_store_cb_open_ui_view{0};
-static std::atomic<void*> g_store_cb_target_receiver{nullptr};
-static std::atomic<uintptr_t*> g_store_cb_slot_ptr{nullptr};
-static std::atomic<bool> g_pending_open_shop_view{false};
-static std::atomic<uint32_t> g_last_open_view_called{0};
-static std::atomic<uint32_t> g_last_open_view_ret{0};
-static std::atomic<uint32_t> g_last_open_view_exc{0};
+int seh_capture_stage_exc(EXCEPTION_POINTERS* ep, uintptr_t mod_base, size_t img_size,
+    uint32_t& out_code, uintptr_t& out_rva) noexcept {
+    if (ep && ep->ExceptionRecord) {
+        out_code = static_cast<uint32_t>(ep->ExceptionRecord->ExceptionCode);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        out_rva = (addr >= mod_base && addr < mod_base + img_size) ? (addr - mod_base) : addr;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 struct ImmortalOpenShopSlot {
     char root_buf[128]{};
@@ -311,120 +313,73 @@ bool seh_resolve_store_view_objects(
     }
 }
 
-bool seh_call_open_ui_view_on_ui_thread(uintptr_t fn_open, void* view_ctrl, uint32_t& out_exc) noexcept {
-    out_exc = 0;
-    if (fn_open == 0 || !view_ctrl) return false;
-    __try {
-        return reinterpret_cast<FnOpenUiView>(fn_open)(view_ctrl);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out_exc = GetExceptionCode();
-        return false;
+uint8_t ui_mode_name_to_byte(const char* name) noexcept {
+    if (!name || !name[0]) return 5u; // Store fallback
+    static constexpr const char* kUiModes[18] = {
+        "DemoPlayOver",
+        "GameOver",
+        "FadeOut",
+        "ChapterTransition",
+        "CutScene",
+        "Store",
+        "QTE",
+        "MiniGame_Interactable",
+        "MiniGame_NotInteractable",
+        "PhotoMode",
+        "Inspecting",
+        "Gimmick_Control",
+        "Menu_WorldObserver",
+        "Menu",
+        "IngameMenu",
+        "InteractionSubMenu",
+        "QuickSlot",
+        "Ingame",
+    };
+    for (uint8_t i = 0; i < 18u; ++i) {
+        if (std::strcmp(name, kUiModes[i]) == 0) {
+            return i;
+        }
     }
+    return 5u;
 }
 
-void __fastcall ui_store_open_event_wrapper(
-    void* receiver,
-    uint32_t self_actor_key,
-    const NativePaString* root_view_name,
-    const NativePaString* child_control_name,
-    const uint64_t* stage_uid_ptr,
-    const NativeOpenUIArgs* open_args) {
-    const uintptr_t orig = g_store_cb_orig_thunk.load(std::memory_order_acquire);
-    if (receiver && receiver == g_store_cb_target_receiver.load(std::memory_order_acquire) &&
-        open_args && open_args->op_code == 9u &&
-        g_pending_open_shop_view.exchange(false, std::memory_order_acq_rel)) {
-        const uintptr_t fn_open = g_store_cb_open_ui_view.load(std::memory_order_acquire);
-        uint8_t* view_node = nullptr;
-        void* view_ctrl = nullptr;
-        void* view_stack = nullptr;
-        uint32_t exc = 0;
-        bool opened = false;
-        if (fn_open != 0 &&
-            seh_resolve_store_view_objects(reinterpret_cast<const uint8_t*>(receiver), view_node, view_ctrl, view_stack)) {
-            opened = seh_call_open_ui_view_on_ui_thread(fn_open, view_ctrl, exc);
-        }
-        g_last_open_view_called.store(1u, std::memory_order_relaxed);
-        g_last_open_view_ret.store(opened ? 1u : 0u, std::memory_order_relaxed);
-        g_last_open_view_exc.store(exc, std::memory_order_release);
+bool seh_call_enter_ui_stage(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t ui_stage_idx,
+    uint8_t ui_mode_byte,
+    uint32_t target_actor_key,
+    const std::string& root_view_name,
+    uint32_t& out_err,
+    uint32_t& out_exc_code,
+    uintptr_t& out_exc_rva) noexcept {
+    out_err = 0;
+    out_exc_code = 0;
+    out_exc_rva = 0;
+    if (syms.fn_enter_ui_stage == 0 || !syms.g_game_client || ui_stage_idx == kInvalidIndex16 ||
+        root_view_name.empty() || root_view_name.size() >= sizeof(ImmortalOpenShopSlot::root_buf)) {
+        return false;
     }
-    if (orig != 0) {
-        reinterpret_cast<FnStoreOpenCallback>(orig)(
-            receiver, self_actor_key, root_view_name, child_control_name, stage_uid_ptr, open_args);
-    }
-}
+    auto& slot = g_open_shop_ring[g_open_shop_ring_cursor++ & (kImmortalOpenShopRingSize - 1u)];
+    std::memcpy(slot.root_buf, root_view_name.c_str(), root_view_name.size() + 1u);
+    slot.root_node = NativePaStringNode{slot.root_buf, 0u, -1, 0}; // Immortal refcount=-1 so enterUIStage's release never frees it.
+    NativePaString root_str{&slot.root_node};
 
-void seh_restore_store_ui_callback_hook() noexcept {
-    uintptr_t* slot = g_store_cb_slot_ptr.exchange(nullptr, std::memory_order_acq_rel);
-    const uintptr_t orig = g_store_cb_orig_thunk.load(std::memory_order_acquire);
-    g_pending_open_shop_view.store(false, std::memory_order_release);
-    if (!slot || orig == 0) return;
     __try {
-        if (*slot == reinterpret_cast<uintptr_t>(&ui_store_open_event_wrapper)) {
-            *slot = orig;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
+        // Verified at 0x01521CAB..0x01521CC0: (*g_game_client)[+0x20][+0x11D0] = ClientUIStageManager*.
+        const auto* game_client = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!game_client) return false;
+        const auto* stage_holder = *reinterpret_cast<const uint8_t* const*>(game_client + 0x20);
+        if (!stage_holder) return false;
+        void* ui_stage_mgr = *reinterpret_cast<void* const*>(stage_holder + 0x11D0);
+        if (!ui_stage_mgr) return false;
 
-bool seh_ensure_store_ui_callback_hook(const ResolvedSpouseSymbols& syms) noexcept {
-    if (syms.fn_store_open_thunk == 0 || syms.fn_npc_buy_store_on_open == 0 || syms.fn_open_ui_view == 0) {
-        return false;
-    }
-    void* channel = nullptr;
-    if (!seh_read_ui_store_channel(syms, channel) || !channel) {
-        return false;
-    }
-    const uintptr_t wrap_va = reinterpret_cast<uintptr_t>(&ui_store_open_event_wrapper);
-    __try {
-        auto* ch = reinterpret_cast<uint8_t*>(channel);
-        auto* handlers = *reinterpret_cast<uint8_t**>(ch + 0x40);
-        const uint32_t hcount = *reinterpret_cast<const uint32_t*>(ch + 0x48);
-        if (!handlers || hcount == 0 || hcount > 4096u) {
-            return false;
-        }
-        for (uint32_t i = 0; i < hcount; ++i) {
-            uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
-            auto* receiver = *reinterpret_cast<uint8_t**>(h + 0x00);
-            auto* cb_slot = reinterpret_cast<uintptr_t*>(h + 0x08);
-            const uintptr_t cb = *cb_slot;
-            if (!receiver || (cb != syms.fn_store_open_thunk && cb != wrap_va)) {
-                continue;
-            }
-            const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x80);
-            const uint32_t entry_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x84);
-            const auto* buckets = *reinterpret_cast<const uint8_t* const*>(receiver + 0x90);
-            const auto* entries = *reinterpret_cast<const uint8_t* const* const*>(receiver + 0x98);
-            if (!buckets || !entries || bucket_cnt == 0 || bucket_cnt > 4096u || entry_cnt == 0 || entry_cnt > 4096u) {
-                continue;
-            }
-            for (uint32_t b = 0; b < bucket_cnt; ++b) {
-                const uint8_t* bkt = buckets + static_cast<size_t>(b) * 0x100u;
-                const uint32_t blen = *reinterpret_cast<const uint32_t*>(bkt);
-                if (blen == 0 || blen > 31u) continue;
-                for (uint32_t j = 0; j < blen; ++j) {
-                    const uint32_t eidx = *reinterpret_cast<const uint32_t*>(bkt + 8u + static_cast<size_t>(j) * 8u + 4u);
-                    if (eidx >= entry_cnt + 256u) continue;
-                    const uint8_t* entry = entries[eidx];
-                    if (!entry) continue;
-                    const auto* child_panel = *reinterpret_cast<const uint8_t* const*>(entry + 0x10);
-                    if (!child_panel) continue;
-                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(child_panel);
-                    if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
-                    if (vt[0x498 / 8] == syms.fn_npc_buy_store_on_open) {
-                        g_store_cb_orig_thunk.store(syms.fn_store_open_thunk, std::memory_order_release);
-                        g_store_cb_open_ui_view.store(syms.fn_open_ui_view, std::memory_order_release);
-                        g_store_cb_target_receiver.store(receiver, std::memory_order_release);
-                        g_store_cb_slot_ptr.store(cb_slot, std::memory_order_release);
-                        if (cb != wrap_va) {
-                            *cb_slot = wrap_va;
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uint32_t err = 0;
+        uint8_t mode = ui_mode_byte;
+        reinterpret_cast<FnEnterUiStage>(syms.fn_enter_ui_stage)(
+            ui_stage_mgr, &err, ui_stage_idx, target_actor_key, -1, -1, nullptr, &root_str, &mode);
+        out_err = err;
+        return true;
+    } __except (seh_capture_stage_exc(GetExceptionInformation(), syms.module_base, syms.image_size, out_exc_code, out_exc_rva)) {
         return false;
     }
 }
@@ -495,8 +450,7 @@ bool seh_discover_buy_store_ui_target(
             const uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
             const auto* receiver = *reinterpret_cast<const uint8_t* const*>(h + 0x00);
             const uintptr_t cb = *reinterpret_cast<const uintptr_t*>(h + 0x08);
-            if (!receiver ||
-                (cb != syms.fn_store_open_thunk && cb != reinterpret_cast<uintptr_t>(&ui_store_open_event_wrapper))) {
+            if (!receiver || cb != syms.fn_store_open_thunk) {
                 continue;
             }
             ++out_store_receivers;
@@ -555,7 +509,6 @@ bool seh_read_buy_store_panel_audit(
     if (!seh_read_ui_store_channel(syms, channel) || !channel) {
         return false;
     }
-    const uintptr_t wrap_va = reinterpret_cast<uintptr_t>(&ui_store_open_event_wrapper);
     __try {
         const auto* ch = reinterpret_cast<const uint8_t*>(channel);
         const auto* handlers = *reinterpret_cast<const uint8_t* const*>(ch + 0x40);
@@ -567,7 +520,7 @@ bool seh_read_buy_store_panel_audit(
             const uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
             const auto* receiver = *reinterpret_cast<const uint8_t* const*>(h + 0x00);
             const uintptr_t cb = *reinterpret_cast<const uintptr_t*>(h + 0x08);
-            if (!receiver || (cb != syms.fn_store_open_thunk && cb != wrap_va)) {
+            if (!receiver || cb != syms.fn_store_open_thunk) {
                 continue;
             }
             const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x80);
@@ -1171,6 +1124,103 @@ std::string read_pa_str(const uint8_t* str_obj) {
         return std::string(buf, len);
     }
     return {};
+}
+
+bool seh_discover_store_ui_stage_info(
+    const ResolvedSpouseSymbols& syms,
+    const std::string& target_view_name,
+    uint16_t& out_stage_idx,
+    uint8_t& out_mode_byte,
+    char* out_stage_name,
+    size_t out_stage_name_cap,
+    char* out_mode_name,
+    size_t out_mode_name_cap) noexcept {
+    out_stage_idx = kInvalidIndex16;
+    out_mode_byte = 5u;
+    if (out_stage_name && out_stage_name_cap > 0) out_stage_name[0] = '\0';
+    if (out_mode_name && out_mode_name_cap > 0) out_mode_name[0] = '\0';
+    if (!syms.g_ui_stage_info_mgr || !syms.g_ui_view_info_mgr || target_view_name.empty()) {
+        return false;
+    }
+    InfoMgrView stage_view{};
+    InfoMgrView view_view{};
+    if (!seh_get_info_mgr_view(syms.g_ui_stage_info_mgr, stage_view) ||
+        !seh_get_info_mgr_view(syms.g_ui_view_info_mgr, view_view)) {
+        return false;
+    }
+
+    uint16_t fallback_stage = kInvalidIndex16;
+    uint8_t fallback_mode = 5u;
+    char fallback_sname[128]{};
+    char fallback_mname[64]{};
+
+    const uint32_t slimit = std::min<uint32_t>(stage_view.count, 0xFFFEu);
+    for (uint32_t i = 0; i < slimit; ++i) {
+        uint32_t skey = 0;
+        const uint8_t* snm = nullptr;
+        uint8_t* sptr = nullptr;
+        if (!seh_read_info_entry(stage_view, i, skey, snm, sptr) || !sptr) continue;
+        uint16_t v_idx = kInvalidIndex16;
+        uint16_t m_idx = kInvalidIndex16;
+        if (!seh_read_u16_val(sptr + 0x1Au, v_idx) || v_idx == kInvalidIndex16 || v_idx >= view_view.count) continue;
+        seh_read_u16_val(sptr + 0x1Cu, m_idx);
+
+        uint32_t vkey = 0;
+        const uint8_t* vnm = nullptr;
+        uint8_t* vptr = nullptr;
+        if (!seh_read_info_entry(view_view, v_idx, vkey, vnm, vptr) || !vptr) continue;
+        char vbuf[128]{};
+        if (!seh_read_pa_or_cstr(vptr + 0x10u, vbuf, sizeof(vbuf))) continue;
+        if (target_view_name != vbuf) continue;
+
+        char mbuf[64]{};
+        uint8_t mbyte = 5u;
+        if (m_idx != kInvalidIndex16 && m_idx < view_view.count) {
+            uint32_t mkey = 0;
+            const uint8_t* mnm = nullptr;
+            uint8_t* mptr = nullptr;
+            if (seh_read_info_entry(view_view, m_idx, mkey, mnm, mptr) && mptr &&
+                seh_read_pa_or_cstr(mptr + 0x10u, mbuf, sizeof(mbuf))) {
+                mbyte = ui_mode_name_to_byte(mbuf);
+            }
+        }
+        char sbuf[128]{};
+        size_t slen = 0;
+        if (snm) {
+            seh_read_pa_string(snm, sbuf, sizeof(sbuf), slen);
+        }
+
+        if (mbyte == 5u && std::strcmp(mbuf, "Store") == 0) {
+            out_stage_idx = static_cast<uint16_t>(i);
+            out_mode_byte = mbyte;
+            if (out_stage_name && out_stage_name_cap > 1u) {
+                std::snprintf(out_stage_name, out_stage_name_cap, "%s", sbuf);
+            }
+            if (out_mode_name && out_mode_name_cap > 1u) {
+                std::snprintf(out_mode_name, out_mode_name_cap, "%s", mbuf);
+            }
+            return true;
+        }
+        if (fallback_stage == kInvalidIndex16) {
+            fallback_stage = static_cast<uint16_t>(i);
+            fallback_mode = mbyte;
+            std::snprintf(fallback_sname, sizeof(fallback_sname), "%s", sbuf);
+            std::snprintf(fallback_mname, sizeof(fallback_mname), "%s", mbuf);
+        }
+    }
+
+    if (fallback_stage != kInvalidIndex16) {
+        out_stage_idx = fallback_stage;
+        out_mode_byte = fallback_mode;
+        if (out_stage_name && out_stage_name_cap > 1u) {
+            std::snprintf(out_stage_name, out_stage_name_cap, "%s", fallback_sname);
+        }
+        if (out_mode_name && out_mode_name_cap > 1u) {
+            std::snprintf(out_mode_name, out_mode_name_cap, "%s", fallback_mname);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool seh_read_char_job_fields(const uint8_t* char_info, bool& out_is_marriageable, uint16_t& out_npc_idx) noexcept {
@@ -3729,10 +3779,24 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             hit)) {
         syms_.fn_npc_buy_store_on_open = code_va + hit;
     }
-    if (find_unique_pat("ui_view_ctrl_open_view",
-            "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 60 48 8B D9 48 8B B1 20 01 00 00 48 8B 46 58 48 8B A8 C8 12 03 00 48 85 F6 74 6D 33 FF 48 8B D6 48 8B CD",
+    if (find_unique_pat("fn_enter_ui_stage",
+            "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 F9 48 81 EC D0 00 00 00",
             hit)) {
-        syms_.fn_open_ui_view = code_va + hit;
+        syms_.fn_enter_ui_stage = code_va + hit;
+    }
+    if (find_unique_pat("ui_stage_and_view_mgrs",
+            "41 0F B7 55 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 1A 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??",
+            hit) && hit + 0x2A <= code_sec.size) {
+        uintptr_t stage_mgr = 0;
+        uintptr_t view_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kMovRcxRip, 3, 3, 7, stage_mgr) &&
+            is_in_module(stage_mgr, module_base, image_size)) {
+            syms_.g_ui_stage_info_mgr = reinterpret_cast<void**>(stage_mgr);
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x23, code_va + hit + 0x23, kMovRcxRip, 3, 3, 7, view_mgr) &&
+            is_in_module(view_mgr, module_base, image_size)) {
+            syms_.g_ui_view_info_mgr = reinterpret_cast<void**>(view_mgr);
+        }
     }
     if (find_unique_pat("ui_view_stack_is_open",
             "48 89 5C 24 08 57 48 81 EC 90 00 00 00 48 8B FA 48 8B D9 48 85 D2 0F 84",
@@ -3787,7 +3851,6 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
     wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
-    seh_restore_store_ui_callback_hook();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
         slot.ready_seq.store(0, std::memory_order_release);
@@ -3800,6 +3863,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     store_ui_target_discovered_ = false;
     store_ui_root_name_.clear();
     store_ui_child_name_.clear();
+    store_ui_stage_idx_ = kInvalidIndex16;
+    store_ui_mode_byte_ = 5u;
     wardrobe_auto_applied_actor_key_ = 0;
     wardrobe_reconcile_all_slots_ = false;
     wardrobe_outfits_dirty_for_ui_ = false;
@@ -6101,7 +6166,7 @@ using FnClientCheckInteraction = void(__fastcall*)(
     void* client_inter_comp, const void* target_actor, const void* dyn_entry_0x38, uint8_t mode, EngineInteractionCheckResult* out_res);
 
 bool seh_probe_client_check_interaction(const ResolvedSpouseSymbols& syms, const void* self_player,
-    const void* target_actor, uint16_t inter_key, EngineInteractionCheckResult& out_res) noexcept {
+    const void* target_actor, uint16_t inter_key, EngineInteractionCheckResult& out_res, uint8_t check_mode = 0u) noexcept {
     out_res = EngineInteractionCheckResult{};
     if (!self_player || !target_actor || inter_key == kInvalidIndex16 || !syms.g_empty_pa_string_sentinel) return false;
     __try {
@@ -6123,7 +6188,7 @@ bool seh_probe_client_check_interaction(const ResolvedSpouseSymbols& syms, const
         *reinterpret_cast<uint16_t*>(dyn_entry + 0x2E) = kInvalidIndex16;
         dyn_entry[0x30] = 0u;
 
-        reinterpret_cast<FnClientCheckInteraction>(vt[0x170 / 8])(inter_comp, target_actor, dyn_entry, 0u, &out_res);
+        reinterpret_cast<FnClientCheckInteraction>(vt[0x170 / 8])(inter_comp, target_actor, dyn_entry, check_mode, &out_res);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -6584,17 +6649,34 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
                 "OpenSpouseShop: dynamic store UI target scan returned no match (handlers=%u storeReceivers=%u); trying fallback root='%s' child='%s'.",
                 hcount, srecv, store_ui_root_name_.c_str(), store_ui_child_name_.c_str());
         }
+        char sname[128]{};
+        char mname[64]{};
+        if (seh_discover_store_ui_stage_info(
+                syms_, store_ui_root_name_, store_ui_stage_idx_, store_ui_mode_byte_,
+                sname, sizeof(sname), mname, sizeof(mname))) {
+            nax::Logger::instance().info(
+                "OpenSpouseShop: resolved UIStageInfo idx=%u name='%s' mode='%s' (%u) for view '%s'.",
+                static_cast<unsigned>(store_ui_stage_idx_), sname, mname,
+                static_cast<unsigned>(store_ui_mode_byte_), store_ui_root_name_.c_str());
+        } else {
+            nax::Logger::instance().warn(
+                "OpenSpouseShop: could not resolve UIStageInfo for view '%s' (enterUIStage skipped).",
+                store_ui_root_name_.c_str());
+        }
     }
 
     hide_wardrobe_overlay();
-    const bool ui_hook_ok = seh_ensure_store_ui_callback_hook(syms_);
-    g_last_open_view_called.store(0u, std::memory_order_relaxed);
-    g_last_open_view_ret.store(0u, std::memory_order_relaxed);
-    g_last_open_view_exc.store(0u, std::memory_order_relaxed);
-    g_pending_open_shop_view.store(ui_hook_ok, std::memory_order_release);
+    last_enter_stage_err_ = 0;
+    last_enter_stage_exc_ = 0;
+    last_enter_stage_exc_rva_ = 0;
+    bool stage_called = false;
+    if (store_ui_stage_idx_ != kInvalidIndex16 && syms_.fn_enter_ui_stage != 0) {
+        stage_called = seh_call_enter_ui_stage(
+            syms_, store_ui_stage_idx_, store_ui_mode_byte_, best_spouse.actor_key, store_ui_root_name_,
+            last_enter_stage_err_, last_enter_stage_exc_, last_enter_stage_exc_rva_);
+    }
     if (!seh_dispatch_open_store_ui(
             syms_, ps.self_actor_key, best_spouse.actor_key, store_ui_root_name_, store_ui_child_name_)) {
-        g_pending_open_shop_view.store(false, std::memory_order_release);
         nax::Logger::instance().warn(
             "OpenSpouseShop: native UIRequestOpenUIEvent::notify dispatch failed for '%s' (actor=0x%X).",
             best_name.c_str(), best_spouse.actor_key);
@@ -6605,10 +6687,13 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
     pending_open_shop_audit_ = true;
     pending_open_shop_audit_after_ms_ = now_ms + 300u;
     nax::Logger::instance().info(
-        "OpenSpouseShop: dispatched openView(uiHook=%d)+bind(op=9)+show(op=16) to native store UI (root='%s', child='%s') for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
-        ui_hook_ok ? 1 : 0,
-        store_ui_root_name_.c_str(),
-        store_ui_child_name_.c_str(),
+        "OpenSpouseShop: dispatched enterUIStage(ok=%d idx=%u mode=%u err=0x%X exc=0x%X@0x%llX)+bind(op=9)+show(op=16) for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
+        stage_called ? 1 : 0,
+        static_cast<unsigned>(store_ui_stage_idx_),
+        static_cast<unsigned>(store_ui_mode_byte_),
+        last_enter_stage_err_,
+        last_enter_stage_exc_,
+        static_cast<unsigned long long>(last_enter_stage_exc_rva_),
         best_name.c_str(),
         best_spouse.actor_key,
         static_cast<unsigned>(best_spouse.char_idx),
@@ -6622,10 +6707,11 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         BuyStorePanelAudit audit{};
         if (seh_read_buy_store_panel_audit(syms_, audit)) {
             nax::Logger::instance().info(
-                "OpenSpouseShop audit: openCalled=%u openRet=%u openExc=0x%X viewOpen=%d boundActor=0x%X boundCharIdx=%u w298=%d w2A0=%d panelVis=%u panelHid=%u.",
-                g_last_open_view_called.load(std::memory_order_relaxed),
-                g_last_open_view_ret.load(std::memory_order_relaxed),
-                g_last_open_view_exc.load(std::memory_order_acquire),
+                "OpenSpouseShop audit: stageIdx=%u stageErr=0x%X stageExc=0x%X@0x%llX viewOpen=%d boundActor=0x%X boundCharIdx=%u w298=%d w2A0=%d panelVis=%u panelHid=%u.",
+                static_cast<unsigned>(store_ui_stage_idx_),
+                last_enter_stage_err_,
+                last_enter_stage_exc_,
+                static_cast<unsigned long long>(last_enter_stage_exc_rva_),
                 audit.view_open ? 1 : 0,
                 audit.actor_key,
                 static_cast<unsigned>(audit.char_idx),
@@ -6885,6 +6971,69 @@ void SpouseJobsBridge::dump_diagnostics(const SpouseJobsConfig& cfg) {
                 "  LivingTogether NPC: actor=0x%X charIdx=%u name='%s' store='%s' npcId=%u maritalState=%u dynCount=%u",
                 npc.actor_key, static_cast<unsigned>(npc.char_idx), cname, sname, npc.npc_id,
                 static_cast<unsigned>(mst), npc.dyn_count);
+
+            // Live face-to-face prompt audit of base208, ext218, and InteractionInfo +0xE8 sub-interactions.
+            InfoMgrView ii_view{};
+            InfoMgrView ch_view{};
+            uint8_t* sp_cp = nullptr;
+            if (syms_.g_interaction_info_mgr && syms_.g_char_info_mgr &&
+                seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view) &&
+                seh_get_info_mgr_view(syms_.g_char_info_mgr, ch_view) &&
+                npc.char_idx < ch_view.count) {
+                uint32_t ck = 0; const uint8_t* cnm = nullptr;
+                seh_read_info_entry(ch_view, npc.char_idx, ck, cnm, sp_cp);
+            }
+            if (sp_cp) {
+                auto audit_vec = [&](const char* tag, size_t vec_off, uint8_t mode) {
+                    uint16_t* arr = nullptr; uint32_t cnt = 0, cap = 0;
+                    uint16_t copy[kMaxSaneCharInteractions]{};
+                    if (!seh_read_char_interaction_array(sp_cp, vec_off, arr, cnt, cap) || cnt == 0 ||
+                        !seh_copy_char_interactions(arr, cnt, copy)) {
+                        return;
+                    }
+                    for (uint32_t k = 0; k < cnt && k < kMaxSaneCharInteractions; ++k) {
+                        const uint16_t ik = copy[k];
+                        if (ik >= ii_view.count) continue;
+                        uint32_t ikey = 0; const uint8_t* inm = nullptr; uint8_t* iptr = nullptr;
+                        if (!seh_read_info_entry(ii_view, ik, ikey, inm, iptr) || !iptr) continue;
+                        const std::string iname = read_pa_str(inm);
+                        std::string ilow = iname;
+                        for (char& ch : ilow) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+                        }
+                        EngineInteractionCheckResult res{};
+                        if (!seh_probe_client_check_interaction(syms_, ps.self_player, npc.actor, ik, res, mode)) continue;
+                        const bool interesting = (res.state >= 1u) ||
+                            (ilow.find("greet") != std::string::npos || ilow.find("hug") != std::string::npos ||
+                             ilow.find("kiss") != std::string::npos || ilow.find("shop") != std::string::npos ||
+                             ilow.find("interact") != std::string::npos || ilow.find("sub") != std::string::npos);
+                        if (!interesting) continue;
+                        uint16_t f16 = 0;
+                        uint8_t show_tgt = 0;
+                        if (seh_read_u16_val(iptr + 8u, f16)) {
+                            show_tgt = static_cast<uint8_t>((f16 >> 8) & 0xFFu);
+                        }
+                        std::string cdesc;
+                        if (res.state <= 1u && res.failed_cond_idx >= 0 && res.cond_source == 0) {
+                            uint8_t** cptrs = nullptr; uint32_t ccnt = 0;
+                            if (seh_read_interaction_info_conds(iptr, cptrs, ccnt) &&
+                                static_cast<uint32_t>(res.failed_cond_idx) < ccnt) {
+                                if (uint8_t* ce = seh_read_ptr_elem(cptrs, static_cast<uint32_t>(res.failed_cond_idx))) {
+                                    cdesc = describe_condition_entry(syms_, ce);
+                                }
+                            }
+                        }
+                        nax::Logger::instance().info(
+                            "    %s[%u]: key=%u '%s' mode=%u showTgt=%u state=%u err=0x%X failCond=%d cond='%s'",
+                            tag, k, static_cast<unsigned>(ik), iname.c_str(),
+                            static_cast<unsigned>(mode), static_cast<unsigned>(show_tgt),
+                            static_cast<unsigned>(res.state), res.err_code, res.failed_cond_idx, cdesc.c_str());
+                    }
+                };
+                audit_vec("LiveBase208", kCharInfoInteractionsPtrOffset, 0u);
+                audit_vec("LiveExt218", kCharInfoExtInteractionsPtrOffset, 0u);
+                audit_vec("LiveExt218M2", kCharInfoExtInteractionsPtrOffset, 2u);
+            }
         }
     }
     nax::Logger::instance().info("Total loaded LivingTogether NPCs seen: %zu", married_seen);
