@@ -407,6 +407,7 @@ private:
     void restore_all_marital_conditions() noexcept;
     void reconcile_radial_kiss_interaction(const SpouseJobsConfig& cfg, bool allow_pointer_restore);
     void restore_radial_kiss_group_quiesced() noexcept;
+    void restore_radial_kiss_label() noexcept;
     bool apply_char_vec_keys(
         uint8_t* char_info_ptr,
         size_t vec_offset,
@@ -463,6 +464,11 @@ private:
     CharInteractionVecPatch radial_kiss_group_vec_{};
     bool radial_kiss_group_initialized_ = false;
     bool logged_cheekkiss_conds_ = false;
+    uint8_t* radial_kiss_info_ptr_ = nullptr;
+    void* radial_kiss_orig_loc30_ = nullptr;
+    void* radial_kiss_orig_loc70_ = nullptr;
+    bool radial_kiss_label_patched_ = false;
+    bool logged_radial_kiss_eval_ = false;
     std::unordered_map<uint16_t, uint64_t> married_char_table_sig_;
 
     // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).

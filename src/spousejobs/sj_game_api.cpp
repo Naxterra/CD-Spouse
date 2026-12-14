@@ -5124,7 +5124,108 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
     return true;
 }
 
+namespace {
+
+struct alignas(8) KissLocalStringObj {
+    uintptr_t* vtable = nullptr;
+    uint8_t payload[24]{}; // preserves +0x08..+0x1F fields cloned from the original LocalString
+};
+
+void* __fastcall nax_kiss_label_dtor(void* self, uint32_t /*flags*/) noexcept {
+    return self; // Static object; never heap-freed.
+}
+
+const char* __fastcall nax_kiss_label_get_text(void* /*self*/) noexcept {
+    return "Kiss";
+}
+
+uintptr_t g_kiss_label_vtable[3]{}; // [0]=RTTI COL, [1]=dtor, [2]=getText
+KissLocalStringObj g_kiss_label_obj30{};
+KissLocalStringObj g_kiss_label_obj70{};
+bool g_kiss_label_vt_ready = false;
+
+bool seh_read_local_string_text(const ResolvedSpouseSymbols& syms, void* loc, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap == 0) return false;
+    out_buf[0] = '\0';
+    if (!loc || reinterpret_cast<uintptr_t>(loc) < 0x10000u) return false;
+    __try {
+        const auto* vt = *reinterpret_cast<const uintptr_t* const*>(loc);
+        if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) return false;
+        const uintptr_t fn_va = vt[1];
+        if (!is_in_range(fn_va, syms.code_base, syms.code_size)) return false;
+        using FnLocGet = const char*(__fastcall*)(void*);
+        const char* txt = reinterpret_cast<FnLocGet>(fn_va)(loc);
+        if (!txt || reinterpret_cast<uintptr_t>(txt) < 0x10000u) return false;
+        size_t i = 0;
+        for (; i + 1 < out_cap && txt[i] != '\0'; ++i) {
+            out_buf[i] = txt[i];
+        }
+        out_buf[i] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_prepare_kiss_local_string(void* orig_loc, KissLocalStringObj& dst_obj) noexcept {
+    if (!orig_loc || reinterpret_cast<uintptr_t>(orig_loc) < 0x10000u) return false;
+    __try {
+        const auto* orig_vt = *reinterpret_cast<const uintptr_t* const*>(orig_loc);
+        if (!orig_vt || reinterpret_cast<uintptr_t>(orig_vt) < 0x10000u) return false;
+        if (!g_kiss_label_vt_ready) {
+            g_kiss_label_vtable[0] = orig_vt[-1];
+            g_kiss_label_vtable[1] = reinterpret_cast<uintptr_t>(&nax_kiss_label_dtor);
+            g_kiss_label_vtable[2] = reinterpret_cast<uintptr_t>(&nax_kiss_label_get_text);
+            g_kiss_label_vt_ready = true;
+        }
+        std::memcpy(dst_obj.payload, reinterpret_cast<const uint8_t*>(orig_loc) + 8u, sizeof(dst_obj.payload));
+        dst_obj.vtable = &g_kiss_label_vtable[1];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_write_ptr_field(uint8_t* obj, size_t off, void* val) noexcept {
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) return false;
+    __try {
+        InterlockedExchangePointer(reinterpret_cast<PVOID*>(obj + off), val);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_ptr_field(const uint8_t* obj, size_t off, void*& out_val) noexcept {
+    out_val = nullptr;
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) return false;
+    __try {
+        out_val = *reinterpret_cast<void* const*>(obj + off);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_val = nullptr;
+        return false;
+    }
+}
+
+} // namespace
+
+void SpouseJobsBridge::restore_radial_kiss_label() noexcept {
+    if (!radial_kiss_label_patched_ || !radial_kiss_info_ptr_) {
+        return;
+    }
+    if (radial_kiss_orig_loc30_) {
+        seh_write_ptr_field(radial_kiss_info_ptr_, 0x30u, radial_kiss_orig_loc30_);
+    }
+    if (radial_kiss_orig_loc70_) {
+        seh_write_ptr_field(radial_kiss_info_ptr_, 0x70u, radial_kiss_orig_loc70_);
+    }
+    radial_kiss_label_patched_ = false;
+}
+
 void SpouseJobsBridge::restore_radial_kiss_group_quiesced() noexcept {
+    restore_radial_kiss_label();
     if (radial_kiss_group_initialized_ && radial_kiss_group_ptr_) {
         if (restore_char_vec(radial_kiss_group_ptr_, 0xE8u, radial_kiss_group_vec_, true)) {
             nax::Logger::instance().info(
@@ -5189,6 +5290,7 @@ void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig&
     }
 
     if (!want_radial_kiss) {
+        restore_radial_kiss_label();
         if (radial_kiss_group_initialized_ && radial_kiss_group_ptr_) {
             restore_char_vec(radial_kiss_group_ptr_, 0xE8u, radial_kiss_group_vec_, allow_pointer_restore);
         }
@@ -5203,6 +5305,44 @@ void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig&
             nax::Logger::instance().info(
                 "RadialKiss: added CheekKiss (idx=%u) into InteractionGroup (idx=%u, +0xE8) spouse radial menu.",
                 static_cast<unsigned>(kiss_idx), static_cast<unsigned>(group_idx));
+        }
+    }
+
+    // 1b. Relabel ONLY CheekKiss's own LocalString display text (+0x30 _interactionName and +0x70
+    // _interactionNameWithOutPostFix, which vanilla labels "Greet") to "Kiss" without affecting any other
+    // "Greet" interaction in the game.
+    if (kiss_ptr && kiss_idx != kInvalidIndex16) {
+        if (!cfg.relabel_cheek_kiss_prompt) {
+            restore_radial_kiss_label();
+        } else if (!radial_kiss_label_patched_) {
+            void* loc30 = nullptr;
+            void* loc70 = nullptr;
+            seh_read_ptr_field(kiss_ptr, 0x30u, loc30);
+            seh_read_ptr_field(kiss_ptr, 0x70u, loc70);
+            char txt30[96]{};
+            char txt70[96]{};
+            if (loc30 && loc30 != &g_kiss_label_obj30) {
+                seh_read_local_string_text(syms_, loc30, txt30, sizeof(txt30));
+            }
+            if (loc70 && loc70 != &g_kiss_label_obj70) {
+                seh_read_local_string_text(syms_, loc70, txt70, sizeof(txt70));
+            }
+            radial_kiss_info_ptr_ = kiss_ptr;
+            if (loc30 && loc30 != &g_kiss_label_obj30 && seh_prepare_kiss_local_string(loc30, g_kiss_label_obj30)) {
+                radial_kiss_orig_loc30_ = loc30;
+                seh_write_ptr_field(kiss_ptr, 0x30u, &g_kiss_label_obj30);
+                radial_kiss_label_patched_ = true;
+            }
+            if (loc70 && loc70 != &g_kiss_label_obj70 && seh_prepare_kiss_local_string(loc70, g_kiss_label_obj70)) {
+                radial_kiss_orig_loc70_ = loc70;
+                seh_write_ptr_field(kiss_ptr, 0x70u, &g_kiss_label_obj70);
+                radial_kiss_label_patched_ = true;
+            }
+            if (radial_kiss_label_patched_) {
+                nax::Logger::instance().info(
+                    "RadialKiss: relabeled CheekKiss (idx=%u) display text from '%s' / '%s' -> 'Kiss'.",
+                    static_cast<unsigned>(kiss_idx), txt30, txt70);
+            }
         }
     }
 
@@ -9893,6 +10033,8 @@ struct AtomicTelemetryBox {
 AtomicKissStateBox g_kiss_state_box{};
 AtomicTelemetryBox g_kiss_telemetry_box[2]{};  // [0] = player pre-kiss, [1] = spouse pre-kiss
 AtomicTelemetryBox g_kiss_post_pose_box[2]{};  // [0] = player post-glide/head, [1] = spouse post-glide/head
+std::atomic<uint32_t> g_kiss_eval_frames[2]{};
+std::atomic<uint32_t> g_kiss_applied_frames[2]{};
 
 void write_kiss_state_snapshot(const KissRuntimeStateSnapshot& src) noexcept {
     const uint32_t s = g_kiss_state_box.seq.load(std::memory_order_relaxed);
@@ -10200,12 +10342,15 @@ void seh_publish_and_apply_kiss_pose(
         tel.head_fwd_world = face_fwd;
         tel.tick_ms = GetTickCount64();
         tel.valid = true;
-        write_actor_telemetry(is_player ? 0 : 1, tel);
+        const int self_idx = is_player ? 0 : 1;
+        write_actor_telemetry(self_idx, tel);
+        g_kiss_eval_frames[self_idx].fetch_add(1u, std::memory_order_relaxed);
 
         if (kiss_state.mode == KissSequenceMode::None || w.finished ||
             (w.body_w <= 1e-4f && w.kiss_w <= 1e-4f && w.eye_w <= 1e-4f)) {
             return;
         }
+        g_kiss_applied_frames[self_idx].fetch_add(1u, std::memory_order_relaxed);
 
         // Resolve shared world-space lip contact anchor (locked once both actors report valid telemetry).
         KissAnchor anchor = kiss_state.locked_anchor;
@@ -10924,6 +11069,9 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         (now_ms >= st.tick_ms && (now_ms - st.tick_ms) < 500u)) {
         snap.locked_anchor = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
     }
+    g_kiss_applied_frames[0].store(0u, std::memory_order_relaxed);
+    g_kiss_applied_frames[1].store(0u, std::memory_order_relaxed);
+    logged_radial_kiss_eval_ = false;
     write_kiss_state_snapshot(snap);
 }
 
@@ -11108,6 +11256,22 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         kiss_ui_was_active_ = false;
         publish_wardrobe_snapshot(cfg, true);
         return;
+    }
+
+    if (!logged_radial_kiss_eval_ && elapsed >= 0.45f) {
+        logged_radial_kiss_eval_ = true;
+        KissActorTelemetry pt{}, st{};
+        read_telemetry_box(g_kiss_post_pose_box[0], pt);
+        read_telemetry_box(g_kiss_post_pose_box[1], st);
+        const float lip_cm = (pt.valid && st.valid) ? (vec_len(vec_sub(pt.lip_world, st.lip_world)) * 100.0f) : -1.0f;
+        nax::Logger::instance().info(
+            "RealLipKiss active diag: evalFrames(P=%u S=%u) appliedFrames(P=%u S=%u) postLipDist=%.1fcm anchorValid=%d",
+            g_kiss_eval_frames[0].load(std::memory_order_relaxed),
+            g_kiss_eval_frames[1].load(std::memory_order_relaxed),
+            g_kiss_applied_frames[0].load(std::memory_order_relaxed),
+            g_kiss_applied_frames[1].load(std::memory_order_relaxed),
+            lip_cm,
+            snap.locked_anchor.valid ? 1 : 0);
     }
 
     if (!kiss_ui_was_active_) {
