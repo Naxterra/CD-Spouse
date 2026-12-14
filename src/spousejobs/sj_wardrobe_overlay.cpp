@@ -784,6 +784,19 @@ void SpouseWardrobeOverlay::set_search_focused(bool focused) noexcept {
     search_focused_atomic_.store(focused, std::memory_order_release);
 }
 
+bool SpouseWardrobeOverlay::resolve_item_icon(
+    const WardrobeUiItem& item,
+    WardrobeSlot slot,
+    std::string& out_key,
+    bool& out_exact) const {
+    if (!item.icon_key.empty() && icon_archive_.has_icon_key(item.icon_key)) {
+        out_key = item.icon_key;
+        out_exact = true;
+        return true;
+    }
+    return icon_archive_.resolve_icon_for_part(item.name, slot, out_key, out_exact);
+}
+
 std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector<WardrobeUiItem>& items) const {
     std::vector<int> with_preview;
     std::vector<int> without_preview;
@@ -799,17 +812,29 @@ std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector
     };
     const std::string needle = search_query_.empty() ? std::string() : to_low(search_query_);
 
+    std::string resolved_key;
+    bool exact = false;
     for (size_t i = 0; i < items.size(); ++i) {
         if (!needle.empty() &&
             to_low(items[i].label).find(needle) == std::string::npos &&
-            to_low(items[i].name).find(needle) == std::string::npos) {
+            to_low(items[i].name).find(needle) == std::string::npos &&
+            to_low(items[i].icon_key).find(needle) == std::string::npos) {
             continue;
         }
-        if (icon_archive_.has_exact_icon_for_part(items[i].name, selected_slot_)) {
+        exact = false;
+        resolve_item_icon(items[i], selected_slot_, resolved_key, exact);
+        if (exact) {
             with_preview.push_back(static_cast<int>(i));
-        } else if (!previews_only_) {
+        } else {
             without_preview.push_back(static_cast<int>(i));
         }
+    }
+    if (previews_only_) {
+        if (!with_preview.empty() || !needle.empty()) {
+            return with_preview;
+        }
+        // Graceful fallback when a slot has zero 2D icons in the game archive so it never opens empty.
+        return without_preview;
     }
     // Always sort real 2D preview icons first so matching clothing previews appear immediately at the top.
     with_preview.insert(with_preview.end(), without_preview.begin(), without_preview.end());
@@ -1536,7 +1561,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     const float clr_w = search_query_.empty() ? 0.0f : 24.0f;
     if (search_query_.empty() && !search_focused_) {
         draw_text_d2d(rt, br, f_small, D2D1::RectF(search_rc.left + 10.0f, search_rc.top, search_rc.right - 76.0f, search_rc.bottom),
-            L"Search outfits (e.g. Demeniss, Southern, #12)...", kColDimText);
+            L"Search by name or style (e.g. Black, Witch, Hood)...", kColDimText);
     } else {
         std::wstring q = utf8_to_wide(search_query_);
         if (search_focused_) q += L"|";
@@ -1559,7 +1584,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     // 5 compact action pills: Previews | Random | Hide | Reset | Reset All.
     struct MiniBtn { const wchar_t* label; HitRect::Kind kind; bool warn; bool toggle_on; bool always_enabled; };
     const MiniBtn mbtns[5] = {
-        {previews_only_ ? L"Previews: ON" : L"All Outfits", HitRect::Kind::BtnPreviewsOnly, false, previews_only_, true},
+        {previews_only_ ? L"Previews Only" : L"All (+NPC)", HitRect::Kind::BtnPreviewsOnly, false, previews_only_, true},
         {L"Random", HitRect::Kind::BtnRandom, false, false, false},
         {L"Hide Slot", HitRect::Kind::BtnHide, false, false, false},
         {L"Reset Slot", HitRect::Kind::BtnResetSlot, false, false, false},
@@ -1616,9 +1641,11 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     if (filtered.empty()) {
         const wchar_t* empty_msg = L"No outfits loaded for this slot.";
         if (!search_query_.empty()) {
-            empty_msg = L"No outfits match your search.";
+            empty_msg = previews_only_
+                ? L"No preview outfits match - click 'Previews Only' to search NPC outfits too."
+                : L"No outfits match your search.";
         } else if (previews_only_) {
-            empty_msg = L"No 2D preview icons for this slot - click 'Previews: ON' to show all NPC outfits.";
+            empty_msg = L"No 2D preview icons match - click 'Previews Only' to include NPC-only outfits.";
         }
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rx0 + 10.0f, y + 20.0f, grid_x1, y + 54.0f), empty_msg, kColMuted);
     } else {
@@ -1648,7 +1675,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
                 // Dedicated per-piece preview icons render at full brightness; iconless NPC-only meshes render muted with an NPC tag.
                 std::string icon_key;
                 bool exact = false;
-                if (icon_archive_.resolve_icon_for_part(item.name, selected_slot_, icon_key, exact)) {
+                if (resolve_item_icon(item, selected_slot_, icon_key, exact)) {
                     if (auto* bmp = reinterpret_cast<ID2D1Bitmap*>(get_or_load_d2d_icon(icon_key, 64))) {
                         const float isz = std::min(tile_w - 18.0f, tile_h - 26.0f);
                         const float ix = (tile_rc.left + tile_rc.right - isz) * 0.5f;
@@ -1676,12 +1703,18 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     const D2D1_RECT_F info_bar = D2D1::RectF(rx0, grid_bot + 6.0f, rx1, body_bot);
     draw_rrect(rt, br, info_bar, 5.0f, kColPanel, kColBorderDim, 1.0f);
     if (detail_label.empty()) {
+        auto lookup_slot_label = [&](const std::string& part_nm) -> std::string {
+            for (const auto& it : slot_items) {
+                if (it.name == part_nm) return it.label;
+            }
+            return format_part_prefab_label(part_nm, selected_slot_);
+        };
         if (active_choice.mode == WardrobeSlotMode::Custom) {
-            detail_label = L"Wearing: " + utf8_to_wide(format_part_prefab_label(active_choice.part_name, selected_slot_));
+            detail_label = L"Wearing: " + utf8_to_wide(lookup_slot_label(active_choice.part_name));
         } else if (active_choice.mode == WardrobeSlotMode::Hidden) {
             detail_label = L"Slot Hidden";
         } else if (!snap.live_attached_part[sidx].empty()) {
-            detail_label = L"Default: " + utf8_to_wide(format_part_prefab_label(snap.live_attached_part[sidx], selected_slot_));
+            detail_label = L"Default: " + utf8_to_wide(lookup_slot_label(snap.live_attached_part[sidx]));
         } else {
             detail_label = can_edit ? L"Click any tile to equip live" : L"Approach or summon your spouse to customize";
         }
@@ -2030,7 +2063,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.9.11", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.9.12", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

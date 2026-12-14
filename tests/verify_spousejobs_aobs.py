@@ -358,6 +358,20 @@ def run_all(exe_path: str) -> int:
         assert code[o_opt + 0x17 : o_opt + 0x1A] == bytes.fromhex("48 8D 1D")
         assert_in_module(rip_rel(code, cva, o_opt + 0x17, 3, 7), "g_empty_part_opt_sentinel")
 
+        o_icon = find_unique(
+            code, cva,
+            "80 78 08 00 75 ?? 0F B7 48 70 EB ?? 41 8B CC 0F B7 D1 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D"
+        )
+        assert code[o_icon + 0x12 : o_icon + 0x15] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_icon + 0x12, 3, 7), "g_icon_info_mgr")
+
+        o_ipart = find_unique(
+            code, cva,
+            "41 8B 1F 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 48 8B 41 10 44 38 70 19 0F 85"
+        )
+        assert code[o_ipart + 0x05 : o_ipart + 0x08] == bytes.fromhex("48 8B 0D")
+        assert_writable(rip_rel(code, cva, o_ipart + 0x05, 3, 7), "g_item_part_mgr")
+
     def test_native_store_ui_opener_and_loading_state_aobs_resolve_uniquely():
         o_notify = find_unique(
             code, cva,

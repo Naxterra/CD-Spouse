@@ -89,6 +89,9 @@ struct ResolvedSpouseSymbols {
     void** g_appearance_mgr = nullptr;
     uintptr_t fn_change_part_prefabs = 0;
     uintptr_t g_empty_part_opt_sentinel = 0;
+    // Optional v1.9.12 ItemInfo -> Icon + Localized English Name -> PartPrefab enrichment (read-only InfoMgr tables).
+    void** g_icon_info_mgr = nullptr;
+    void** g_item_part_mgr = nullptr;
 
     // Optional v1.9.1 Marital condition vtables (ConditionData_CheckMaritalState / ConditionData_HasLivingTogether).
     uintptr_t vt_check_marital_state = 0;

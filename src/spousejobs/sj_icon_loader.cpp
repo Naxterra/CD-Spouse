@@ -679,6 +679,13 @@ bool WardrobeIconArchive::resolve_icon_for_part(
     return resolve_slot_category_icon(slot, out_icon_key);
 }
 
+bool WardrobeIconArchive::has_icon_key(std::string_view icon_key) const {
+    if (icon_key.empty() || entries_.empty()) {
+        return false;
+    }
+    return entries_.find(to_lower_ascii(icon_key)) != entries_.end();
+}
+
 bool WardrobeIconArchive::has_exact_icon_for_part(std::string_view part_name, WardrobeSlot slot) const {
     std::string key;
     bool exact = false;

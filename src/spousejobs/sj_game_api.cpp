@@ -3742,6 +3742,27 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 22b. Optional v1.9.12 IconInfoManager (g_icon_info_mgr 0x70A7088) & ItemPartInfoManager (g_item_part_mgr 0x70AD228)
+    // for Wardrobe real localized English names & 2D DDS preview icons.
+    if (find_unique_pat("g_icon_info_mgr",
+            "80 78 08 00 75 ?? 0F B7 48 70 EB ?? 41 8B CC 0F B7 D1 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D",
+            hit) && hit + 0x19 <= code_sec.size) {
+        uintptr_t icon_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x12, code_va + hit + 0x12, kMovRcxRip, 3, 3, 7, icon_mgr) &&
+            is_in_module(icon_mgr, module_base, image_size)) {
+            syms_.g_icon_info_mgr = reinterpret_cast<void**>(icon_mgr);
+        }
+    }
+    if (find_unique_pat("g_item_part_mgr",
+            "41 8B 1F 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 48 8B 41 10 44 38 70 19 0F 85",
+            hit) && hit + 0x0C <= code_sec.size) {
+        uintptr_t item_part_mgr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kMovRcxRip, 3, 3, 7, item_part_mgr) &&
+            is_in_module(item_part_mgr, module_base, image_size)) {
+            syms_.g_item_part_mgr = reinterpret_cast<void**>(item_part_mgr);
+        }
+    }
+
     // 23. Optional v1.9.1 ConditionData_CheckMaritalState (0x5F174D8) & ConditionData_HasLivingTogether (0x5F17588) vtables.
     if (find_unique_pat("vt_check_marital_state",
             "48 C7 41 10 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 01 C7 41 1A FF FF 00 00 48 8B C1 C3",
@@ -8270,6 +8291,234 @@ bool get_wardrobe_file_mtime(const std::wstring& path, FILETIME& out_ft) noexcep
     return true;
 }
 
+struct RawItemPartMeta {
+    char display_name[128] = {};
+    char icon_stem[128] = {};
+    char part_names[32][128] = {};
+    uint32_t part_count = 0;
+};
+
+using FnLocalStringGet = const char*(__fastcall*)(void* loc_str, int arg);
+
+void extract_icon_stem_lower(const char* raw_path, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    if (!raw_path || raw_path[0] == '\0') return;
+    const char* base = raw_path;
+    for (const char* p = raw_path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    size_t len = 0;
+    while (base[len] != '\0' && len + 1 < out_cap) {
+        out_buf[len] = static_cast<char>(std::tolower(static_cast<unsigned char>(base[len])));
+        ++len;
+    }
+    out_buf[len] = '\0';
+    if (len >= 4 && std::memcmp(out_buf + len - 4, ".dds", 4) == 0) {
+        out_buf[len - 4] = '\0';
+    }
+}
+
+void copy_local_string_safe(const char* raw_ptr, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 2u) return;
+    out_buf[0] = '\0';
+    if (!raw_ptr || reinterpret_cast<uintptr_t>(raw_ptr) < 0x10000u) return;
+    // Detect UTF-16LE fallback if byte 0 is printable ASCII and byte 1 is NUL while byte 2 is printable ASCII.
+    const auto* u8 = reinterpret_cast<const uint8_t*>(raw_ptr);
+    if (u8[0] >= 0x20u && u8[0] < 0x7Fu && u8[1] == 0u && u8[2] >= 0x20u && u8[2] < 0x7Fu) {
+        const auto* w = reinterpret_cast<const wchar_t*>(raw_ptr);
+        int wlen = 0;
+        while (wlen < 120 && w[wlen] != L'\0') ++wlen;
+        if (wlen > 0) {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, out_buf, static_cast<int>(out_cap - 1), nullptr, nullptr);
+            if (n > 0) {
+                out_buf[n] = '\0';
+                return;
+            }
+        }
+    }
+    size_t len = 0;
+    while (len + 1 < out_cap && raw_ptr[len] != '\0') {
+        const unsigned char c = static_cast<unsigned char>(raw_ptr[len]);
+        if (c < 0x20u && c != '\t') {
+            out_buf[0] = '\0';
+            return;
+        }
+        out_buf[len] = static_cast<char>(c);
+        ++len;
+    }
+    out_buf[len] = '\0';
+    while (len > 0 && (out_buf[len - 1] == ' ' || out_buf[len - 1] == '\t')) {
+        out_buf[--len] = '\0';
+    }
+}
+
+bool seh_read_item_info_part_meta(
+    const ResolvedSpouseSymbols& syms,
+    const InfoMgrView& item_view,
+    const InfoMgrView& icon_view,
+    const InfoMgrView& part_view,
+    uint32_t item_idx,
+    RawItemPartMeta& out) noexcept {
+    out = RawItemPartMeta{};
+    __try {
+        uint32_t item_key = 0;
+        const uint8_t* item_nm = nullptr;
+        uint8_t* item_obj = nullptr;
+        if (!seh_read_info_entry(item_view, item_idx, item_key, item_nm, item_obj) || !item_obj) {
+            return false;
+        }
+        // ItemInfo + 0x108 -> vector*{ const uint32_t* ids (+0x00), uint32_t count (+0x08) } (verified at 0x02786303 & 0x0278A735).
+        const auto* part_vec = *reinterpret_cast<const uint8_t* const*>(item_obj + 0x108);
+        if (!part_vec || reinterpret_cast<uintptr_t>(part_vec) < 0x10000u) {
+            return false;
+        }
+        const auto* ids = *reinterpret_cast<const uint32_t* const*>(part_vec + 0x00);
+        const uint32_t id_cnt = *reinterpret_cast<const uint32_t*>(part_vec + 0x08);
+        if (!ids || reinterpret_cast<uintptr_t>(ids) < 0x10000u || id_cnt == 0u || id_cnt > 128u) {
+            return false;
+        }
+
+        auto append_part_name = [&](const char* candidate) {
+            if (!candidate || candidate[0] == '\0' || out.part_count >= 32u) return;
+            for (uint32_t k = 0; k < out.part_count; ++k) {
+                if (std::strcmp(out.part_names[k], candidate) == 0) return;
+            }
+            std::snprintf(out.part_names[out.part_count], sizeof(out.part_names[0]), "%s", candidate);
+            ++out.part_count;
+        };
+
+        char tmp_part[128] = {};
+        for (uint32_t j = 0; j < id_cnt && out.part_count < 32u; ++j) {
+            const uint32_t pidx = ids[j];
+            if (pidx >= part_view.count) continue;
+            uint32_t pkey = 0;
+            const uint8_t* pnm = nullptr;
+            uint8_t* pobj = nullptr;
+            if (!seh_read_info_entry(part_view, pidx, pkey, pnm, pobj) || !pobj) continue;
+            // Verified at 0x00743BC4 & 0x028D0B5C: pdata = *(pobj + 0x10), pdata[0x18] == 0x0F marks PartPrefab data.
+            const auto* pdata = *reinterpret_cast<const uint8_t* const*>(pobj + 0x10);
+            if (!pdata || reinterpret_cast<uintptr_t>(pdata) < 0x10000u || pdata[0x18] != 0x0Fu) continue;
+
+            // [pdata + 0x30] -> PaString* -> PaStringNode* -> const char* (verified at 0x00743C17 & 0x028D0B8A).
+            const auto* p30_holder = *reinterpret_cast<const uint8_t* const*>(pdata + 0x30);
+            if (p30_holder && reinterpret_cast<uintptr_t>(p30_holder) >= 0x10000u) {
+                const auto* pa_node = *reinterpret_cast<const uint8_t* const*>(p30_holder);
+                size_t slen = 0;
+                if (pa_node && reinterpret_cast<uintptr_t>(pa_node) >= 0x10000u &&
+                    seh_read_pa_payload_cstr(pa_node, tmp_part, sizeof(tmp_part), slen) && slen >= 4u) {
+                    append_part_name(tmp_part);
+                }
+            }
+            // [pdata + 0x38] and [pdata + 0x40] are inline PaString (PaStringNode*) (verified at 0x00743C2B & 0x00743C39).
+            for (const size_t off : {size_t{0x38}, size_t{0x40}}) {
+                const auto* pa_node = *reinterpret_cast<const uint8_t* const*>(pdata + off);
+                size_t slen = 0;
+                if (pa_node && reinterpret_cast<uintptr_t>(pa_node) >= 0x10000u &&
+                    seh_read_pa_payload_cstr(pa_node, tmp_part, sizeof(tmp_part), slen) && slen >= 4u) {
+                    append_part_name(tmp_part);
+                }
+            }
+        }
+        if (out.part_count == 0u) {
+            return false;
+        }
+
+        // ItemInfo + 0xF6 -> uint16_t icon_idx into g_icon_info_mgr (verified at 0x00EBBB73 & 0x00EC11D4).
+        const uint16_t icon_idx = *reinterpret_cast<const uint16_t*>(item_obj + 0xF6);
+        if (icon_idx != kInvalidIndex16 && icon_idx < icon_view.count) {
+            uint32_t ikey = 0;
+            const uint8_t* inm = nullptr;
+            uint8_t* iobj = nullptr;
+            if (seh_read_info_entry(icon_view, icon_idx, ikey, inm, iobj) && iobj) {
+                const auto* icon_pa = *reinterpret_cast<const uint8_t* const*>(iobj + 0x10);
+                char icon_path[256] = {};
+                size_t ilen = 0;
+                if (icon_pa && reinterpret_cast<uintptr_t>(icon_pa) >= 0x10000u &&
+                    seh_read_pa_payload_cstr(icon_pa, icon_path, sizeof(icon_path), ilen) && ilen >= 4u) {
+                    extract_icon_stem_lower(icon_path, out.icon_stem, sizeof(out.icon_stem));
+                }
+            }
+        }
+
+        // ItemInfo + 0x90 -> LocalString* with vt[1](loc, 0) returning localized name (verified at 0x00EBDC80 & 0x005E6777).
+        void* loc = *reinterpret_cast<void* const*>(item_obj + 0x90);
+        if (loc && reinterpret_cast<uintptr_t>(loc) >= 0x10000u) {
+            const auto* vt = *reinterpret_cast<const uintptr_t* const*>(loc);
+            if (vt && is_in_module(reinterpret_cast<uintptr_t>(vt), syms.module_base, syms.image_size)) {
+                const uintptr_t fn_va = vt[1];
+                if (is_in_range(fn_va, syms.code_base, syms.code_size)) {
+                    const char* localized = reinterpret_cast<FnLocalStringGet>(fn_va)(loc, 0);
+                    copy_local_string_safe(localized, out.display_name, sizeof(out.display_name));
+                }
+            }
+        }
+        return (out.display_name[0] != '\0' || out.icon_stem[0] != '\0');
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = RawItemPartMeta{};
+        return false;
+    }
+}
+
+std::string normalize_part_lookup_key(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (out.rfind("cd_", 0) == 0) {
+        out.erase(0, 3);
+    }
+    return out;
+}
+
+std::string build_part_family_key(std::string_view raw_name, WardrobeSlot slot) {
+    const std::string norm = normalize_part_lookup_key(raw_name);
+    if (norm.empty()) return {};
+    const size_t first_us = norm.find('_');
+    if (first_us == std::string::npos || first_us == 0) return {};
+    const std::string rig = norm.substr(0, first_us);
+
+    // Find the primary style number token (skipping the rig version "00" and any "indexNN" dye variant).
+    uint64_t style_num = 0;
+    bool found_num = false;
+    size_t pos = first_us + 1;
+    while (pos < norm.size()) {
+        size_t next_us = norm.find('_', pos);
+        if (next_us == std::string::npos) next_us = norm.size();
+        const std::string_view tok(norm.data() + pos, next_us - pos);
+        if (!tok.empty() && tok.rfind("index", 0) != 0) {
+            bool all_digits = true;
+            for (char c : tok) {
+                if (c < '0' || c > '9') { all_digits = false; break; }
+            }
+            if (all_digits && tok.size() >= 3u) {
+                uint64_t val = 0;
+                for (char c : tok) val = val * 10u + static_cast<uint64_t>(c - '0');
+                if (val > 0u) {
+                    style_num = val;
+                    found_num = true;
+                    break;
+                }
+            }
+        }
+        pos = (next_us < norm.size()) ? (next_us + 1) : norm.size();
+    }
+    if (!found_num) return {};
+    return rig + "|" + std::to_string(static_cast<int>(slot)) + "|" + std::to_string(style_num);
+}
+
+std::string extract_label_variant_suffix(std::string_view synthesized_label) {
+    const size_t lp = synthesized_label.rfind('(');
+    const size_t rp = synthesized_label.rfind(')');
+    if (lp != std::string_view::npos && rp != std::string_view::npos && rp > lp && rp + 1 == synthesized_label.size()) {
+        return std::string(synthesized_label.substr(lp));
+    }
+    return {};
+}
+
 } // namespace
 
 void SpouseJobsBridge::init_wardrobe(const std::wstring& outfits_ini_path) {
@@ -8416,6 +8665,91 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
         return false;
     }
 
+    // Enrich wearable PartPrefabs with real localized English item names & 2D DDS icon stems from ItemInfoManager.
+    size_t item_enriched_direct = 0;
+    size_t item_enriched_variant = 0;
+    if (syms_.g_item_info_mgr && syms_.g_icon_info_mgr && syms_.g_item_part_mgr) {
+        InfoMgrView item_view{};
+        InfoMgrView icon_view{};
+        InfoMgrView part_view{};
+        if (seh_get_info_mgr_view(syms_.g_item_info_mgr, item_view) &&
+            seh_get_info_mgr_view(syms_.g_icon_info_mgr, icon_view) &&
+            seh_get_info_mgr_view(syms_.g_item_part_mgr, part_view)) {
+            struct EnrichInfo {
+                std::string label;
+                std::string icon_key;
+            };
+            std::unordered_map<std::string, EnrichInfo> by_exact_part;
+            std::unordered_map<std::string, EnrichInfo> by_family;
+            by_exact_part.reserve(2048);
+            by_family.reserve(1024);
+
+            auto merge_enrich = [](std::unordered_map<std::string, EnrichInfo>& dst,
+                                   const std::string& key,
+                                   const std::string& label,
+                                   const std::string& icon) {
+                if (key.empty() || (label.empty() && icon.empty())) return;
+                auto it = dst.find(key);
+                if (it == dst.end()) {
+                    dst.emplace(key, EnrichInfo{label, icon});
+                    return;
+                }
+                if (it->second.icon_key.empty() && !icon.empty()) it->second.icon_key = icon;
+                if (it->second.label.empty() && !label.empty()) it->second.label = label;
+            };
+
+            RawItemPartMeta meta{};
+            for (uint32_t i = 0; i < item_view.count; ++i) {
+                if (!seh_read_item_info_part_meta(syms_, item_view, icon_view, part_view, i, meta)) {
+                    continue;
+                }
+                const std::string disp(meta.display_name);
+                const std::string icon(meta.icon_stem);
+                for (uint32_t p = 0; p < meta.part_count; ++p) {
+                    const std::string norm = normalize_part_lookup_key(meta.part_names[p]);
+                    merge_enrich(by_exact_part, norm, disp, icon);
+                    WardrobeSlot pslot = WardrobeSlot::UpperBody;
+                    NpcGender pgen = NpcGender::Unknown;
+                    if (classify_part_prefab_name(meta.part_names[p], pslot, pgen)) {
+                        merge_enrich(by_family, build_part_family_key(meta.part_names[p], pslot), disp, icon);
+                    }
+                }
+            }
+
+            for (auto& item : wardrobe_catalog_) {
+                const std::string norm = normalize_part_lookup_key(item.name);
+                const auto it_exact = by_exact_part.find(norm);
+                if (it_exact != by_exact_part.end()) {
+                    const std::string suffix = extract_label_variant_suffix(item.label);
+                    if (!it_exact->second.label.empty()) {
+                        item.label = (suffix.empty() || it_exact->second.label.back() == ')')
+                            ? it_exact->second.label
+                            : (it_exact->second.label + " " + suffix);
+                    }
+                    if (!it_exact->second.icon_key.empty()) {
+                        item.icon_key = it_exact->second.icon_key;
+                    }
+                    ++item_enriched_direct;
+                    continue;
+                }
+                const std::string fam = build_part_family_key(item.name, item.slot);
+                const auto it_fam = fam.empty() ? by_family.end() : by_family.find(fam);
+                if (it_fam != by_family.end()) {
+                    const std::string suffix = extract_label_variant_suffix(item.label);
+                    if (!it_fam->second.label.empty()) {
+                        item.label = (suffix.empty() || it_fam->second.label.back() == ')')
+                            ? it_fam->second.label
+                            : (it_fam->second.label + " " + suffix);
+                    }
+                    if (!it_fam->second.icon_key.empty()) {
+                        item.icon_key = it_fam->second.icon_key;
+                    }
+                    ++item_enriched_variant;
+                }
+            }
+        }
+    }
+
     std::sort(wardrobe_catalog_.begin(), wardrobe_catalog_.end(),
         [](const WardrobePartItem& a, const WardrobePartItem& b) {
             if (a.slot != b.slot) return a.slot < b.slot;
@@ -8452,11 +8786,13 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
 
     wardrobe_catalog_built_ = true;
     nax::Logger::instance().info(
-        "Wardrobe catalog built from AppearanceTableLoader: %zu wearable PartPrefabs (%zu female, %zu male; map entries=%u).",
+        "Wardrobe catalog built from AppearanceTableLoader: %zu wearable PartPrefabs (%zu female, %zu male; map entries=%u; ItemInfo enriched=%zu direct + %zu variant).",
         wardrobe_catalog_.size(),
         female_cnt,
         male_cnt,
-        map.entry_count);
+        map.entry_count,
+        item_enriched_direct,
+        item_enriched_variant);
     return true;
 }
 
@@ -8791,7 +9127,7 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
         }
         const size_t sidx = static_cast<size_t>(item.slot);
         if (sidx < kWardrobeSlotCount) {
-            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, item.label});
+            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, item.label, item.icon_key});
         }
     }
 

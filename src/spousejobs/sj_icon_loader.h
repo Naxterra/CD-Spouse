@@ -51,6 +51,9 @@ public:
         std::string& out_icon_key,
         bool& out_is_exact) const;
 
+    // Returns true when this exact lowercase icon stem exists in 0012/0.pamt.
+    bool has_icon_key(std::string_view icon_key) const;
+
     // Returns true when this PartPrefab has a dedicated preview icon in 0012 (not the generic slot fallback).
     bool has_exact_icon_for_part(std::string_view part_name, WardrobeSlot slot) const;
 

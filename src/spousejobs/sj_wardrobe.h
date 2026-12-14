@@ -67,7 +67,8 @@ constexpr size_t kMaxPartEngineSlots = 16;
 
 struct WardrobePartItem {
     std::string name;         // Exact engine PartPrefab key (e.g. "cd_phw_00_ub_0002")
-    std::string label;        // Readable display label
+    std::string label;        // Readable display label (real localized ItemInfo name when linked)
+    std::string icon_key;     // Lowercase 0012/0.pamt DDS icon stem from ItemInfo (empty if unlinked)
     WardrobeSlot slot = WardrobeSlot::UpperBody;
     NpcGender gender = NpcGender::Unknown;
     void* engine_pa_str = nullptr; // Engine-owned PAString* from AppearanceTableLoader::_partPrefabMap

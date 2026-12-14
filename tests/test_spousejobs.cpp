@@ -1027,6 +1027,12 @@ TEST_CASE(wardrobe_icon_resolver_matches_cd_prefix_index_variant_and_mannequin_k
     // Makeup icon must never match a helmet ID.
     REQUIRE(arch.resolve_icon_for_part("phw_00_hel_0001", nax::sj::WardrobeSlot::Helm, key, exact));
     REQUIRE(!exact && key == "itemicon_abyssreward_geass_helm");
+
+    // Direct ItemInfo icon stems resolve case-insensitively via has_icon_key and reject unknown stems.
+    REQUIRE(arch.has_icon_key("itemicon_abyssreward_geass_helm"));
+    REQUIRE(arch.has_icon_key("ItemIcon_AbyssReward_Geass_Helm"));
+    REQUIRE(!arch.has_icon_key("itemicon_nonexistent_helmet_9999"));
+    REQUIRE(!arch.has_icon_key(""));
 }
 
 } // namespace

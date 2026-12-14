@@ -38,6 +38,7 @@ enum class HubActionId : uint8_t {
 struct WardrobeUiItem {
     std::string name;
     std::string label;
+    std::string icon_key;
 };
 
 struct WardrobeUiSnapshot {
@@ -125,6 +126,7 @@ private:
     void handle_char(wchar_t ch);
     void handle_keydown(unsigned int vk);
     void set_search_focused(bool focused) noexcept;
+    bool resolve_item_icon(const WardrobeUiItem& item, WardrobeSlot slot, std::string& out_key, bool& out_exact) const;
     std::vector<int> build_filtered_indices(const std::vector<WardrobeUiItem>& items) const;
     void position_window();
     void step_slot_item(int delta);
@@ -201,7 +203,7 @@ private:
     int settings_scroll_ = 0;
     std::string search_query_;
     bool search_focused_ = false;
-    bool previews_only_ = false;
+    bool previews_only_ = true;
     bool dragging_scroll_ = false;
     int scroll_track_top_ = 0;
     int scroll_track_bot_ = 0;
