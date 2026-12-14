@@ -9865,7 +9865,14 @@ bool seh_resolve_actor_pose_mod_mgr(const ResolvedSpouseSymbols& syms, const voi
         if (!scene_ptr || reinterpret_cast<uintptr_t>(scene_ptr) < 0x10000u) return false;
         const auto* scene_obj = *reinterpret_cast<const uint8_t* const*>(scene_ptr + 0x08);
         if (!scene_obj || reinterpret_cast<uintptr_t>(scene_obj) < 0x10000u) return false;
-        void* pm_mgr = *reinterpret_cast<void* const*>(scene_obj + syms.scene_pose_mod_mgr_offset);
+        // scene_obj is the SceneObject interface subobject at CharacterScene + 0x28 (verified at 0x31b39b8
+        // `add rcx, -0x28` and 0x321f6f8 `lea rcx, [rax + 0x28]`). CharacterPartManager sits at
+        // CharacterScene + 0xD8 (scene_obj + 0xB0), and PoseModifierManager sits at
+        // CharacterScene + scene_pose_mod_mgr_offset (0x230, i.e., scene_obj + 0x208).
+        const auto* char_scene = scene_obj - 0x28u;
+        const uintptr_t cs_vt = *reinterpret_cast<const uintptr_t*>(char_scene);
+        if (!is_in_range(cs_vt, syms.module_base, syms.image_size)) return false;
+        void* pm_mgr = *reinterpret_cast<void* const*>(char_scene + syms.scene_pose_mod_mgr_offset);
         if (!pm_mgr || reinterpret_cast<uintptr_t>(pm_mgr) < 0x10000u) return false;
         out_pm_mgr = pm_mgr;
         return true;
@@ -10000,16 +10007,22 @@ void seh_publish_and_apply_kiss_pose(
         bc.syms = &syms;
         bc.bone_pose_holder = *reinterpret_cast<void* const*>(pctx + 0x68);
         bc.skel = *reinterpret_cast<void* const*>(pctx + 0x70);
+        if (!bc.skel && bc.bone_pose_holder) {
+            bc.skel = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(bc.bone_pose_holder) + 0x68);
+        }
         bc.local_mats_holder = *reinterpret_cast<void* const*>(pctx + 0x80);
         bc.lod_level = *reinterpret_cast<const int8_t*>(pctx + 0x1E5);
         if (!bc.bone_pose_holder || !bc.skel || !bc.local_mats_holder || bc.lod_level < 0 || bc.lod_level > 4) {
             return;
         }
+        const auto* sk = reinterpret_cast<const uint8_t*>(bc.skel);
+        if (sk[0x15] == 1u) {
+            return; // Skeleton resource is unloading (matches PoseModifierEyeBlink::eval guard).
+        }
         std::memcpy(&bc.world_mat, pctx + 0x128, sizeof(Mat4));
         if (!mat4_invert_affine(bc.world_mat, bc.inv_world_mat)) {
             return;
         }
-        const auto* sk = reinterpret_cast<const uint8_t*>(bc.skel);
         bc.bone_count = *reinterpret_cast<const uint32_t*>(sk + 0x50);
         bc.bone_info_arr = *reinterpret_cast<const uint8_t* const*>(sk + 0x58);
         if (bc.bone_count < 32u || bc.bone_count > 2048u || !bc.bone_info_arr) {
@@ -10503,8 +10516,27 @@ void seh_unhook_actor_pose_slots(bool is_player, void* live_pm_mgr_if_known) noe
     }
 }
 
-bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_player, void* pm_mgr) noexcept {
+struct PoseAttachDiag {
+    bool pm_mgr_found = false;
+    bool already_attached = false;
+    uint32_t non_null_slots = 0;
+    uint32_t active_slots = 0;
+    uint32_t valid_vt_slots = 0;
+    uint32_t picked_cnt = 0;
+    uint32_t installed_cnt = 0;
+    uint8_t primary_slot = 0xFF;
+    uintptr_t primary_vt_rva = 0;
+};
+
+bool seh_attach_actor_pose_hooks(
+    const ResolvedSpouseSymbols& syms,
+    bool is_player,
+    void* pm_mgr,
+    PoseAttachDiag* out_diag = nullptr) noexcept {
+    PoseAttachDiag diag{};
+    diag.pm_mgr_found = (pm_mgr != nullptr);
     if (!pm_mgr || !syms.can_run_real_lip_kiss()) {
+        if (out_diag) *out_diag = diag;
         return false;
     }
     const uint8_t target_player_flag = is_player ? 1u : 0u;
@@ -10522,6 +10554,8 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
                 slot.is_primary_solver.load(std::memory_order_acquire) != 0 &&
                 sidx < kPoseModMgrMaxSlots && mgr_slots[sidx] == m) {
                 already_valid = true;
+                diag.already_attached = true;
+                diag.primary_slot = sidx;
                 break;
             }
         }
@@ -10529,6 +10563,7 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
         already_valid = false;
     }
     if (already_valid) {
+        if (out_diag) *out_diag = diag;
         return true;
     }
 
@@ -10544,14 +10579,17 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
     CandidateMod picked[kMaxPoseHooksPerActor]{};
     size_t picked_cnt = 0;
     CandidateMod highest_phase1{};
+    CandidateMod highest_phase0{};
 
     __try {
         auto* const* mgr_slots = reinterpret_cast<void* const*>(pm_mgr);
         for (size_t s = 0; s < kPoseModMgrMaxSlots; ++s) {
             void* mod = mgr_slots[s];
             if (!mod || reinterpret_cast<uintptr_t>(mod) < 0x10000u) continue;
+            ++diag.non_null_slots;
             const auto* bytes = reinterpret_cast<const uint8_t*>(mod);
             if (bytes[0x48] == 3u) continue; // disabled/finished modifier
+            ++diag.active_slots;
 
             auto* vt = *reinterpret_cast<uintptr_t* const*>(mod);
             const uintptr_t vt_va = reinterpret_cast<uintptr_t>(vt);
@@ -10578,37 +10616,42 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
                 !is_in_range(fn_eval, syms.code_base, syms.code_size)) {
                 continue;
             }
+            ++diag.valid_vt_slots;
 
             const bool is_lookat = (vt_va == syms.vt_pose_modifier_lookat);
             const bool is_eyeblink = (vt_va == syms.vt_pose_modifier_eyeblink);
             const uint8_t phase = reinterpret_cast<FnPoseModPhase>(fn_phase)(mod);
-            if (phase != 1u && !is_lookat && !is_eyeblink) {
-                continue;
-            }
-
             CandidateMod cm{mod, vt, static_cast<uint8_t>(s), (is_lookat || is_eyeblink)};
             if (is_lookat || is_eyeblink) {
                 if (picked_cnt + 1u < kMaxPoseHooksPerActor) {
                     picked[picked_cnt++] = cm;
                 }
+                highest_phase1 = cm;
+            } else if (phase == 1u) {
+                highest_phase1 = cm;
+            } else if (phase == 0u) {
+                highest_phase0 = cm;
             }
-            highest_phase1 = cm;
         }
 
-        // Ensure the highest-slot active phase-1 modifier is also in picked[] so our lip-kiss solver always runs LAST.
-        if (highest_phase1.mod != nullptr) {
+        // Ensure the highest-slot active phase-1 modifier (or phase-0 fallback if no phase-1 modifier is active)
+        // is in picked[] so our lip-kiss solver always runs LAST.
+        const CandidateMod chosen_primary = (highest_phase1.mod != nullptr) ? highest_phase1 : highest_phase0;
+        if (chosen_primary.mod != nullptr) {
             bool already_in = false;
             for (size_t i = 0; i < picked_cnt; ++i) {
-                if (picked[i].mod == highest_phase1.mod) {
+                if (picked[i].mod == chosen_primary.mod) {
                     already_in = true;
                     break;
                 }
             }
             if (!already_in && picked_cnt < kMaxPoseHooksPerActor) {
-                picked[picked_cnt++] = highest_phase1;
+                picked[picked_cnt++] = chosen_primary;
             }
         }
+        diag.picked_cnt = static_cast<uint32_t>(picked_cnt);
         if (picked_cnt == 0) {
+            if (out_diag) *out_diag = diag;
             return false;
         }
 
@@ -10619,6 +10662,9 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
                 primary_i = i;
             }
         }
+        diag.primary_slot = picked[primary_i].mgr_slot;
+        const uintptr_t pvt = reinterpret_cast<uintptr_t>(picked[primary_i].orig_vt);
+        diag.primary_vt_rva = (pvt >= syms.module_base) ? (pvt - syms.module_base) : pvt;
 
         size_t installed = 0;
         for (size_t i = 0; i < picked_cnt; ++i) {
@@ -10676,9 +10722,12 @@ bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_play
                 slot.mod_obj.store(nullptr, std::memory_order_release);
             }
         }
+        diag.installed_cnt = static_cast<uint32_t>(installed);
+        if (out_diag) *out_diag = diag;
         return installed > 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         seh_unhook_actor_pose_slots(is_player, pm_mgr);
+        if (out_diag) *out_diag = diag;
         return false;
     }
 }
@@ -10759,12 +10808,16 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
 
     void* player_pm = nullptr;
     void* spouse_pm = nullptr;
+    PoseAttachDiag diag_p{}, diag_s{};
     const bool ok_p = seh_resolve_actor_pose_mod_mgr(syms_, spouse.self_player, player_pm) &&
-                      seh_attach_actor_pose_hooks(syms_, true, player_pm);
+                      seh_attach_actor_pose_hooks(syms_, true, player_pm, &diag_p);
     const bool ok_s = seh_resolve_actor_pose_mod_mgr(syms_, spouse.spouse_actor, spouse_pm) &&
-                      seh_attach_actor_pose_hooks(syms_, false, spouse_pm);
+                      seh_attach_actor_pose_hooks(syms_, false, spouse_pm, &diag_s);
     if (!ok_p || !ok_s) {
-        nax::Logger::instance().warn("KissSpouse: PoseModifier hooks unavailable (player=%d spouse=%d).", ok_p ? 1 : 0, ok_s ? 1 : 0);
+        nax::Logger::instance().warn(
+            "KissSpouse: PoseModifier hooks unavailable (player=%d[pm=%p nn=%u act=%u vt=%u pick=%u inst=%u] spouse=%d[pm=%p nn=%u act=%u vt=%u pick=%u inst=%u]).",
+            ok_p ? 1 : 0, player_pm, diag_p.non_null_slots, diag_p.active_slots, diag_p.valid_vt_slots, diag_p.picked_cnt, diag_p.installed_cnt,
+            ok_s ? 1 : 0, spouse_pm, diag_s.non_null_slots, diag_s.active_slots, diag_s.valid_vt_slots, diag_s.picked_cnt, diag_s.installed_cnt);
         return false;
     }
 
@@ -10862,11 +10915,22 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         if (seh_find_live_married_spouse(syms_, 12.0f * 12.0f, live) && live.self_player && live.spouse_actor) {
             void* player_pm = nullptr;
             void* spouse_pm = nullptr;
+            PoseAttachDiag diag_p{}, diag_s{};
             if (seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm)) {
-                seh_attach_actor_pose_hooks(syms_, true, player_pm);
+                if (seh_attach_actor_pose_hooks(syms_, true, player_pm, &diag_p) && !diag_p.already_attached) {
+                    nax::Logger::instance().info(
+                        "RealLipKiss: attached player PoseModifier hooks (pm=%p installed=%u primarySlot=%u vt=0x%llX).",
+                        player_pm, diag_p.installed_cnt, static_cast<unsigned>(diag_p.primary_slot),
+                        static_cast<unsigned long long>(diag_p.primary_vt_rva));
+                }
             }
             if (seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm)) {
-                seh_attach_actor_pose_hooks(syms_, false, spouse_pm);
+                if (seh_attach_actor_pose_hooks(syms_, false, spouse_pm, &diag_s) && !diag_s.already_attached) {
+                    nax::Logger::instance().info(
+                        "RealLipKiss: attached spouse PoseModifier hooks (pm=%p installed=%u primarySlot=%u vt=0x%llX).",
+                        spouse_pm, diag_s.installed_cnt, static_cast<unsigned>(diag_s.primary_slot),
+                        static_cast<unsigned long long>(diag_s.primary_vt_rva));
+                }
             }
         }
     }
