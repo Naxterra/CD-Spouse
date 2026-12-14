@@ -431,6 +431,8 @@ private:
     uint64_t last_summon_ms_ = 0;
     uint64_t last_follow_toggle_ms_ = 0;
     uint64_t last_open_shop_ms_ = 0;
+    bool pending_open_shop_audit_ = false;
+    uint64_t pending_open_shop_audit_after_ms_ = 0;
     bool spouse_following_ = false;
     bool store_ui_target_discovered_ = false;
     std::string store_ui_root_name_;

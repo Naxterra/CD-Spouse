@@ -353,6 +353,82 @@ bool seh_discover_buy_store_ui_target(
     }
 }
 
+struct BuyStorePanelAudit {
+    uint32_t actor_key = 0;
+    uint16_t char_idx = kInvalidIndex16;
+    bool has_w298 = false;
+    bool has_w2a0 = false;
+    uint8_t panel_vis = 0;
+    uint8_t panel_hid = 0;
+    uint8_t view_vis = 0;
+    uint8_t view_hid = 0;
+};
+
+bool seh_read_buy_store_panel_audit(
+    const ResolvedSpouseSymbols& syms,
+    BuyStorePanelAudit& out_audit) noexcept {
+    out_audit = {};
+    void* channel = nullptr;
+    if (!seh_read_ui_store_channel(syms, channel) || !channel) {
+        return false;
+    }
+    __try {
+        const auto* ch = reinterpret_cast<const uint8_t*>(channel);
+        const auto* handlers = *reinterpret_cast<const uint8_t* const*>(ch + 0x40);
+        const uint32_t hcount = *reinterpret_cast<const uint32_t*>(ch + 0x48);
+        if (!handlers || hcount == 0 || hcount > 4096u) {
+            return false;
+        }
+        for (uint32_t i = 0; i < hcount; ++i) {
+            const uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
+            const auto* receiver = *reinterpret_cast<const uint8_t* const*>(h + 0x00);
+            const uintptr_t cb = *reinterpret_cast<const uintptr_t*>(h + 0x08);
+            if (!receiver || cb != syms.fn_store_open_thunk) {
+                continue;
+            }
+            const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x80);
+            const uint32_t entry_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x84);
+            const auto* buckets = *reinterpret_cast<const uint8_t* const*>(receiver + 0x90);
+            const auto* entries = *reinterpret_cast<const uint8_t* const* const*>(receiver + 0x98);
+            if (!buckets || !entries || bucket_cnt == 0 || bucket_cnt > 4096u || entry_cnt == 0 || entry_cnt > 4096u) {
+                continue;
+            }
+            for (uint32_t b = 0; b < bucket_cnt; ++b) {
+                const uint8_t* bkt = buckets + static_cast<size_t>(b) * 0x100u;
+                const uint32_t blen = *reinterpret_cast<const uint32_t*>(bkt);
+                if (blen == 0 || blen > 31u) continue;
+                for (uint32_t j = 0; j < blen; ++j) {
+                    const uint32_t eidx = *reinterpret_cast<const uint32_t*>(bkt + 8u + static_cast<size_t>(j) * 8u + 4u);
+                    if (eidx >= entry_cnt + 256u) continue;
+                    const uint8_t* entry = entries[eidx];
+                    if (!entry) continue;
+                    const auto* child_panel = *reinterpret_cast<const uint8_t* const*>(entry + 0x10);
+                    if (!child_panel) continue;
+                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(child_panel);
+                    if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
+                    if (vt[0x498 / 8] == syms.fn_npc_buy_store_on_open) {
+                        out_audit.actor_key = *reinterpret_cast<const uint32_t*>(child_panel + 0x2F0u);
+                        out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x2F4u);
+                        out_audit.has_w298 = (*reinterpret_cast<const void* const*>(child_panel + 0x298u) != nullptr);
+                        out_audit.has_w2a0 = (*reinterpret_cast<const void* const*>(child_panel + 0x2A0u) != nullptr);
+                        out_audit.panel_vis = *(child_panel + 0xB9u);
+                        out_audit.panel_hid = *(child_panel + 0xBDu);
+                        const auto* view = *reinterpret_cast<const uint8_t* const*>(receiver + 0x08u);
+                        if (view && reinterpret_cast<uintptr_t>(view) >= 0x10000u) {
+                            out_audit.view_vis = *(view + 0xB9u);
+                            out_audit.view_hid = *(view + 0xBDu);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool seh_dispatch_open_store_ui(
     const ResolvedSpouseSymbols& syms,
     uint32_t self_actor_key,
@@ -385,16 +461,26 @@ bool seh_dispatch_open_store_ui(
     actor_param.data = &actor_val;
     actor_param.count = 1u;
     actor_param.capacity = 1u;
-    NativeOpenUIArgs open_args{};
-    open_args.op_code = 9u;
-    open_args.data = &actor_param;
-    open_args.count = 1u;
-    open_args.capacity = 1u;
+    // Step 1: op_code = 9 invokes UIGamePlayControlRootNpcBuyStore2::setTargetActor (vt[+0x498] = 0x00F47FC0),
+    // which populates the store inventory for the spouse's store_idx and binds target_actor_key.
+    NativeOpenUIArgs bind_args{};
+    bind_args.op_code = 9u;
+    bind_args.data = &actor_param;
+    bind_args.count = 1u;
+    bind_args.capacity = 1u;
+    // Step 2: op_code = 16 (0x10) invokes UIGamePlayControlRoot::show (vt[+0x20] = 0x010C1DD0) on the same
+    // UI thread queue immediately after bind_args, making NpcStoreBuyView visible on screen.
+    NativeOpenUIArgs show_args{};
+    show_args.op_code = 16u;
+    show_args.data = nullptr;
+    show_args.count = 0u;
+    show_args.capacity = 0u;
     uint64_t zero_stage_uid = 0u;
 
     __try {
-        reinterpret_cast<FnUiOpenEventNotify>(syms.fn_ui_open_event_notify)(
-            channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &open_args);
+        auto notify = reinterpret_cast<FnUiOpenEventNotify>(syms.fn_ui_open_event_notify);
+        notify(channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &bind_args);
+        notify(channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &show_args);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -6254,8 +6340,10 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
     }
 
     last_open_shop_ms_ = now_ms;
+    pending_open_shop_audit_ = true;
+    pending_open_shop_audit_after_ms_ = now_ms + 300u;
     nax::Logger::instance().info(
-        "OpenSpouseShop: opened native store UI (root='%s', child='%s') for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
+        "OpenSpouseShop: dispatched bind(op=9)+show(op=16) to native store UI (root='%s', child='%s') for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
         store_ui_root_name_.c_str(),
         store_ui_child_name_.c_str(),
         best_name.c_str(),
@@ -6266,6 +6354,22 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
 }
 
 void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
+    if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {
+        pending_open_shop_audit_ = false;
+        BuyStorePanelAudit audit{};
+        if (seh_read_buy_store_panel_audit(syms_, audit)) {
+            nax::Logger::instance().info(
+                "OpenSpouseShop audit: boundActor=0x%X boundCharIdx=%u w298=%d w2A0=%d panelVis=%u panelHid=%u viewVis=%u viewHid=%u.",
+                audit.actor_key,
+                static_cast<unsigned>(audit.char_idx),
+                audit.has_w298 ? 1 : 0,
+                audit.has_w2a0 ? 1 : 0,
+                static_cast<unsigned>(audit.panel_vis),
+                static_cast<unsigned>(audit.panel_hid),
+                static_cast<unsigned>(audit.view_vis),
+                static_cast<unsigned>(audit.view_hid));
+        }
+    }
     auto& ring = feedback_ring();
     for (;;) {
         const uint32_t r = ring.read_idx.load(std::memory_order_relaxed);
