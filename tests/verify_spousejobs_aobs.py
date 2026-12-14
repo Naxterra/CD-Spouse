@@ -380,6 +380,18 @@ def run_all(exe_path: str) -> int:
         )
         assert_in_code(cva + o_buy, "fn_npc_buy_store_on_open")
 
+        o_sell = find_unique(
+            code, cva,
+            "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 50 48 8B D9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84"
+        )
+        assert_in_code(cva + o_sell, "fn_npc_sell_store_on_open")
+
+        o_sock = find_unique(
+            code, cva,
+            "48 89 5C 24 08 57 48 83 EC 50 48 8B F9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84 ?? ?? ?? ?? 48 8B 1A 48 8B 43 08 48 8B 50 68 48 8B 42 20 0F B7 50 30 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 43 08 8B 58 60 48 8B 40 68 48 8B 48 20 0F B7 41 30 66 89 87 18 04 00 00"
+        )
+        assert_in_code(cva + o_sock, "fn_item_socket_on_open")
+
         o_mode = find_unique(
             code, cva,
             "48 8B 85 87 00 00 00 0F B6 10 80 FA 12 73 13 41 B0 01 48 8B 0D ?? ?? ?? ?? 48 8B 49 20 E8 ?? ?? ?? ??"

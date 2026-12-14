@@ -295,6 +295,10 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool ride_pressed = false;
     bool wardrobe_pressed = false;
     bool open_shop_pressed = false;
+    bool open_sell_pressed = false;
+    bool open_socket_add_pressed = false;
+    bool open_socket_equip_pressed = false;
+    bool open_socket_unequip_pressed = false;
     bool dump_pressed = false;
     if (is_current_process_foreground()) {
         bool capture_saved_cfg = false;
@@ -305,8 +309,10 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             }
             g_bridge.push_hub_config_snapshot(g_cfg, true);
         }
-        if (capturing || now_ms < g_post_capture_cooldown_until_ms) {
+        const bool typing_search = g_bridge.is_wardrobe_overlay_visible() && g_bridge.is_wardrobe_search_focused();
+        if (capturing || typing_search || now_ms < g_post_capture_cooldown_until_ms) {
             sync_hotkeys();
+            g_prev_esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         } else {
             if (consume_rising_edge(g_cfg.hotkey_menu, g_prev_menu_down)) {
                 menu_pressed = true;
@@ -444,6 +450,10 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
                 case nax::sj::HubActionId::EquipWeapon: equip_weapon_pressed = true; break;
                 case nax::sj::HubActionId::DumpStatus: dump_pressed = true; break;
                 case nax::sj::HubActionId::OpenSpouseShop: open_shop_pressed = true; break;
+                case nax::sj::HubActionId::OpenSpouseSellShop: open_sell_pressed = true; break;
+                case nax::sj::HubActionId::OpenWitchSocketAdd: open_socket_add_pressed = true; break;
+                case nax::sj::HubActionId::OpenWitchSocketEquip: open_socket_equip_pressed = true; break;
+                case nax::sj::HubActionId::OpenWitchSocketUnequip: open_socket_unequip_pressed = true; break;
             }
         }
     }
@@ -494,7 +504,27 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         }
     }
     if (open_shop_pressed && g_cfg.enabled) {
-        if (g_bridge.request_open_spouse_shop(g_cfg, now_ms) && g_cfg.audio_feedback) {
+        if (g_bridge.request_open_spouse_service(nax::sj::SpouseServiceKind::BuyShop, g_cfg, now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (open_sell_pressed && g_cfg.enabled) {
+        if (g_bridge.request_open_spouse_service(nax::sj::SpouseServiceKind::SellShop, g_cfg, now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (open_socket_add_pressed && g_cfg.enabled) {
+        if (g_bridge.request_open_spouse_service(nax::sj::SpouseServiceKind::SocketAdd, g_cfg, now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (open_socket_equip_pressed && g_cfg.enabled) {
+        if (g_bridge.request_open_spouse_service(nax::sj::SpouseServiceKind::SocketEquip, g_cfg, now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    if (open_socket_unequip_pressed && g_cfg.enabled) {
+        if (g_bridge.request_open_spouse_service(nax::sj::SpouseServiceKind::SocketUnequip, g_cfg, now_ms) && g_cfg.audio_feedback) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
         }
     }
@@ -526,7 +556,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.9.10 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.9.11 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);

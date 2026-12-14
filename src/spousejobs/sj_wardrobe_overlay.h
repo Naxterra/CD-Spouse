@@ -29,6 +29,10 @@ enum class HubActionId : uint8_t {
     EquipWeapon = 5,
     DumpStatus = 6,
     OpenSpouseShop = 7,
+    OpenSpouseSellShop = 8,
+    OpenWitchSocketAdd = 9,
+    OpenWitchSocketEquip = 10,
+    OpenWitchSocketUnequip = 11,
 };
 
 struct WardrobeUiItem {
@@ -89,6 +93,7 @@ public:
     void open_tab(HubTab tab);
     void set_visible(bool visible);
     bool is_visible() const noexcept { return visible_.load(std::memory_order_acquire); }
+    bool is_search_focused() const noexcept { return search_focused_atomic_.load(std::memory_order_acquire); }
 
     int capture_hotkey_slot() const noexcept { return capture_hotkey_slot_.load(std::memory_order_acquire); }
     void finish_hotkey_capture() noexcept;
@@ -119,6 +124,7 @@ private:
     void handle_mouse_wheel(int delta);
     void handle_char(wchar_t ch);
     void handle_keydown(unsigned int vk);
+    void set_search_focused(bool focused) noexcept;
     std::vector<int> build_filtered_indices(const std::vector<WardrobeUiItem>& items) const;
     void position_window();
     void step_slot_item(int delta);
@@ -139,6 +145,7 @@ private:
             BtnHide,
             BtnResetSlot,
             BtnResetAll,
+            BtnPreviewsOnly,
             ScrollUp,
             ScrollDown,
             ScrollTrack,
@@ -179,6 +186,7 @@ private:
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> visible_{false};
+    std::atomic<bool> search_focused_atomic_{false};
     std::atomic<bool> snapshot_dirty_{false};
     std::atomic<int> active_tab_{static_cast<int>(HubTab::Companion)};
     std::atomic<int> capture_hotkey_slot_{-1};
@@ -193,6 +201,7 @@ private:
     int settings_scroll_ = 0;
     std::string search_query_;
     bool search_focused_ = false;
+    bool previews_only_ = false;
     bool dragging_scroll_ = false;
     int scroll_track_top_ = 0;
     int scroll_track_bot_ = 0;

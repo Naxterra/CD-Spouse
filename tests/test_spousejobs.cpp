@@ -985,6 +985,50 @@ TEST_CASE(open_spouse_shop_hotkey_parses_serializes_and_assigns_in_hub_slot) {
     REQUIRE(cfg.hotkey_open_shop == 0u);
 }
 
+TEST_CASE(wardrobe_icon_resolver_matches_cd_prefix_index_variant_and_mannequin_keys) {
+    nax::sj::WardrobeIconArchive arch;
+    const nax::sj::PamtIconEntry dummy{0u, 128u, 0u};
+    arch.index_icon_entry("itemicon_abyssreward_geass_helm", dummy);
+    arch.index_icon_entry("itemicon_prefab_cd_phw_00_hel_0005", dummy);
+    arch.index_icon_entry("itemicon_prefab_cd_phw_00_hel_0029_index05", dummy);
+    arch.index_icon_entry("itemicon_prefab_cd_m0001_00_de_phw_ub_21001", dummy);
+    arch.index_icon_entry("cd_itemicon_barbershop_cd_phw_00_hair_00_0504", dummy);
+    arch.index_icon_entry("itemicon_prefab_cd_phw_00_cloak_00_0145_s", dummy);
+    arch.index_icon_entry("cd_itemicon_barbershop_cd_phw_00_head_makeup_cheek_0001", dummy);
+    arch.index_icon_entry("itemicon_prefab_cd_phm_00_hel_0099", dummy);
+
+    std::string key;
+    bool exact = false;
+
+    // PartPrefab missing cd_ prefix still matches itemicon_prefab_cd_* exactly.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_hel_0005", nax::sj::WardrobeSlot::Helm, key, exact));
+    REQUIRE(exact && key == "itemicon_prefab_cd_phw_00_hel_0005");
+
+    // Indexed variant icon (_index05) matches base PartPrefab.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_hel_0029", nax::sj::WardrobeSlot::Helm, key, exact));
+    REQUIRE(exact && key == "itemicon_prefab_cd_phw_00_hel_0029_index05");
+
+    // Mannequin upper-body icon (cd_m0001_00_de_phw_ub_21001) matches wearable phw upper-body PartPrefab.
+    REQUIRE(arch.resolve_icon_for_part("cd_phw_00_ub_21001", nax::sj::WardrobeSlot::UpperBody, key, exact));
+    REQUIRE(exact && key == "itemicon_prefab_cd_m0001_00_de_phw_ub_21001");
+
+    // Barbershop hair icon without trailing _01 variant matches phw_00_hair_00_0504_01.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_hair_00_0504_01", nax::sj::WardrobeSlot::Hair, key, exact));
+    REQUIRE(exact && key == "cd_itemicon_barbershop_cd_phw_00_hair_00_0504");
+
+    // Single-letter variant cloak icon (_s) matches base cloak PartPrefab.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_cloak_00_0145", nax::sj::WardrobeSlot::Cloak, key, exact));
+    REQUIRE(exact && key == "itemicon_prefab_cd_phw_00_cloak_00_0145_s");
+
+    // Strict same-rig isolation: female phw helmet #99 must never match male phm helmet #99, and falls back to category icon.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_hel_0099", nax::sj::WardrobeSlot::Helm, key, exact));
+    REQUIRE(!exact && key == "itemicon_abyssreward_geass_helm");
+
+    // Makeup icon must never match a helmet ID.
+    REQUIRE(arch.resolve_icon_for_part("phw_00_hel_0001", nax::sj::WardrobeSlot::Helm, key, exact));
+    REQUIRE(!exact && key == "itemicon_abyssreward_geass_helm");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

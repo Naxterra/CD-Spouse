@@ -165,11 +165,15 @@ struct ImmortalOpenShopSlot {
     char root_buf[128]{};
     char child_buf[128]{};
     char actor_buf[32]{};
+    char key_buf[32]{};
+    char val_buf[32]{};
     NativePaStringNode root_node{};
     NativePaStringNode child_node{};
     NativePaStringNode actor_node{};
+    NativePaStringNode key_node{};
+    NativePaStringNode val_node{};
 };
-constexpr size_t kImmortalOpenShopRingSize = 8u;
+constexpr size_t kImmortalOpenShopRingSize = 16u;
 static ImmortalOpenShopSlot g_open_shop_ring[kImmortalOpenShopRingSize]{};
 static uint32_t g_open_shop_ring_cursor = 0u;
 
@@ -441,15 +445,16 @@ bool seh_read_store_receiver_root_name(const uint8_t* receiver, char* out_buf, s
     }
 }
 
-bool seh_discover_buy_store_ui_target(
+bool seh_discover_ui_target_by_vt498(
     const ResolvedSpouseSymbols& syms,
+    uintptr_t target_vt498,
     char* out_root_buf,
     size_t out_root_cap,
     char* out_child_buf,
     size_t out_child_cap,
     uint32_t& out_handler_count,
     uint32_t& out_store_receivers) noexcept {
-    if (!out_root_buf || out_root_cap < 2u || !out_child_buf || out_child_cap < 2u) return false;
+    if (!out_root_buf || out_root_cap < 2u || !out_child_buf || out_child_cap < 2u || target_vt498 == 0) return false;
     out_root_buf[0] = '\0';
     out_child_buf[0] = '\0';
     out_handler_count = 0;
@@ -494,7 +499,7 @@ bool seh_discover_buy_store_ui_target(
                     if (!child_panel) continue;
                     const auto* vt = *reinterpret_cast<const uintptr_t* const*>(child_panel);
                     if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
-                    if (vt[0x498 / 8] == syms.fn_npc_buy_store_on_open) {
+                    if (vt[0x498 / 8] == target_vt498) {
                         if (seh_read_store_receiver_root_name(receiver, out_root_buf, out_root_cap) &&
                             seh_read_pa_or_cstr(entry + 0x08, out_child_buf, out_child_cap)) {
                             return true;
@@ -514,8 +519,7 @@ bool seh_discover_buy_store_ui_target(
 struct BuyStorePanelAudit {
     uint32_t actor_key = 0;
     uint16_t char_idx = kInvalidIndex16;
-    bool has_w298 = false;
-    bool has_w2a0 = false;
+    uint8_t socket_mode = 0xFFu;
     uint8_t panel_vis = 0;
     uint8_t panel_hid = 0;
     uint8_t root_active = 0;
@@ -524,10 +528,12 @@ struct BuyStorePanelAudit {
     bool view_open = false;
 };
 
-bool seh_read_buy_store_panel_audit(
+bool seh_read_service_panel_audit(
     const ResolvedSpouseSymbols& syms,
+    uintptr_t target_vt498,
     BuyStorePanelAudit& out_audit) noexcept {
     out_audit = {};
+    if (target_vt498 == 0) return false;
     void* channel = nullptr;
     if (!seh_read_ui_store_channel(syms, channel) || !channel) {
         return false;
@@ -566,11 +572,17 @@ bool seh_read_buy_store_panel_audit(
                     if (!child_panel) continue;
                     const auto* vt = *reinterpret_cast<const uintptr_t* const*>(child_panel);
                     if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
-                    if (vt[0x498 / 8] == syms.fn_npc_buy_store_on_open) {
-                        out_audit.actor_key = *reinterpret_cast<const uint32_t*>(child_panel + 0x2F0u);
-                        out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x2F4u);
-                        out_audit.has_w298 = (*reinterpret_cast<const void* const*>(child_panel + 0x298u) != nullptr);
-                        out_audit.has_w2a0 = (*reinterpret_cast<const void* const*>(child_panel + 0x2A0u) != nullptr);
+                    if (vt[0x498 / 8] == target_vt498) {
+                        if (target_vt498 == syms.fn_npc_buy_store_on_open) {
+                            out_audit.actor_key = *reinterpret_cast<const uint32_t*>(child_panel + 0x2F0u);
+                            out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x2F4u);
+                        } else if (target_vt498 == syms.fn_npc_sell_store_on_open) {
+                            out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x1C8u);
+                            out_audit.actor_key = *reinterpret_cast<const uint32_t*>(child_panel + 0x1CCu);
+                        } else if (target_vt498 == syms.fn_item_socket_on_open) {
+                            out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x418u);
+                            out_audit.socket_mode = *(child_panel + 0x270u);
+                        }
                         out_audit.panel_vis = *(child_panel + 0xB9u);
                         out_audit.panel_hid = *(child_panel + 0xBDu);
                         out_audit.root_active = *(receiver + 0x130u);
@@ -598,12 +610,13 @@ bool seh_read_buy_store_panel_audit(
     }
 }
 
-bool seh_dispatch_open_store_ui(
+bool seh_dispatch_open_service_ui(
     const ResolvedSpouseSymbols& syms,
     uint32_t self_actor_key,
     uint32_t spouse_actor_key,
     const std::string& root_view_name,
-    const std::string& child_control_name) noexcept {
+    const std::string& child_control_name,
+    const char* socket_type_cstr) noexcept {
     void* channel = nullptr;
     if (!seh_read_ui_store_channel(syms, channel) || !channel || syms.fn_ui_open_event_notify == 0) {
         return false;
@@ -630,15 +643,40 @@ bool seh_dispatch_open_store_ui(
     actor_param.data = &actor_val;
     actor_param.count = 1u;
     actor_param.capacity = 1u;
-    // Step 1: op_code = 9 invokes UIGamePlayControlRootNpcBuyStore2::setTargetActor (vt[+0x498] = 0x00F47FC0),
-    // which populates the store inventory for the spouse's store_idx and binds target_actor_key.
+    // Step 1: op_code = 9 invokes vt[+0x498] (NpcBuyStore2 / NpcSellStore / ItemSocket::setTargetActor),
+    // binding the married spouse actor_key and char_idx.
     NativeOpenUIArgs bind_args{};
     bind_args.op_code = 9u;
     bind_args.data = &actor_param;
     bind_args.count = 1u;
     bind_args.capacity = 1u;
-    // Step 2: op_code = 16 (0x10) invokes UIGamePlayControlRoot::show (vt[+0x20] = 0x010C1DD0) on the same
-    // UI thread queue immediately after bind_args, making NpcStoreBuyView visible on screen.
+
+    // Optional Step 2 (Witch Workshop / ItemSocket): op_code = 0x13 with param_type = 0x0A
+    // ("SocketType" = "Add" | "Equip" | "Unequip") invokes ItemSocket::vt[+0x490] to select mode and rebuild tabs.
+    NativeOpenUIValue sock_vals[2]{};
+    NativeOpenUIParam sock_param{};
+    NativeOpenUIArgs sock_args{};
+    const bool send_socket_mode = (socket_type_cstr != nullptr && socket_type_cstr[0] != '\0');
+    if (send_socket_mode) {
+        std::snprintf(slot.key_buf, sizeof(slot.key_buf), "%s", "SocketType");
+        std::snprintf(slot.val_buf, sizeof(slot.val_buf), "%s", socket_type_cstr);
+        slot.key_node = NativePaStringNode{slot.key_buf, 0u, -1, 0};
+        slot.val_node = NativePaStringNode{slot.val_buf, 0u, -1, 0};
+        sock_vals[0].val_type = 3u;
+        sock_vals[0].str = NativePaString{&slot.key_node};
+        sock_vals[1].val_type = 5u;
+        sock_vals[1].str = NativePaString{&slot.val_node};
+        sock_param.param_type = 0x0Au;
+        sock_param.data = sock_vals;
+        sock_param.count = 2u;
+        sock_param.capacity = 2u;
+        sock_args.op_code = 0x13u;
+        sock_args.data = &sock_param;
+        sock_args.count = 1u;
+        sock_args.capacity = 1u;
+    }
+
+    // Step 3: op_code = 16 (0x10) invokes UIGamePlayControlRoot::show (vt[+0x20]) on the UI thread queue.
     NativeOpenUIArgs show_args{};
     show_args.op_code = 16u;
     show_args.data = nullptr;
@@ -649,6 +687,9 @@ bool seh_dispatch_open_store_ui(
     __try {
         auto notify = reinterpret_cast<FnUiOpenEventNotify>(syms.fn_ui_open_event_notify);
         notify(channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &bind_args);
+        if (send_socket_mode) {
+            notify(channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &sock_args);
+        }
         notify(channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &show_args);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3744,6 +3785,16 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             hit)) {
         syms_.fn_npc_buy_store_on_open = code_va + hit;
     }
+    if (find_unique_pat("npc_sell_store_on_open",
+            "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 50 48 8B D9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84",
+            hit)) {
+        syms_.fn_npc_sell_store_on_open = code_va + hit;
+    }
+    if (find_unique_pat("item_socket_on_open",
+            "48 89 5C 24 08 57 48 83 EC 50 48 8B F9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84 ?? ?? ?? ?? 48 8B 1A 48 8B 43 08 48 8B 50 68 48 8B 42 20 0F B7 50 30 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 43 08 8B 58 60 48 8B 40 68 48 8B 48 20 0F B7 41 30 66 89 87 18 04 00 00",
+            hit)) {
+        syms_.fn_item_socket_on_open = code_va + hit;
+    }
     if (find_unique_pat("ui_mode_set_and_holder",
             "48 8B 85 87 00 00 00 0F B6 10 80 FA 12 73 13 41 B0 01 48 8B 0D ?? ?? ?? ?? 48 8B 49 20 E8 ?? ?? ?? ??",
             hit) && hit + 0x22 <= code_sec.size) {
@@ -3787,7 +3838,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     }
 
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -3799,6 +3850,8 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_ride_together() ? 1 : 0,
         syms_.can_customize_spouse_wardrobe() ? 1 : 0,
         syms_.can_open_spouse_shop() ? 1 : 0,
+        syms_.can_open_spouse_sell_shop() ? 1 : 0,
+        syms_.can_open_witch_workshop() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -3832,9 +3885,14 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
     wardrobe_overlay_.set_visible(false);
     exit_spouse_shop_session(false);
-    store_ui_target_discovered_ = false;
-    store_ui_root_name_.clear();
-    store_ui_child_name_.clear();
+    for (auto& t : service_ui_targets_) {
+        t.discovered = false;
+        t.root_name.clear();
+        t.child_name.clear();
+    }
+    active_service_vt498_ = 0;
+    active_service_root_name_.clear();
+    active_service_child_name_.clear();
     spouse_shop_self_actor_key_ = 0;
     wardrobe_auto_applied_actor_key_ = 0;
     wardrobe_reconcile_all_slots_ = false;
@@ -6496,13 +6554,86 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
 }
 
 bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    return request_open_spouse_service(SpouseServiceKind::BuyShop, cfg, now_ms);
+}
+
+bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const SpouseJobsConfig& cfg, uint64_t now_ms) {
     if (!cfg.enabled) {
         return false;
     }
-    if (!syms_.can_open_spouse_shop()) {
-        nax::Logger::instance().warn("OpenSpouseShop unavailable: native Store UI symbols did not resolve.");
-        return false;
+
+    const bool is_socket_service =
+        (kind == SpouseServiceKind::SocketAdd ||
+         kind == SpouseServiceKind::SocketEquip ||
+         kind == SpouseServiceKind::SocketUnequip);
+    const char* service_tag = "OpenSpouseShop";
+    const char* socket_type_cstr = nullptr;
+    size_t target_slot = 0u;
+    uintptr_t target_vt498 = syms_.fn_npc_buy_store_on_open;
+    const char* fallback_root = "NpcStoreBuyView";
+    const char* fallback_child = "UIGamePlayControlRootNpcBuyStore2";
+
+    switch (kind) {
+        case SpouseServiceKind::BuyShop:
+            service_tag = "OpenSpouseShop";
+            target_slot = 0u;
+            target_vt498 = syms_.fn_npc_buy_store_on_open;
+            fallback_root = "NpcStoreBuyView";
+            fallback_child = "UIGamePlayControlRootNpcBuyStore2";
+            if (!syms_.can_open_spouse_shop()) {
+                nax::Logger::instance().warn("OpenSpouseShop unavailable: native Store UI symbols did not resolve.");
+                return false;
+            }
+            break;
+        case SpouseServiceKind::SellShop:
+            service_tag = "OpenSpouseSellShop";
+            target_slot = 1u;
+            target_vt498 = syms_.fn_npc_sell_store_on_open;
+            fallback_root = "NpcStoreSellView";
+            fallback_child = "UIGamePlayControlRootNpcSellStore";
+            if (!syms_.can_open_spouse_sell_shop()) {
+                nax::Logger::instance().warn("OpenSpouseSellShop unavailable: native Sell Store UI symbol did not resolve.");
+                return false;
+            }
+            break;
+        case SpouseServiceKind::SocketAdd:
+            service_tag = "OpenWitchWorkshop(AddSocket)";
+            socket_type_cstr = "Add";
+            target_slot = 2u;
+            target_vt498 = syms_.fn_item_socket_on_open;
+            fallback_root = "ItemSocketView";
+            fallback_child = "ItemSocketPanel";
+            if (!syms_.can_open_witch_workshop()) {
+                nax::Logger::instance().warn("OpenWitchWorkshop unavailable: native ItemSocket UI symbol did not resolve.");
+                return false;
+            }
+            break;
+        case SpouseServiceKind::SocketEquip:
+            service_tag = "OpenWitchWorkshop(Embed)";
+            socket_type_cstr = "Equip";
+            target_slot = 2u;
+            target_vt498 = syms_.fn_item_socket_on_open;
+            fallback_root = "ItemSocketView";
+            fallback_child = "ItemSocketPanel";
+            if (!syms_.can_open_witch_workshop()) {
+                nax::Logger::instance().warn("OpenWitchWorkshop unavailable: native ItemSocket UI symbol did not resolve.");
+                return false;
+            }
+            break;
+        case SpouseServiceKind::SocketUnequip:
+            service_tag = "OpenWitchWorkshop(Extract)";
+            socket_type_cstr = "Unequip";
+            target_slot = 2u;
+            target_vt498 = syms_.fn_item_socket_on_open;
+            fallback_root = "ItemSocketView";
+            fallback_child = "ItemSocketPanel";
+            if (!syms_.can_open_witch_workshop()) {
+                nax::Logger::instance().warn("OpenWitchWorkshop unavailable: native ItemSocket UI symbol did not resolve.");
+                return false;
+            }
+            break;
     }
+
     if (last_open_shop_ms_ != 0 && now_ms >= last_open_shop_ms_ && (now_ms - last_open_shop_ms_) < 750u) {
         return false;
     }
@@ -6519,6 +6650,7 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
 
     LiveNpcProbe best_spouse{};
     uint16_t best_store_idx = kInvalidIndex16;
+    bool best_is_witch = false;
     std::string best_name;
     double best_dist_sq = 1e30;
     bool best_same_sector = false;
@@ -6544,10 +6676,12 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
         }
 
         uint16_t store_idx = kInvalidIndex16;
+        bool is_witch = false;
         std::string nm = "<spouse>";
         const auto cit = catalog_by_char_idx_.find(npc.char_idx);
         if (cit != catalog_by_char_idx_.end()) {
             store_idx = catalog_[cit->second].store_idx;
+            is_witch = catalog_[cit->second].is_witch_store;
             nm = catalog_[cit->second].char_name;
         }
         if (store_idx == kInvalidIndex16 && has_char_view && has_npc_view && npc.char_idx < char_view.count) {
@@ -6586,6 +6720,7 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
             (store_idx != kInvalidIndex16 && dist_sq < best_dist_sq)) {
             best_spouse = npc;
             best_store_idx = store_idx;
+            best_is_witch = is_witch;
             best_name = std::move(nm);
             best_dist_sq = dist_sq;
             best_same_sector = same_sector;
@@ -6593,58 +6728,73 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
     }
 
     if (best_spouse.actor == nullptr) {
-        nax::Logger::instance().info("OpenSpouseShop: no spawned married spouse nearby (summon her first).");
+        nax::Logger::instance().info("%s: no spawned married spouse nearby (summon her first).", service_tag);
         return false;
     }
-    if (best_store_idx == kInvalidIndex16) {
+    if (is_socket_service && !best_is_witch) {
         nax::Logger::instance().info(
-            "OpenSpouseShop: married spouse '%s' (charIdx=%u actor=0x%X) has no NpcInfo store inventory.",
-            best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
+            "%s: married spouse '%s' (charIdx=%u actor=0x%X) is not a Witch Workshop NPC.",
+            service_tag, best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
+        return false;
+    }
+    if (!is_socket_service && best_store_idx == kInvalidIndex16) {
+        nax::Logger::instance().info(
+            "%s: married spouse '%s' (charIdx=%u actor=0x%X) has no NpcInfo store inventory.",
+            service_tag, best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
         return false;
     }
     if (has_self_pos && best_same_sector && best_dist_sq > (25.0 * 25.0)) {
         nax::Logger::instance().info(
-            "OpenSpouseShop: married spouse '%s' is %.1fm away; move closer or use Summon to Me first so server purchases succeed.",
-            best_name.c_str(), std::sqrt(best_dist_sq));
+            "%s: married spouse '%s' is %.1fm away; move closer or use Summon to Me first so server actions succeed.",
+            service_tag, best_name.c_str(), std::sqrt(best_dist_sq));
         return false;
     }
 
-    if (!store_ui_target_discovered_) {
+    auto& cached = service_ui_targets_[target_slot];
+    if (!cached.discovered) {
         char rbuf[128]{};
         char cbuf[128]{};
         uint32_t hcount = 0;
         uint32_t srecv = 0;
-        if (seh_discover_buy_store_ui_target(syms_, rbuf, sizeof(rbuf), cbuf, sizeof(cbuf), hcount, srecv)) {
-            store_ui_root_name_ = rbuf;
-            store_ui_child_name_ = cbuf;
-            store_ui_target_discovered_ = true;
+        if (seh_discover_ui_target_by_vt498(syms_, target_vt498, rbuf, sizeof(rbuf), cbuf, sizeof(cbuf), hcount, srecv)) {
+            cached.root_name = rbuf;
+            cached.child_name = cbuf;
+            cached.discovered = true;
             nax::Logger::instance().info(
-                "OpenSpouseShop: discovered native store UI target root='%s' child='%s' (handlers=%u storeReceivers=%u).",
-                store_ui_root_name_.c_str(), store_ui_child_name_.c_str(), hcount, srecv);
+                "%s: discovered native UI target root='%s' child='%s' (handlers=%u storeReceivers=%u).",
+                service_tag, cached.root_name.c_str(), cached.child_name.c_str(), hcount, srecv);
         } else {
-            store_ui_root_name_ = "NpcStoreBuyView";
-            store_ui_child_name_ = "UIGamePlayControlRootNpcBuyStore2";
+            cached.root_name = fallback_root;
+            cached.child_name = fallback_child;
             nax::Logger::instance().warn(
-                "OpenSpouseShop: dynamic store UI target scan returned no match (handlers=%u storeReceivers=%u); trying fallback root='%s' child='%s'.",
-                hcount, srecv, store_ui_root_name_.c_str(), store_ui_child_name_.c_str());
+                "%s: dynamic UI target scan returned no match (handlers=%u storeReceivers=%u); trying fallback root='%s' child='%s'.",
+                service_tag, hcount, srecv, cached.root_name.c_str(), cached.child_name.c_str());
         }
+    }
+
+    if (spouse_shop_session_active_) {
+        exit_spouse_shop_session(true);
     }
 
     hide_wardrobe_overlay();
     last_open_shop_mode_ok_ = seh_set_ui_mode(syms_, 5u /*Store*/, true);
-    last_open_shop_view_ok_ = seh_dispatch_open_ui_from_item(syms_, store_ui_root_name_, 5u /*Store*/);
-    if (!seh_dispatch_open_store_ui(
-            syms_, ps.self_actor_key, best_spouse.actor_key, store_ui_root_name_, store_ui_child_name_)) {
+    last_open_shop_view_ok_ = seh_dispatch_open_ui_from_item(syms_, cached.root_name, 5u /*Store*/);
+    if (!seh_dispatch_open_service_ui(
+            syms_, ps.self_actor_key, best_spouse.actor_key, cached.root_name, cached.child_name, socket_type_cstr)) {
         if (last_open_shop_mode_ok_) {
             seh_set_ui_mode(syms_, 5u /*Store*/, false);
         }
         nax::Logger::instance().warn(
-            "OpenSpouseShop: native UIRequestOpenUIEvent::notify dispatch failed for '%s' (actor=0x%X).",
-            best_name.c_str(), best_spouse.actor_key);
+            "%s: native UIRequestOpenUIEvent::notify dispatch failed for '%s' (actor=0x%X).",
+            service_tag, best_name.c_str(), best_spouse.actor_key);
         return false;
     }
 
     last_open_shop_ms_ = now_ms;
+    active_service_kind_ = kind;
+    active_service_vt498_ = target_vt498;
+    active_service_root_name_ = cached.root_name;
+    active_service_child_name_ = cached.child_name;
     spouse_shop_session_active_ = true;
     spouse_shop_seen_open_ = false;
     spouse_shop_opened_ms_ = now_ms;
@@ -6654,9 +6804,11 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
     pending_open_shop_audit_ = true;
     pending_open_shop_audit_after_ms_ = now_ms + 300u;
     nax::Logger::instance().info(
-        "OpenSpouseShop: dispatched setUIMode(Store,ok=%d)+openUIFromItem(ok=%d)+bind(op=9)+show(op=16) for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
+        "%s: dispatched setUIMode(Store,ok=%d)+openUIFromItem(ok=%d)+bind(op=9)%s+show(op=16) for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
+        service_tag,
         last_open_shop_mode_ok_ ? 1 : 0,
         last_open_shop_view_ok_ ? 1 : 0,
+        socket_type_cstr ? "+socketMode(op=0x13)" : "",
         best_name.c_str(),
         best_spouse.actor_key,
         static_cast<unsigned>(best_spouse.char_idx),
@@ -6671,11 +6823,11 @@ void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view) noexcept 
     spouse_shop_session_active_ = false;
     spouse_shop_seen_open_ = false;
     spouse_shop_esc_pressed_ms_ = 0;
-    if (force_close_view && !store_ui_root_name_.empty()) {
-        if (!store_ui_child_name_.empty() && spouse_shop_self_actor_key_ != 0) {
-            seh_dispatch_hide_store_ui(syms_, spouse_shop_self_actor_key_, store_ui_root_name_, store_ui_child_name_);
+    if (force_close_view && !active_service_root_name_.empty()) {
+        if (!active_service_child_name_.empty() && spouse_shop_self_actor_key_ != 0) {
+            seh_dispatch_hide_store_ui(syms_, spouse_shop_self_actor_key_, active_service_root_name_, active_service_child_name_);
         }
-        seh_dispatch_activate_ui_view(syms_, store_ui_root_name_, false, kInvalidIndex16);
+        seh_dispatch_activate_ui_view(syms_, active_service_root_name_, false, kInvalidIndex16);
     }
     seh_set_ui_mode(syms_, 5u /*Store*/, false);
 }
@@ -6683,12 +6835,13 @@ void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view) noexcept 
 void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
     if (spouse_shop_session_active_) {
         BuyStorePanelAudit audit{};
-        const bool have_audit = seh_read_buy_store_panel_audit(syms_, audit);
+        const bool have_audit = seh_read_service_panel_audit(syms_, active_service_vt498_, audit);
         if (have_audit) {
             if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {
                 pending_open_shop_audit_ = false;
                 nax::Logger::instance().info(
-                    "OpenSpouseShop audit: modeOk=%d openItemOk=%d viewOpen=%d rootActive=%u rootMode=%u vflags=0x%04X boundActor=0x%X boundCharIdx=%u w298=%d w2A0=%d panelVis=%u panelHid=%u.",
+                    "OpenSpouseService audit (root='%s'): modeOk=%d openItemOk=%d viewOpen=%d rootActive=%u rootMode=%u vflags=0x%04X boundActor=0x%X boundCharIdx=%u sockMode=%u panelVis=%u panelHid=%u.",
+                    active_service_root_name_.c_str(),
                     last_open_shop_mode_ok_ ? 1 : 0,
                     last_open_shop_view_ok_ ? 1 : 0,
                     audit.view_open ? 1 : 0,
@@ -6697,8 +6850,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     static_cast<unsigned>(audit.view_flags_27c),
                     audit.actor_key,
                     static_cast<unsigned>(audit.char_idx),
-                    audit.has_w298 ? 1 : 0,
-                    audit.has_w2a0 ? 1 : 0,
+                    static_cast<unsigned>(audit.socket_mode),
                     static_cast<unsigned>(audit.panel_vis),
                     static_cast<unsigned>(audit.panel_hid));
             }
@@ -6707,7 +6859,8 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 spouse_shop_seen_open_ = true;
             } else if (spouse_shop_seen_open_) {
                 exit_spouse_shop_session(false);
-                nax::Logger::instance().info("OpenSpouseShop: native store view closed; exited Store UIMode cleanly.");
+                nax::Logger::instance().info("OpenSpouseService: native view '%s' closed; exited Store UIMode cleanly.",
+                    active_service_root_name_.c_str());
             }
         }
         if (spouse_shop_session_active_) {
@@ -6720,11 +6873,13 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             if (spouse_shop_esc_pressed_ms_ != 0 && now_ms >= spouse_shop_esc_pressed_ms_ &&
                 (now_ms - spouse_shop_esc_pressed_ms_) >= 150u) {
                 exit_spouse_shop_session(true);
-                nax::Logger::instance().info("OpenSpouseShop: closed native store view on ESC and exited Store UIMode.");
+                nax::Logger::instance().info("OpenSpouseService: closed native view '%s' on ESC and exited Store UIMode.",
+                    active_service_root_name_.c_str());
             } else if (!spouse_shop_seen_open_ && now_ms >= spouse_shop_opened_ms_ &&
                        (now_ms - spouse_shop_opened_ms_) >= 2500u) {
                 exit_spouse_shop_session(false);
-                nax::Logger::instance().warn("OpenSpouseShop: store view did not report open within 2.5s; exited Store UIMode safely.");
+                nax::Logger::instance().warn("OpenSpouseService: view '%s' did not report open within 2.5s; exited Store UIMode safely.",
+                    active_service_root_name_.c_str());
             }
         }
     } else if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {

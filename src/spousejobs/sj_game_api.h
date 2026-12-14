@@ -94,7 +94,7 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_check_marital_state = 0;
     uintptr_t vt_has_living_together = 0;
 
-    // Optional v1.9.5+ Native Store UI opening symbols (UIMode + OpenUIFromItem +0xA60 + ActivateView +0xA58 + StageChartUIControl +0xA48, zero code patches).
+    // Optional v1.9.5+ Native Store & Witch Workshop UI opening symbols (UIMode + OpenUIFromItem +0xA60 + ActivateView +0xA58 + StageChartUIControl +0xA48, zero code patches).
     void** g_ui_mgr = nullptr;
     void** g_ui_mode_holder = nullptr;
     uintptr_t fn_set_ui_mode = 0;
@@ -103,6 +103,8 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_ui_open_event_notify = 0;
     uintptr_t fn_store_open_thunk = 0;
     uintptr_t fn_npc_buy_store_on_open = 0;
+    uintptr_t fn_npc_sell_store_on_open = 0;
+    uintptr_t fn_item_socket_on_open = 0;
     uintptr_t fn_is_ui_view_open = 0;
 
     // Optional v1.9.3 LoadingManager state layout (verified +0x254, terminal=25 in v2.07.01).
@@ -209,6 +211,22 @@ struct ResolvedSpouseSymbols {
                fn_actor_read_lock != 0 &&
                fn_get_living_together_entry != 0;
     }
+
+    bool can_open_spouse_sell_shop() const noexcept {
+        return can_open_spouse_shop() && fn_npc_sell_store_on_open != 0;
+    }
+
+    bool can_open_witch_workshop() const noexcept {
+        return can_open_spouse_shop() && fn_item_socket_on_open != 0;
+    }
+};
+
+enum class SpouseServiceKind : uint8_t {
+    BuyShop = 0,
+    SellShop = 1,
+    SocketAdd = 2,
+    SocketEquip = 3,
+    SocketUnequip = 4,
 };
 
 struct PatchedVehicleSeatEntry {
@@ -308,8 +326,9 @@ public:
     bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_toggle_spouse_ride(uint64_t now_ms);
 
-    // v1.9.5: Opens Crimson Desert's native Workshop / Store UI directly for the nearby married Witch or Merchant spouse.
+    // v1.9.5+: Opens Crimson Desert's native Store (Buy / Sell) or Witch Workshop (Abyss Gear Socket Add / Embed / Extract) UI directly.
     bool request_open_spouse_shop(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    bool request_open_spouse_service(SpouseServiceKind kind, const SpouseJobsConfig& cfg, uint64_t now_ms);
 
     // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
     void init_wardrobe(const std::wstring& outfits_ini_path);
@@ -318,6 +337,7 @@ public:
     void toggle_wardrobe_overlay(const SpouseJobsConfig& cfg);
     void hide_wardrobe_overlay() noexcept;
     bool is_wardrobe_overlay_visible() const noexcept { return wardrobe_overlay_.is_visible(); }
+    bool is_wardrobe_search_focused() const noexcept { return wardrobe_overlay_.is_search_focused(); }
     int hub_capture_hotkey_slot() const noexcept { return wardrobe_overlay_.capture_hotkey_slot(); }
     void finish_hub_hotkey_capture() noexcept { wardrobe_overlay_.finish_hotkey_capture(); }
     void set_hub_live_capture_mods(uint32_t mods) noexcept { wardrobe_overlay_.set_live_capture_mods(mods); }
@@ -442,9 +462,16 @@ private:
     bool pending_open_shop_audit_ = false;
     uint64_t pending_open_shop_audit_after_ms_ = 0;
     bool spouse_following_ = false;
-    bool store_ui_target_discovered_ = false;
-    std::string store_ui_root_name_;
-    std::string store_ui_child_name_;
+    struct NativeServiceUiTarget {
+        bool discovered = false;
+        std::string root_name;
+        std::string child_name;
+    };
+    NativeServiceUiTarget service_ui_targets_[3]{}; // 0=BuyStore, 1=SellStore, 2=ItemSocket
+    SpouseServiceKind active_service_kind_ = SpouseServiceKind::BuyShop;
+    uintptr_t active_service_vt498_ = 0;
+    std::string active_service_root_name_;
+    std::string active_service_child_name_;
     bool spouse_shop_session_active_ = false;
     bool spouse_shop_seen_open_ = false;
     uint64_t spouse_shop_opened_ms_ = 0;

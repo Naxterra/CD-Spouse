@@ -174,6 +174,153 @@ const char* default_category_icon_for_slot(WardrobeSlot slot) noexcept {
     return "itemicon_abyssreward_animal_consensus_fabric_armor";
 }
 
+bool is_all_digits_ascii(std::string_view sv) noexcept {
+    if (sv.empty()) return false;
+    for (unsigned char c : sv) {
+        if (!std::isdigit(c)) return false;
+    }
+    return true;
+}
+
+std::string strip_leading_zeros_ascii(std::string_view sv) {
+    size_t i = 0;
+    while (i + 1u < sv.size() && sv[i] == '0') ++i;
+    return std::string(sv.substr(i));
+}
+
+std::vector<std::string> split_underscores(std::string_view sv) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < sv.size()) {
+        const size_t us = sv.find('_', pos);
+        if (us == std::string_view::npos) {
+            out.emplace_back(sv.substr(pos));
+            break;
+        }
+        if (us > pos) {
+            out.emplace_back(sv.substr(pos, us - pos));
+        }
+        pos = us + 1u;
+    }
+    return out;
+}
+
+// Normalizes either an icon key ("itemicon_prefab_cd_phw_00_hel_0029_index05") or a PartPrefab name
+// ("phw_00_hel_0029") to a canonical lowercase stem without icon/cd/index/variant noise.
+std::string normalize_prefab_stem(std::string_view raw, bool& out_had_index_or_variant) {
+    out_had_index_or_variant = false;
+    std::string s = to_lower_ascii(raw);
+    for (const std::string_view pfx : {"itemicon_prefab_", "cd_itemicon_barbershop_", "cd_itemicon_prefab_"}) {
+        if (s.size() > pfx.size() && s.compare(0, pfx.size(), pfx) == 0) {
+            s.erase(0, pfx.size());
+            break;
+        }
+    }
+    if (s.size() > 3u && s.compare(0, 3, "cd_") == 0) {
+        s.erase(0, 3u);
+    }
+
+    auto toks = split_underscores(s);
+    while (!toks.empty()) {
+        const std::string& back = toks.back();
+        if (back.size() >= 6u && back.compare(0, 5, "index") == 0 && is_all_digits_ascii(std::string_view(back).substr(5))) {
+            toks.pop_back();
+            out_had_index_or_variant = true;
+            continue;
+        }
+        if (back.size() == 1u && std::isalpha(static_cast<unsigned char>(back[0]))) {
+            toks.pop_back();
+            out_had_index_or_variant = true;
+            continue;
+        }
+        break;
+    }
+    std::string out;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (i > 0) out.push_back('_');
+        out += toks[i];
+    }
+    return out;
+}
+
+std::string strip_trailing_2digit_variant(std::string_view norm_stem) {
+    auto toks = split_underscores(norm_stem);
+    if (toks.size() >= 3u) {
+        const std::string& last = toks.back();
+        const std::string& prev = toks[toks.size() - 2u];
+        if (last.size() == 2u && is_all_digits_ascii(last) && prev.size() >= 3u && is_all_digits_ascii(prev)) {
+            toks.pop_back();
+            std::string out;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                if (i > 0) out.push_back('_');
+                out += toks[i];
+            }
+            return out;
+        }
+    }
+    return {};
+}
+
+// Builds a strict same-rig key "<rig>|<slot>|<primary_id>" (e.g. "phw|ub|21001", "phw|hel|29", "phw|hair|504")
+// so mannequin-prefixed upper-body icons (cd_m0001_00_de_phw_ub_21001) and barbershop hair icons match their
+// exact wearable PartPrefab without ever cross-matching different rigs or slots.
+std::string build_rig_slot_id_key(std::string_view raw) {
+    bool dummy = false;
+    const std::string norm = normalize_prefab_stem(raw, dummy);
+    const auto toks = split_underscores(norm);
+    if (toks.size() < 3u) {
+        return {};
+    }
+    std::string rig;
+    std::string slot_tok;
+    int slot_pos = -1;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const std::string& t = toks[i];
+        if (t == "makeup" || t == "tattoo" || t == "beard" || t == "head" || t == "bag" ||
+            t == "sword" || t == "shield" || t == "bow" || t == "spear" || t == "axe") {
+            if (t != "head" || slot_tok != "hair") {
+                return {};
+            }
+        }
+        if (rig.empty() && (t == "phw" || t == "nhw" || t == "pgw" || t == "phm" || t == "nhm" || t == "pgm")) {
+            rig = t;
+        }
+        if (t == "hair") {
+            slot_tok = "hair";
+            slot_pos = static_cast<int>(i);
+        } else if (slot_tok.empty() &&
+            (t == "ub" || t == "lb" || t == "hand" || t == "foot" || t == "hel" || t == "cloak" ||
+             t == "jacket" || t == "vest" || t == "sho" || t == "belt" || t == "mask" ||
+             t == "earring" || t == "uw" || t == "acc")) {
+            slot_tok = t;
+            slot_pos = static_cast<int>(i);
+        }
+    }
+    if (rig.empty() || slot_tok.empty() || slot_pos < 0) {
+        return {};
+    }
+    std::string primary_id;
+    for (size_t i = static_cast<size_t>(slot_pos) + 1u; i < toks.size(); ++i) {
+        const std::string& t = toks[i];
+        if (is_all_digits_ascii(t)) {
+            if (t == "00" && i + 1u < toks.size()) {
+                continue;
+            }
+            if (t.size() >= 3u) {
+                primary_id = strip_leading_zeros_ascii(t);
+                break;
+            }
+            if (primary_id.empty()) {
+                primary_id = strip_leading_zeros_ascii(t);
+            }
+        }
+    }
+    if (primary_id.empty()) {
+        return {};
+    }
+    return rig + "|" + slot_tok + "|" + primary_id;
+}
+
 } // namespace
 
 bool decode_dds_dxt_to_bgra(
@@ -294,6 +441,8 @@ bool downsample_bgra_premul(
 
 bool WardrobeIconArchive::open_from_game_root(const std::wstring& game_root) {
     entries_.clear();
+    norm_entries_.clear();
+    rig_slot_id_entries_.clear();
     group_dir_.clear();
     if (game_root.empty()) {
         return false;
@@ -409,7 +558,7 @@ bool WardrobeIconArchive::open_from_game_root(const std::wstring& game_root) {
             if (nit == names.end() || nit->second.empty()) {
                 continue;
             }
-            entries_.emplace(to_lower_ascii(nit->second), PamtIconEntry{paz_offset, comp_sz, paz_id});
+            index_icon_entry(nit->second, PamtIconEntry{paz_offset, comp_sz, paz_id});
         }
     }
 
@@ -418,6 +567,42 @@ bool WardrobeIconArchive::open_from_game_root(const std::wstring& game_root) {
         return true;
     }
     return false;
+}
+
+void WardrobeIconArchive::index_icon_entry(std::string_view icon_key, PamtIconEntry entry) {
+    const std::string low = to_lower_ascii(icon_key);
+    if (low.empty()) {
+        return;
+    }
+    entries_.emplace(low, entry);
+
+    const bool is_wearable_icon =
+        (low.compare(0, 16, "itemicon_prefab_") == 0) ||
+        (low.compare(0, 23, "cd_itemicon_barbershop_") == 0) ||
+        (low.compare(0, 19, "cd_itemicon_prefab_") == 0);
+    if (!is_wearable_icon) {
+        return;
+    }
+
+    bool had_suffix = false;
+    const std::string norm = normalize_prefab_stem(low, had_suffix);
+    if (!norm.empty()) {
+        auto it = norm_entries_.find(norm);
+        if (it == norm_entries_.end() || !had_suffix) {
+            norm_entries_[norm] = low;
+        }
+        const std::string base = strip_trailing_2digit_variant(norm);
+        if (!base.empty() && norm_entries_.find(base) == norm_entries_.end()) {
+            norm_entries_[base] = low;
+        }
+    }
+    const std::string rsi = build_rig_slot_id_key(low);
+    if (!rsi.empty()) {
+        auto it = rig_slot_id_entries_.find(rsi);
+        if (it == rig_slot_id_entries_.end() || !had_suffix) {
+            rig_slot_id_entries_[rsi] = low;
+        }
+    }
 }
 
 bool WardrobeIconArchive::resolve_slot_category_icon(WardrobeSlot slot, std::string& out_icon_key) const {
@@ -440,10 +625,18 @@ bool WardrobeIconArchive::resolve_icon_for_part(
         return false;
     }
     const std::string low = to_lower_ascii(part_name);
+    const bool has_cd = (low.size() > 3u && low.compare(0, 3, "cd_") == 0);
+    const std::string no_cd = has_cd ? low.substr(3u) : low;
+    const std::string with_cd = has_cd ? low : ("cd_" + low);
+
     const std::string candidates[] = {
         "itemicon_prefab_" + low,
+        "itemicon_prefab_" + with_cd,
         "cd_itemicon_barbershop_" + low,
+        "cd_itemicon_barbershop_" + with_cd,
+        "cd_itemicon_barbershop_" + no_cd,
         "cd_itemicon_prefab_" + low,
+        "cd_itemicon_prefab_" + with_cd,
     };
     for (const auto& cand : candidates) {
         if (entries_.find(cand) != entries_.end()) {
@@ -452,7 +645,44 @@ bool WardrobeIconArchive::resolve_icon_for_part(
             return true;
         }
     }
+
+    bool dummy = false;
+    const std::string norm = normalize_prefab_stem(low, dummy);
+    if (!norm.empty()) {
+        const auto nit = norm_entries_.find(norm);
+        if (nit != norm_entries_.end()) {
+            out_icon_key = nit->second;
+            out_is_exact = true;
+            return true;
+        }
+        const std::string base = strip_trailing_2digit_variant(norm);
+        if (!base.empty()) {
+            const auto bit = norm_entries_.find(base);
+            if (bit != norm_entries_.end()) {
+                out_icon_key = bit->second;
+                out_is_exact = true;
+                return true;
+            }
+        }
+    }
+
+    const std::string rsi = build_rig_slot_id_key(low);
+    if (!rsi.empty()) {
+        const auto rit = rig_slot_id_entries_.find(rsi);
+        if (rit != rig_slot_id_entries_.end()) {
+            out_icon_key = rit->second;
+            out_is_exact = true;
+            return true;
+        }
+    }
+
     return resolve_slot_category_icon(slot, out_icon_key);
+}
+
+bool WardrobeIconArchive::has_exact_icon_for_part(std::string_view part_name, WardrobeSlot slot) const {
+    std::string key;
+    bool exact = false;
+    return resolve_icon_for_part(part_name, slot, key, exact) && exact;
 }
 
 bool WardrobeIconArchive::decode_icon_bgra32(
