@@ -391,9 +391,13 @@ def run_all(exe_path: str) -> int:
             "41 0F B7 55 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 1A 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
         )
         assert code[o_stage_mgrs + 0x05 : o_stage_mgrs + 0x08] == bytes.fromhex("48 8B 0D")
+        assert code[o_stage_mgrs + 0x0C] == 0xE8
         assert code[o_stage_mgrs + 0x23 : o_stage_mgrs + 0x26] == bytes.fromhex("48 8B 0D")
+        assert code[o_stage_mgrs + 0x2A] == 0xE8
         assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x05, 3, 7), "g_ui_stage_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_stage_mgrs + 0x0C, 1, 5), "fn_find_ui_stage_info")
         assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x23, 3, 7), "g_ui_view_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_stage_mgrs + 0x2A, 1, 5), "fn_find_ui_view_info")
 
         o_is_open = find_unique(
             code, cva,

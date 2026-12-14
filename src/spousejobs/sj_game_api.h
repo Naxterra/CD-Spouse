@@ -98,6 +98,8 @@ struct ResolvedSpouseSymbols {
     void** g_ui_mgr = nullptr;
     void** g_ui_stage_info_mgr = nullptr;
     void** g_ui_view_info_mgr = nullptr;
+    uintptr_t fn_find_ui_stage_info = 0;
+    uintptr_t fn_find_ui_view_info = 0;
     uintptr_t fn_enter_ui_stage = 0;
     uintptr_t fn_ui_open_event_notify = 0;
     uintptr_t fn_store_open_thunk = 0;

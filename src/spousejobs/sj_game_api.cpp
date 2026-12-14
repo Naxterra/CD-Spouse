@@ -1126,6 +1126,19 @@ std::string read_pa_str(const uint8_t* str_obj) {
     return {};
 }
 
+using FnFindInfoByIdx = uint8_t*(__fastcall*)(void* info_mgr, uint32_t idx);
+
+uint8_t* seh_find_lazy_info(uintptr_t fn_find, void** global_mgr, uint32_t idx) noexcept {
+    if (fn_find == 0 || !global_mgr) return nullptr;
+    __try {
+        void* mgr = *global_mgr;
+        if (!mgr) return nullptr;
+        return reinterpret_cast<FnFindInfoByIdx>(fn_find)(mgr, idx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 bool seh_discover_store_ui_stage_info(
     const ResolvedSpouseSymbols& syms,
     const std::string& target_view_name,
@@ -1134,11 +1147,18 @@ bool seh_discover_store_ui_stage_info(
     char* out_stage_name,
     size_t out_stage_name_cap,
     char* out_mode_name,
-    size_t out_mode_name_cap) noexcept {
+    size_t out_mode_name_cap,
+    uint32_t& out_stage_count,
+    uint32_t& out_loaded_stages,
+    char* out_sample_views,
+    size_t out_sample_views_cap) noexcept {
     out_stage_idx = kInvalidIndex16;
     out_mode_byte = 5u;
+    out_stage_count = 0;
+    out_loaded_stages = 0;
     if (out_stage_name && out_stage_name_cap > 0) out_stage_name[0] = '\0';
     if (out_mode_name && out_mode_name_cap > 0) out_mode_name[0] = '\0';
+    if (out_sample_views && out_sample_views_cap > 0) out_sample_views[0] = '\0';
     if (!syms.g_ui_stage_info_mgr || !syms.g_ui_view_info_mgr || target_view_name.empty()) {
         return false;
     }
@@ -1148,18 +1168,27 @@ bool seh_discover_store_ui_stage_info(
         !seh_get_info_mgr_view(syms.g_ui_view_info_mgr, view_view)) {
         return false;
     }
+    out_stage_count = stage_view.count;
 
     uint16_t fallback_stage = kInvalidIndex16;
     uint8_t fallback_mode = 5u;
     char fallback_sname[128]{};
     char fallback_mname[64]{};
+    size_t sample_pos = 0;
+    uint32_t sample_cnt = 0;
 
-    const uint32_t slimit = std::min<uint32_t>(stage_view.count, 0xFFFEu);
+    const uint32_t slimit = std::min<uint32_t>(stage_view.count, 4096u);
     for (uint32_t i = 0; i < slimit; ++i) {
         uint32_t skey = 0;
         const uint8_t* snm = nullptr;
         uint8_t* sptr = nullptr;
-        if (!seh_read_info_entry(stage_view, i, skey, snm, sptr) || !sptr) continue;
+        seh_read_info_entry(stage_view, i, skey, snm, sptr);
+        if (!sptr && syms.fn_find_ui_stage_info != 0) {
+            sptr = seh_find_lazy_info(syms.fn_find_ui_stage_info, syms.g_ui_stage_info_mgr, i);
+        }
+        if (!sptr) continue;
+        ++out_loaded_stages;
+
         uint16_t v_idx = kInvalidIndex16;
         uint16_t m_idx = kInvalidIndex16;
         if (!seh_read_u16_val(sptr + 0x1Au, v_idx) || v_idx == kInvalidIndex16 || v_idx >= view_view.count) continue;
@@ -1168,10 +1197,36 @@ bool seh_discover_store_ui_stage_info(
         uint32_t vkey = 0;
         const uint8_t* vnm = nullptr;
         uint8_t* vptr = nullptr;
-        if (!seh_read_info_entry(view_view, v_idx, vkey, vnm, vptr) || !vptr) continue;
+        seh_read_info_entry(view_view, v_idx, vkey, vnm, vptr);
+        if (!vptr && syms.fn_find_ui_view_info != 0) {
+            vptr = seh_find_lazy_info(syms.fn_find_ui_view_info, syms.g_ui_view_info_mgr, v_idx);
+        }
+        if (!vptr) continue;
+
         char vbuf[128]{};
         if (!seh_read_pa_or_cstr(vptr + 0x10u, vbuf, sizeof(vbuf))) continue;
-        if (target_view_name != vbuf) continue;
+        char vstem[128]{};
+        std::snprintf(vstem, sizeof(vstem), "%s", vbuf);
+        extract_view_stem_inplace(vstem);
+
+        if (out_sample_views && out_sample_views_cap > 4u && sample_cnt < 5u && sample_pos + 8u < out_sample_views_cap) {
+            const int n = std::snprintf(
+                out_sample_views + sample_pos,
+                out_sample_views_cap - sample_pos,
+                "%s[%u]=%s",
+                sample_cnt > 0 ? ", " : "",
+                i,
+                vbuf);
+            if (n > 0) {
+                sample_pos += static_cast<size_t>(n);
+                ++sample_cnt;
+            }
+        }
+
+        const bool matched = (target_view_name == vbuf) ||
+                             (target_view_name == vstem) ||
+                             (std::strstr(vbuf, target_view_name.c_str()) != nullptr);
+        if (!matched) continue;
 
         char mbuf[64]{};
         uint8_t mbyte = 5u;
@@ -1179,8 +1234,11 @@ bool seh_discover_store_ui_stage_info(
             uint32_t mkey = 0;
             const uint8_t* mnm = nullptr;
             uint8_t* mptr = nullptr;
-            if (seh_read_info_entry(view_view, m_idx, mkey, mnm, mptr) && mptr &&
-                seh_read_pa_or_cstr(mptr + 0x10u, mbuf, sizeof(mbuf))) {
+            seh_read_info_entry(view_view, m_idx, mkey, mnm, mptr);
+            if (!mptr && syms.fn_find_ui_view_info != 0) {
+                mptr = seh_find_lazy_info(syms.fn_find_ui_view_info, syms.g_ui_view_info_mgr, m_idx);
+            }
+            if (mptr && seh_read_pa_or_cstr(mptr + 0x10u, mbuf, sizeof(mbuf))) {
                 mbyte = ui_mode_name_to_byte(mbuf);
             }
         }
@@ -3786,16 +3844,26 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     }
     if (find_unique_pat("ui_stage_and_view_mgrs",
             "41 0F B7 55 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 1A 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??",
-            hit) && hit + 0x2A <= code_sec.size) {
+            hit) && hit + 0x2F <= code_sec.size) {
         uintptr_t stage_mgr = 0;
+        uintptr_t fn_stage = 0;
         uintptr_t view_mgr = 0;
+        uintptr_t fn_view = 0;
         if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kMovRcxRip, 3, 3, 7, stage_mgr) &&
             is_in_module(stage_mgr, module_base, image_size)) {
             syms_.g_ui_stage_info_mgr = reinterpret_cast<void**>(stage_mgr);
         }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x0C, code_va + hit + 0x0C, kCallOp, 1, 1, 5, fn_stage) &&
+            is_in_range(fn_stage, code_va, code_sec.size)) {
+            syms_.fn_find_ui_stage_info = fn_stage;
+        }
         if (seh_resolve_rip_checked(code_bytes + hit + 0x23, code_va + hit + 0x23, kMovRcxRip, 3, 3, 7, view_mgr) &&
             is_in_module(view_mgr, module_base, image_size)) {
             syms_.g_ui_view_info_mgr = reinterpret_cast<void**>(view_mgr);
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x2A, code_va + hit + 0x2A, kCallOp, 1, 1, 5, fn_view) &&
+            is_in_range(fn_view, code_va, code_sec.size)) {
+            syms_.fn_find_ui_view_info = fn_view;
         }
     }
     if (find_unique_pat("ui_view_stack_is_open",
@@ -6651,17 +6719,22 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
         }
         char sname[128]{};
         char mname[64]{};
+        char samples[256]{};
+        uint32_t stage_cnt = 0;
+        uint32_t loaded_stages = 0;
         if (seh_discover_store_ui_stage_info(
                 syms_, store_ui_root_name_, store_ui_stage_idx_, store_ui_mode_byte_,
-                sname, sizeof(sname), mname, sizeof(mname))) {
+                sname, sizeof(sname), mname, sizeof(mname),
+                stage_cnt, loaded_stages, samples, sizeof(samples))) {
             nax::Logger::instance().info(
-                "OpenSpouseShop: resolved UIStageInfo idx=%u name='%s' mode='%s' (%u) for view '%s'.",
+                "OpenSpouseShop: resolved UIStageInfo idx=%u name='%s' mode='%s' (%u) for view '%s' (stages=%u loaded=%u).",
                 static_cast<unsigned>(store_ui_stage_idx_), sname, mname,
-                static_cast<unsigned>(store_ui_mode_byte_), store_ui_root_name_.c_str());
+                static_cast<unsigned>(store_ui_mode_byte_), store_ui_root_name_.c_str(),
+                stage_cnt, loaded_stages);
         } else {
             nax::Logger::instance().warn(
-                "OpenSpouseShop: could not resolve UIStageInfo for view '%s' (enterUIStage skipped).",
-                store_ui_root_name_.c_str());
+                "OpenSpouseShop: could not resolve UIStageInfo for view '%s' (stages=%u loaded=%u samples='%s'; enterUIStage skipped).",
+                store_ui_root_name_.c_str(), stage_cnt, loaded_stages, samples);
         }
     }
 
