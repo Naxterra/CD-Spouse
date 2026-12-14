@@ -10373,12 +10373,12 @@ void seh_publish_and_apply_kiss_pose(
         const Vec3 own_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
 
         // 1. Smooth horizontal embrace glide + facing turn on Bip01 root bone.
+        constexpr float kDesiredPelvisHalfSep = 0.225f; // 45cm pelvis-to-pelvis intimate chest-to-chest spacing
         Mat4 bip01_local{};
         if (bc.read_local(idx_bip01, bip01_local) && w.body_w > 1e-4f) {
-            const float desired_half_sep = 0.175f; // 35cm chest-to-chest intimate embrace spacing
             const Vec3 desired_pelvis_xz = is_player
-                ? vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep))
-                : vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep));
+                ? vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep))
+                : vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep));
             Vec3 dxz = vec_sub(desired_pelvis_xz, Vec3{tel.pelvis_world.x, 0.0f, tel.pelvis_world.z});
             dxz.y = 0.0f;
             dxz = vec_scale(vec_clamp_len(dxz, 0.55f), w.body_w);
@@ -10404,32 +10404,39 @@ void seh_publish_and_apply_kiss_pose(
             bc.write_local(idx_bip01, bip01_local);
         }
 
-        // 2. Distribute chest facing + gentle forward lean across Spine, Spine1, Spine2.
+        // 2. Straighten vanilla cheek-kiss hunch and align chest facing + gentle lean across Spine, Spine1, Spine2.
         const int32_t spine_chain[3] = {idx_spine, idx_spine1, idx_spine2};
-        const float spine_weights[3] = {0.24f, 0.34f, 0.45f};
-        const float spine_max_ang[3] = {0.42f, 0.50f, 0.60f};
+        const float spine_weights[3] = {0.40f, 0.55f, 0.70f};
+        const float spine_max_ang[3] = {0.55f, 0.65f, 0.75f};
         const int32_t idx_lua = bc.find_bone(bone_hash::kLUpperArm);
         const int32_t idx_rua = bc.find_bone(bone_hash::kRUpperArm);
         if (idx_lua >= 0 && idx_rua >= 0 && w.body_w > 1e-4f) {
             const float dy_lean = anchor.lip_contact_world.y - tel.lip_world.y;
-            const float lean_pitch = std::clamp(dy_lean * 0.45f - 0.05f, -0.18f, 0.08f);
+            const float lean_pitch = std::clamp(dy_lean * 0.25f, -0.08f, 0.06f);
             const Vec3 spine_target_fwd = vec_normalize(
                 vec_add(vec_scale(own_fwd, std::cos(lean_pitch)), vec_scale(world_up, std::sin(lean_pitch))),
                 own_fwd);
+            const Vec3 spine_target_left = vec_normalize(vec_cross(own_fwd, world_up), Vec3{1.0f, 0.0f, 0.0f});
+            const Vec3 spine_target_up = vec_normalize(vec_cross(spine_target_left, spine_target_fwd), world_up);
             for (int si = 0; si < 3; ++si) {
                 const int32_t bidx = spine_chain[si];
                 if (bidx < 0) continue;
                 const int32_t pidx = bc.parent_of(bidx);
                 if (pidx < 0) continue;
-                Mat4 loc_m{}, bone_w{}, parent_w{}, lua_w{}, rua_w{};
+                Mat4 loc_m{}, bone_w{}, parent_w{}, lua_w{}, rua_w{}, cur_pelvis_w{}, cur_neck_w{};
                 if (!bc.read_local(bidx, loc_m) || !bc.read_world(bidx, bone_w) || !bc.read_world(pidx, parent_w) ||
-                    !bc.read_world(idx_lua, lua_w) || !bc.read_world(idx_rua, rua_w)) {
+                    !bc.read_world(idx_lua, lua_w) || !bc.read_world(idx_rua, rua_w) ||
+                    !bc.read_world(idx_pelvis, cur_pelvis_w) || !bc.read_world(idx_neck, cur_neck_w)) {
                     continue;
                 }
+                // Measure the ACTUAL live torso up-vector (pelvis -> neck) so any vanilla cheek-kiss forward hunch
+                // is genuinely straightened out instead of stacked on top of.
+                const Vec3 cur_chest_up = vec_normalize(
+                    vec_sub(mat4_translation(cur_neck_w), mat4_translation(cur_pelvis_w)), world_up);
                 const Vec3 sh_left = vec_normalize(vec_sub(mat4_translation(lua_w), mat4_translation(rua_w)));
-                const Vec3 cur_chest_fwd = vec_normalize(vec_cross(world_up, sh_left), own_fwd);
+                const Vec3 cur_chest_fwd = vec_normalize(vec_cross(cur_chest_up, sh_left), own_fwd);
                 const Mat4 new_loc = solve_local_aim_matrix(
-                    loc_m, bone_w, parent_w, cur_chest_fwd, world_up, spine_target_fwd, world_up,
+                    loc_m, bone_w, parent_w, cur_chest_fwd, cur_chest_up, spine_target_fwd, spine_target_up,
                     spine_max_ang[si], w.body_w * spine_weights[si]);
                 bc.write_local(bidx, new_loc);
             }
@@ -10490,23 +10497,29 @@ void seh_publish_and_apply_kiss_pose(
             }
         }
 
-        // Publish post-glide / post-head world telemetry so the partner's arm IK targets the moved body accurately.
+        // Publish post-glide / post-head world telemetry so partner arm IK and live diagnostics see the solved pose.
         {
             Mat4 post_pelvis_w{}, post_chest_w{}, post_head_w{};
             if (bc.read_world(idx_pelvis, post_pelvis_w) &&
                 bc.read_world(idx_spine2, post_chest_w) &&
                 bc.read_world(idx_head, post_head_w)) {
+                Vec3 post_head_p{}, post_lip_p{}, post_fwd{}, post_up{}, post_left{};
+                sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
+                    post_head_p, post_lip_p, post_fwd, post_up, post_left);
                 KissActorTelemetry post_tel = tel;
                 post_tel.pelvis_world = mat4_translation(post_pelvis_w);
                 post_tel.chest_world = mat4_translation(post_chest_w);
-                post_tel.head_world = mat4_translation(post_head_w);
+                post_tel.head_world = post_head_p;
+                post_tel.lip_world = post_lip_p;
+                post_tel.head_fwd_world = post_fwd;
+                post_tel.head_left_world = post_left;
                 post_tel.tick_ms = GetTickCount64();
                 post_tel.valid = true;
                 write_telemetry_box(g_kiss_post_pose_box[is_player ? 0 : 1], post_tel);
             }
         }
 
-        // 5. Warm Embracing Arms (2-Bone Analytical IK: Kliff cradles cheek + waist, spouse rests hands on chest/shoulders).
+        // 5. Warm Embracing Arms (2-Bone Analytical IK: Kliff cradles neck/jaw + waist, spouse rests hands on chest/shoulders).
         if (w.body_w > 1e-4f && partner_tel.valid) {
             KissActorTelemetry partner_for_ik = partner_tel;
             KissActorTelemetry post_partner{};
@@ -10516,10 +10529,9 @@ void seh_publish_and_apply_kiss_pose(
                 partner_for_ik = post_partner;
             } else {
                 // Frame-0 fallback before partner posts post-glide pose: apply partner's expected glide delta toward anchor.
-                const float desired_half_sep = 0.175f;
                 const Vec3 p_desired_xz = is_player
-                    ? vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep))
-                    : vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep));
+                    ? vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep))
+                    : vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, kDesiredPelvisHalfSep));
                 Vec3 p_dxz = vec_sub(p_desired_xz, Vec3{partner_tel.pelvis_world.x, 0.0f, partner_tel.pelvis_world.z});
                 p_dxz.y = 0.0f;
                 p_dxz = vec_scale(vec_clamp_len(p_dxz, 0.55f), w.body_w);

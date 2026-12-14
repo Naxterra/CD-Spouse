@@ -552,17 +552,16 @@ KissAnchor compute_kiss_anchor(
         0.5f * (player.pelvis_world.z + spouse.pelvis_world.z),
     };
 
-    // Weight lip contact height slightly toward the shorter partner so the taller partner leans down naturally
-    // and the shorter partner lifts their chin slightly rather than floating off the floor.
+    // Meet cleanly at the symmetric midpoint between both partners' lip heights so neither hunches down awkwardly.
     const float low_y = std::min(player.lip_world.y, spouse.lip_world.y);
     const float high_y = std::max(player.lip_world.y, spouse.lip_world.y);
-    const float contact_y = low_y + 0.42f * (high_y - low_y) - 0.008f;
+    const float contact_y = low_y + 0.50f * (high_y - low_y);
 
     anchor.lip_contact_world = Vec3{anchor.mid_xz.x, contact_y, anchor.mid_xz.z};
 
-    // Keep 8mm center-to-center bone spacing (4mm each side of contact plane) so outer lip skin meets cleanly
-    // without clipping into teeth or noses.
-    constexpr float kHalfLipThicknessM = 0.004f;
+    // Keep 3.6cm center-to-center lip bone pivot spacing (1.8cm each side of contact plane) so the outer lip
+    // skin surfaces touch gently without foreheads, noses, or faces sinking into each other.
+    constexpr float kHalfLipThicknessM = 0.018f;
     anchor.player_target_lip = vec_sub(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
     anchor.spouse_target_lip = vec_add(anchor.lip_contact_world, vec_scale(anchor.axis_p2s, kHalfLipThicknessM));
 
@@ -583,7 +582,7 @@ void compute_kiss_face_basis(
 
     // Gentle pitch adjustment based on vertical difference between this character's head and the contact lip height.
     const float dy = target_lip.y - (own_head_world.y - 0.015f);
-    const float pitch_rad = std::clamp(dy * 1.45f, -0.30f, 0.28f);
+    const float pitch_rad = std::clamp(dy * 1.10f, -0.22f, 0.24f);
 
     const Vec3 world_up{0.0f, 1.0f, 0.0f};
     // Right-handed Y-up, -Z forward, +X left: Left = Fwd x Up, Up = Left x Fwd.
@@ -620,41 +619,42 @@ void compute_embrace_hand_targets(
     const Vec3 own_left = vec_normalize(vec_cross(own_fwd, world_up), Vec3{1.0f, 0.0f, 0.0f});
 
     if (is_player) {
-        // Kliff's right hand gently cradles the spouse's left jawline/cheek; left hand wraps warmly around her waist.
+        // Kliff's right hand gently cups the side of her neck / lower jawline (low and back enough that his
+        // gauntlet never covers their lips or faces); left hand rests snugly on her waist / lower back.
         const Vec3 spouse_jaw = vec_add(
             partner.head_world,
             vec_add(
-                vec_scale(own_left, -0.088f), // Kliff's right = spouse's left cheek
-                vec_add(vec_scale(own_fwd, 0.010f), Vec3{0.0f, -0.025f, 0.0f})));
+                vec_scale(own_left, -0.105f), // Kliff's right = spouse's left neck/lower jaw
+                vec_add(vec_scale(own_fwd, 0.045f), Vec3{0.0f, -0.105f, 0.0f})));
         const Vec3 spouse_waist = vec_add(
             partner.pelvis_world,
             vec_add(
-                vec_scale(own_left, 0.145f),
-                vec_add(vec_scale(own_fwd, 0.085f), Vec3{0.0f, 0.14f, 0.0f})));
+                vec_scale(own_left, 0.115f),
+                vec_add(vec_scale(own_fwd, 0.020f), Vec3{0.0f, 0.12f, 0.0f})));
 
         out_left_hand_world = spouse_waist;
         out_right_hand_world = spouse_jaw;
         out_left_elbow_pole_world = vec_add(
             spouse_waist,
-            vec_add(vec_scale(own_left, 0.35f), vec_add(vec_scale(own_fwd, -0.25f), Vec3{0.0f, -0.30f, 0.0f})));
+            vec_add(vec_scale(own_left, 0.35f), vec_add(vec_scale(own_fwd, -0.28f), Vec3{0.0f, -0.36f, 0.0f})));
         out_right_elbow_pole_world = vec_add(
             spouse_jaw,
-            vec_add(vec_scale(own_left, -0.32f), vec_add(vec_scale(own_fwd, -0.22f), Vec3{0.0f, -0.35f, 0.0f})));
+            vec_add(vec_scale(own_left, -0.28f), vec_add(vec_scale(own_fwd, -0.35f), Vec3{0.0f, -0.55f, 0.0f})));
     } else {
         // Spouse's hands rest warmly on Kliff's upper chest and shoulders.
-        const Vec3 chest_base = vec_add(partner.chest_world, Vec3{0.0f, 0.14f, 0.0f});
+        const Vec3 chest_base = vec_add(partner.chest_world, Vec3{0.0f, 0.11f, 0.0f});
         out_left_hand_world = vec_add(
             chest_base,
-            vec_add(vec_scale(own_left, 0.155f), vec_scale(own_fwd, -0.095f)));
+            vec_add(vec_scale(own_left, 0.135f), vec_scale(own_fwd, -0.065f)));
         out_right_hand_world = vec_add(
             chest_base,
-            vec_add(vec_scale(own_left, -0.155f), vec_scale(own_fwd, -0.095f)));
+            vec_add(vec_scale(own_left, -0.135f), vec_scale(own_fwd, -0.065f)));
         out_left_elbow_pole_world = vec_add(
             out_left_hand_world,
-            vec_add(vec_scale(own_left, 0.30f), vec_add(vec_scale(own_fwd, -0.20f), Vec3{0.0f, -0.38f, 0.0f})));
+            vec_add(vec_scale(own_left, 0.30f), vec_add(vec_scale(own_fwd, -0.22f), Vec3{0.0f, -0.42f, 0.0f})));
         out_right_elbow_pole_world = vec_add(
             out_right_hand_world,
-            vec_add(vec_scale(own_left, -0.30f), vec_add(vec_scale(own_fwd, -0.20f), Vec3{0.0f, -0.38f, 0.0f})));
+            vec_add(vec_scale(own_left, -0.30f), vec_add(vec_scale(own_fwd, -0.22f), Vec3{0.0f, -0.42f, 0.0f})));
     }
 }
 
