@@ -2,6 +2,7 @@
 
 #include "sj_banter.h"
 #include "sj_config.h"
+#include "sj_kiss.h"
 #include "sj_model.h"
 #include "sj_subtitle_overlay.h"
 #include "sj_wardrobe.h"
@@ -114,6 +115,15 @@ struct ResolvedSpouseSymbols {
     uint32_t loading_state_offset = 0x254u;
     uint8_t loading_terminal_state = 25u;
 
+    // Optional v1.10.0 Real Lip-to-Lip Kiss PoseModifier + Skeleton Bone API (zero code patches).
+    uintptr_t fn_find_bone_by_hash = 0;
+    uintptr_t fn_get_bone_ptr = 0;
+    uintptr_t fn_get_bone_transform = 0;
+    uintptr_t fn_set_bone_transform = 0;
+    uintptr_t vt_pose_modifier_lookat = 0;
+    uintptr_t vt_pose_modifier_eyeblink = 0;
+    uint32_t scene_pose_mod_mgr_offset = 0u;
+
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
                g_char_info_mgr != nullptr &&
@@ -221,6 +231,20 @@ struct ResolvedSpouseSymbols {
 
     bool can_open_witch_workshop() const noexcept {
         return can_open_spouse_shop() && fn_item_socket_on_open != 0;
+    }
+
+    bool can_run_real_lip_kiss() const noexcept {
+        return g_game_client != nullptr &&
+               fn_actor_read_lock != 0 &&
+               fn_get_living_together_entry != 0 &&
+               fn_find_bone_by_hash != 0 &&
+               fn_get_bone_ptr != 0 &&
+               fn_get_bone_transform != 0 &&
+               fn_set_bone_transform != 0 &&
+               vt_pose_modifier_lookat != 0 &&
+               vt_pose_modifier_eyeblink != 0 &&
+               scene_pose_mod_mgr_offset >= 0x100u &&
+               scene_pose_mod_mgr_offset <= 0x1000u;
     }
 };
 
@@ -332,6 +356,11 @@ public:
     // v1.9.5+: Opens Crimson Desert's native Store (Buy / Sell) or Witch Workshop (Abyss Gear Socket Add / Embed / Extract) UI directly.
     bool request_open_spouse_shop(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_open_spouse_service(SpouseServiceKind kind, const SpouseJobsConfig& cfg, uint64_t now_ms);
+
+    // v1.10.0: Real Lip-to-Lip Kiss (zero-code-patch IPoseModifier vtable hook + world-space skeletal solver).
+    bool request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    void update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept;
+    bool is_lip_kiss_active() const noexcept;
 
     // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
     void init_wardrobe(const std::wstring& outfits_ini_path);
@@ -491,11 +520,19 @@ private:
         std::string male;
         std::string female;
     };
+    struct CheekKissPromptSlot {
+        uint32_t offset = 0;
+        std::string orig;
+        std::string replacement;
+    };
     char* l10n_pool_buf_ = nullptr;
     uint32_t l10n_pool_size_ = 0;
     bool pronoun_slots_attempted_ = false;
     NpcGender active_prompt_gender_ = NpcGender::Unknown;
     std::vector<GenderedPromptSlot> pronoun_slots_;
+    std::vector<CheekKissPromptSlot> cheek_kiss_prompt_slots_;
+    bool cheek_kiss_prompts_relabeled_ = false;
+    void apply_cheek_kiss_prompt_relabel(bool relabel) noexcept;
 
     // Banter state (simulation thread + click-through layered subtitle overlay).
     struct NativeDialogTypePool {
@@ -561,6 +598,18 @@ private:
     uint64_t last_witch_magic_ms_ = 0;
     void resolve_witch_magic_skills(const SpouseJobsConfig& cfg);
     bool request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms);
+
+    // v1.10.0 Real Lip-to-Lip Kiss runtime state.
+    uint64_t last_kiss_request_ms_ = 0;
+    uint64_t last_kiss_hook_sync_ms_ = 0;
+    bool kiss_ui_was_active_ = false;
+    void start_lip_kiss_sequence(
+        KissSequenceMode mode,
+        uint32_t spouse_actor_key,
+        float duration_sec,
+        float head_tilt_deg,
+        uint64_t now_ms) noexcept;
+    void stop_lip_kiss_and_restore_hooks() noexcept;
 };
 
 } // namespace nax::sj

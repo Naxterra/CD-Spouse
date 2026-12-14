@@ -33,6 +33,7 @@ enum class HubActionId : uint8_t {
     OpenWitchSocketAdd = 9,
     OpenWitchSocketEquip = 10,
     OpenWitchSocketUnequip = 11,
+    KissSpouse = 12,
 };
 
 struct WardrobeUiItem {
@@ -48,6 +49,7 @@ struct WardrobeUiSnapshot {
     bool spouse_following = false;
     bool spouse_has_shop = false;
     bool spouse_is_witch = false;
+    bool kiss_active = false;
     uint16_t spouse_char_idx = kInvalidIndex16;
     uint32_t spouse_actor_key = 0;
     NpcGender spouse_gender = NpcGender::Female;

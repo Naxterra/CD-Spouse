@@ -27,6 +27,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
+constexpr int kSettingsItemCount = 30;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -127,14 +128,15 @@ uint32_t get_hotkey_by_slot(const SpouseJobsConfig& cfg, int slot) noexcept {
         case 0: return cfg.hotkey_menu;
         case 1: return cfg.hotkey_wardrobe;
         case 2: return cfg.hotkey_summon;
-        case 3: return cfg.hotkey_open_shop;
-        case 4: return cfg.hotkey_toggle_follow;
-        case 5: return cfg.hotkey_toggle_combat_mode;
-        case 6: return cfg.hotkey_toggle_ride;
-        case 7: return cfg.hotkey_banter;
-        case 8: return cfg.hotkey_equip_weapon;
-        case 9: return cfg.hotkey_toggle;
-        case 10: return cfg.hotkey_dump;
+        case 3: return cfg.hotkey_kiss;
+        case 4: return cfg.hotkey_open_shop;
+        case 5: return cfg.hotkey_toggle_follow;
+        case 6: return cfg.hotkey_toggle_combat_mode;
+        case 7: return cfg.hotkey_toggle_ride;
+        case 8: return cfg.hotkey_banter;
+        case 9: return cfg.hotkey_equip_weapon;
+        case 10: return cfg.hotkey_toggle;
+        case 11: return cfg.hotkey_dump;
         default: return 0u;
     }
 }
@@ -903,7 +905,7 @@ void SpouseWardrobeOverlay::handle_mouse_move(int x, int y) {
         const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
         const int max_scroll = (cur_tab == HubTab::Wardrobe)
             ? std::max(0, (last_filtered_count_ + kGridCols - 1) / kGridCols - kGridRows)
-            : std::max(0, 26 - kSettingsVisibleRows);
+            : std::max(0, kSettingsItemCount - kSettingsVisibleRows);
         const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
         const int rel = std::clamp(y - scroll_track_top_ - scroll_drag_offset_, 0, travel);
         const int next_off = (max_scroll > 0) ? static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel) : 0;
@@ -972,7 +974,7 @@ void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
         scroll_offset_ = std::clamp(scroll_offset_ + step, 0, max_scroll);
         handle_paint();
     } else if (cur_tab == HubTab::Settings) {
-        const int max_scroll = std::max(0, 26 - kSettingsVisibleRows);
+        const int max_scroll = std::max(0, kSettingsItemCount - kSettingsVisibleRows);
         settings_scroll_ = std::clamp(settings_scroll_ + step, 0, max_scroll);
         handle_paint();
     }
@@ -1053,7 +1055,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
                 const int max_scroll = (cur_tab == HubTab::Wardrobe)
                     ? std::max(0, (last_filtered_count_ + kGridCols - 1) / kGridCols - kGridRows)
-                    : std::max(0, 26 - kSettingsVisibleRows);
+                    : std::max(0, kSettingsItemCount - kSettingsVisibleRows);
                 const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
                 const int rel = std::clamp(y - scroll_track_top_ - scroll_thumb_h_ / 2, 0, travel);
                 const int val = (max_scroll > 0) ? std::clamp(static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel), 0, max_scroll) : 0;
@@ -1173,7 +1175,7 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 return;
             }
             case HitRect::Kind::ActionBtn: {
-                if (hr.index >= 0 && hr.index <= static_cast<int>(HubActionId::OpenWitchSocketUnequip)) {
+                if (hr.index >= 0 && hr.index <= static_cast<int>(HubActionId::KissSpouse)) {
                     const auto act = static_cast<HubActionId>(hr.index);
                     SpouseJobsConfig cur_cfg{};
                     bool has_spouse = false;
@@ -1238,6 +1240,11 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                                 else show_toast(L"Equipping spouse weapon", false);
                                 break;
                             case HubActionId::DumpStatus: show_toast(L"Saved diagnostics to NaxSpouseJobs.log", false); break;
+                            case HubActionId::KissSpouse:
+                                if (!cur_cfg.enable_real_lip_kiss) show_toast(L"Enable Real Lip-to-Lip Kiss in Settings first", true);
+                                else if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
+                                else show_toast(L"Kissing your spouse...", false);
+                                break;
                         }
                     }
                 }
@@ -1345,11 +1352,48 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
         y += h + 6.0f;
     };
 
-    // Row 1: Summon to Me
-    draw_standard_row({L"Summon to Me", L"Warp your married spouse directly beside you anywhere on the map",
-        snap.has_live_spouse ? L"Nearby" : L"Summon",
-        snap.has_live_spouse ? kColGreen : kColGoldBright,
-        HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse), true}, 50.0f);
+    // Row 1: Primary split row — Summon to Me + Kiss Spouse (lip-to-lip embrace).
+    {
+        const float h = 50.0f;
+        const float gap = 8.0f;
+        const float sum_w = (x1 - x0 - gap) * 0.56f;
+        const D2D1_RECT_F rc_sum = D2D1::RectF(x0, y, x0 + sum_w, y + h);
+        const bool hov_sum = is_hov();
+        draw_rrect(rt, br, rc_sum, 8.0f, hov_sum ? kColCardHover : kColCardActive, hov_sum ? kColGoldBright : kColGold, hov_sum ? 1.25f : 1.0f);
+        {
+            const D2D1_RECT_F bar = D2D1::RectF(rc_sum.left + 1.0f, rc_sum.top + 9.0f, rc_sum.left + 4.0f, rc_sum.bottom - 9.0f);
+            br->SetColor(hov_sum ? kColGoldBright : kColGold);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
+        }
+        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 5.0f, rc_sum.right - 84.0f, rc_sum.top + 26.0f),
+            L"Summon to Me", kColText);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 26.0f, rc_sum.right - 84.0f, rc_sum.bottom - 5.0f),
+            L"Warp spouse beside you", kColMuted);
+        const D2D1_RECT_F sum_badge = D2D1::RectF(rc_sum.right - 78.0f, rc_sum.top + 11.0f, rc_sum.right - 10.0f, rc_sum.bottom - 11.0f);
+        draw_rrect(rt, br, sum_badge, 12.0f, kColPanel, hov_sum ? kColGold : kColBorderDim, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, sum_badge, snap.has_live_spouse ? L"Nearby" : L"Summon",
+            snap.has_live_spouse ? kColGreen : kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(rc_sum, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse));
+
+        const D2D1_RECT_F rc_kiss = D2D1::RectF(x0 + sum_w + gap, y, x1, y + h);
+        const bool hov_kiss = is_hov();
+        const bool kiss_ready = snap.has_live_spouse && snap.config.enabled && snap.config.enable_real_lip_kiss;
+        draw_rrect(rt, br, rc_kiss, 8.0f,
+            hov_kiss ? kColCardHover : (snap.kiss_active ? kColCrimsonBg : (kiss_ready ? kColCardActive : kColCard)),
+            hov_kiss ? kColGoldBright : (snap.kiss_active ? kColGoldBright : (kiss_ready ? kColGold : kColBorder)),
+            hov_kiss ? 1.25f : 1.0f);
+        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_kiss.left + 14.0f, rc_kiss.top + 5.0f, rc_kiss.right - 72.0f, rc_kiss.top + 26.0f),
+            L"Kiss Spouse", kiss_ready ? kColText : kColDimText);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_kiss.left + 14.0f, rc_kiss.top + 26.0f, rc_kiss.right - 72.0f, rc_kiss.bottom - 5.0f),
+            L"Real lip-to-lip embrace", kColMuted);
+        const D2D1_RECT_F kiss_badge = D2D1::RectF(rc_kiss.right - 68.0f, rc_kiss.top + 11.0f, rc_kiss.right - 10.0f, rc_kiss.bottom - 11.0f);
+        draw_rrect(rt, br, kiss_badge, 12.0f, kColPanel, hov_kiss ? kColGold : kColBorderDim, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, kiss_badge,
+            snap.kiss_active ? L"Kissing" : (kiss_ready ? L"Kiss" : L"Away"),
+            snap.kiss_active ? kColGreen : (kiss_ready ? kColGoldBright : kColDimText), DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(rc_kiss, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::KissSpouse));
+        y += h + 6.0f;
+    }
 
     // Row 2: Dedicated Witch Shop & Abyss Gear Workshop card (or Merchant Buy/Sell card).
     if (snap.spouse_is_witch || snap.spouse_has_shop) {
@@ -1748,37 +1792,42 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         const wchar_t* label;
         bool on;
         uint32_t value;
+        const wchar_t* unit;
     };
-    const SettingItem items[26] = {
-        {false, 0,  L"Mod Enabled (Master Switch)", c.enabled, 0},
-        {false, 1,  L"Keep Witch Shops After Marriage", c.preserve_witches, 0},
-        {false, 2,  L"Keep All Job NPC Services", c.preserve_all_job_npcs, 0},
-        {false, 3,  L"Live Married Interaction Guard", c.live_dynamic_guard, 0},
-        {false, 4,  L"Spouse Romance (Hug & Cheek Kiss)", c.enable_romance_interactions, 0},
-        {false, 5,  L"Companion Follow Radial Orders", c.enable_companion_orders, 0},
-        {false, 6,  L"Auto-Follow When Summoned", c.auto_follow_on_summon, 0},
-        {false, 7,  L"Affection Buff on Hug / Kiss", c.enable_affection_buff, 0},
-        {false, 8,  L"Fix NPC Chat Pronouns (he / she)", c.fix_npc_pronouns, 0},
-        {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0},
-        {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0},
-        {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0},
-        {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0},
-        {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0},
-        {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0},
-        {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0},
-        {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0},
-        {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0},
-        {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0},
-        {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0},
-        {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0},
-        {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0},
-        {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds},
-        {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds},
-        {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds},
-        {true,  3,  L"Witch Magic Cooldown", false, c.witch_magic_cooldown_seconds},
+    const SettingItem items[kSettingsItemCount] = {
+        {false, 0,  L"Mod Enabled (Master Switch)", c.enabled, 0, L""},
+        {false, 1,  L"Keep Witch Shops After Marriage", c.preserve_witches, 0, L""},
+        {false, 2,  L"Keep All Job NPC Services", c.preserve_all_job_npcs, 0, L""},
+        {false, 3,  L"Live Married Interaction Guard", c.live_dynamic_guard, 0, L""},
+        {false, 4,  L"Spouse Romance (Hug & Kiss)", c.enable_romance_interactions, 0, L""},
+        {false, 22, L"Real Lip-to-Lip Kiss (Replaces Cheek Kiss)", c.enable_real_lip_kiss, 0, L""},
+        {false, 23, L"Relabel 'Cheek Kiss' Prompt to 'Kiss'", c.relabel_cheek_kiss_prompt, 0, L""},
+        {false, 5,  L"Companion Follow Radial Orders", c.enable_companion_orders, 0, L""},
+        {false, 6,  L"Auto-Follow When Summoned", c.auto_follow_on_summon, 0, L""},
+        {false, 7,  L"Affection Buff on Hug / Kiss", c.enable_affection_buff, 0, L""},
+        {false, 8,  L"Fix NPC Chat Pronouns (he / she)", c.fix_npc_pronouns, 0, L""},
+        {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0, L""},
+        {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0, L""},
+        {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0, L""},
+        {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0, L""},
+        {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L""},
+        {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L""},
+        {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L""},
+        {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L""},
+        {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L""},
+        {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L""},
+        {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0, L""},
+        {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0, L""},
+        {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0, L""},
+        {true,  4,  L"Direct Kiss Duration", false, c.kiss_duration_seconds, L"s"},
+        {true,  5,  L"Kiss Head Tilt Angle", false, c.kiss_head_tilt_degrees, L"\x00B0"},
+        {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds, L"s"},
+        {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds, L"s"},
+        {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds, L"s"},
+        {true,  3,  L"Witch Magic Cooldown", false, c.witch_magic_cooldown_seconds, L"s"},
     };
 
-    const int max_scroll = std::max(0, 26 - kSettingsVisibleRows);
+    const int max_scroll = std::max(0, kSettingsItemCount - kSettingsVisibleRows);
     settings_scroll_ = std::clamp(settings_scroll_, 0, max_scroll);
 
     const float x0 = kPad;
@@ -1793,7 +1842,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
     const D2D1_RECT_F track_rc = D2D1::RectF(static_cast<float>(kWinW) - kPad - sb_w, y0, static_cast<float>(kWinW) - kPad, body_bot - 4.0f);
     draw_rrect(rt, br, track_rc, 5.0f, kColPanel, kColBorderDim, 1.0f);
     const float track_h = std::max(1.0f, track_rc.bottom - track_rc.top);
-    const float thumb_h = std::clamp((track_h * kSettingsVisibleRows) / 26.0f, 32.0f, track_h);
+    const float thumb_h = std::clamp((track_h * kSettingsVisibleRows) / static_cast<float>(kSettingsItemCount), 32.0f, track_h);
     scroll_thumb_h_ = static_cast<int>(thumb_h);
     const float travel = std::max(0.0f, track_h - thumb_h);
     const float thumb_y = track_rc.top + (max_scroll > 0 ? (settings_scroll_ * travel) / static_cast<float>(max_scroll) : 0.0f);
@@ -1804,7 +1853,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
 
     for (int r = 0; r < kSettingsVisibleRows; ++r) {
         const int idx = settings_scroll_ + r;
-        if (idx >= 26) break;
+        if (idx >= kSettingsItemCount) break;
         const auto& it = items[idx];
         const D2D1_RECT_F rc = D2D1::RectF(x0, y0 + r * row_h, x1, y0 + (r + 1) * row_h - 5.0f);
 
@@ -1828,7 +1877,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
             push_hit(mrc, HitRect::Kind::StepperMinus, it.id);
 
             wchar_t vbuf[24]{};
-            swprintf_s(vbuf, L"%us", it.value);
+            swprintf_s(vbuf, L"%u%ls", it.value, it.unit);
             draw_text_d2d(rt, br, f_bold, D2D1::RectF(rc.right - 78.0f, rc.top, rc.right - 38.0f, rc.bottom),
                 vbuf, kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -1867,17 +1916,18 @@ void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnap
 
     struct HkRowDef { int slot; const wchar_t* title; bool required; };
     const HkRowDef rows[kHubHotkeySlotCount] = {
-        {0, L"Open Spouse Hub", true},
-        {1, L"Open Wardrobe Directly", false},
-        {2, L"Summon Spouse to Me", false},
-        {3, L"Open Spouse Workshop / Shop", false},
-        {4, L"Toggle Spouse Follow", false},
-        {5, L"Toggle Combat Stance", false},
-        {6, L"Toggle Ride Together", false},
-        {7, L"Speak Spouse Banter", false},
-        {8, L"Equip Spouse Weapon", false},
-        {9, L"Toggle Mod Enabled", false},
-        {10, L"Save Diagnostic Log", false},
+        {0,  L"Open Spouse Hub", true},
+        {1,  L"Open Wardrobe Directly", false},
+        {2,  L"Summon Spouse to Me", false},
+        {3,  L"Kiss Spouse (Lip-to-Lip)", false},
+        {4,  L"Open Spouse Workshop / Shop", false},
+        {5,  L"Toggle Spouse Follow", false},
+        {6,  L"Toggle Combat Stance", false},
+        {7,  L"Toggle Ride Together", false},
+        {8,  L"Speak Spouse Banter", false},
+        {9,  L"Equip Spouse Weapon", false},
+        {10, L"Toggle Mod Enabled", false},
+        {11, L"Save Diagnostic Log", false},
     };
 
     const int cap_slot = capture_hotkey_slot_.load(std::memory_order_acquire);
@@ -2063,7 +2113,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.9.12", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.10.0", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

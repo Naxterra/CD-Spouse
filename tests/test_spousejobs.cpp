@@ -1,11 +1,13 @@
 #include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_icon_loader.h"
+#include "sj_kiss.h"
 #include "sj_model.h"
 #include "sj_wardrobe.h"
 
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -968,7 +970,7 @@ TEST_CASE(witch_magic_config_roundtrip_clamping_and_hub_delta_controls) {
 TEST_CASE(open_spouse_shop_hotkey_parses_serializes_and_assigns_in_hub_slot) {
     auto def = nax::sj::default_config();
     REQUIRE(def.hotkey_open_shop == 0u);
-    REQUIRE(nax::sj::kHubHotkeySlotCount == 11);
+    REQUIRE(nax::sj::kHubHotkeySlotCount == 12);
 
     const auto parsed = nax::sj::parse_config_text("[Hotkeys]\nOpenSpouseShop=Alt+B\n");
     const uint32_t alt_b = nax::sj::parse_hotkey_value("Alt+B", 0);
@@ -979,9 +981,9 @@ TEST_CASE(open_spouse_shop_hotkey_parses_serializes_and_assigns_in_hub_slot) {
     REQUIRE(text.find("OpenSpouseShop=Alt+B") != std::string::npos);
 
     auto cfg = nax::sj::default_config();
-    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, alt_b));
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 4, alt_b));
     REQUIRE(cfg.hotkey_open_shop == alt_b);
-    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, 0u));
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 4, 0u));
     REQUIRE(cfg.hotkey_open_shop == 0u);
 }
 
@@ -1033,6 +1035,220 @@ TEST_CASE(wardrobe_icon_resolver_matches_cd_prefix_index_variant_and_mannequin_k
     REQUIRE(arch.has_icon_key("ItemIcon_AbyssReward_Geass_Helm"));
     REQUIRE(!arch.has_icon_key("itemicon_nonexistent_helmet_9999"));
     REQUIRE(!arch.has_icon_key(""));
+}
+
+TEST_CASE(lip_kiss_phase_weights_ease_in_hold_release_and_cancel_cleanly) {
+    const auto start = nax::sj::evaluate_kiss_phase(0.0f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
+    REQUIRE(!start.finished);
+    REQUIRE(start.body_w == 0.0f);
+    REQUIRE(start.kiss_w == 0.0f);
+
+    // Eyes begin closing ahead of full lip contact.
+    const auto lead = nax::sj::evaluate_kiss_phase(0.60f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
+    REQUIRE(lead.eye_w > lead.kiss_w);
+
+    // Mid-hold reaches full lip-to-lip contact and closed eyes.
+    const auto hold = nax::sj::evaluate_kiss_phase(2.5f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace);
+    REQUIRE(!hold.finished);
+    REQUIRE(hold.body_w > 0.99f);
+    REQUIRE(hold.kiss_w > 0.99f);
+    REQUIRE(hold.eye_w > 0.99f);
+    REQUIRE(hold.lip_w > 0.99f);
+
+    // CheekKissOverride tracks the 7.4s paired clip cleanly and finishes at duration.
+    const auto ck_hold = nax::sj::evaluate_kiss_phase(3.5f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride);
+    REQUIRE(!ck_hold.finished && ck_hold.kiss_w > 0.99f);
+    const auto ck_done = nax::sj::evaluate_kiss_phase(7.45f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride);
+    REQUIRE(ck_done.finished && ck_done.kiss_w == 0.0f);
+
+    // Cancel fade eases smoothly to zero and marks finished.
+    const auto cancel_mid = nax::sj::evaluate_kiss_phase(2.5f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace, 0.175f, 0.35f);
+    REQUIRE(!cancel_mid.finished && cancel_mid.kiss_w > 0.35f && cancel_mid.kiss_w < 0.65f);
+    const auto cancel_end = nax::sj::evaluate_kiss_phase(2.5f, 5.5f, nax::sj::KissSequenceMode::DirectEmbrace, 0.36f, 0.35f);
+    REQUIRE(cancel_end.finished && cancel_end.kiss_w == 0.0f);
+}
+
+TEST_CASE(lip_kiss_anchor_adapts_to_height_difference_slopes_and_opposing_nose_tilt) {
+    nax::sj::KissActorTelemetry player{};
+    player.valid = true;
+    player.pelvis_world = {10.0f, 1.00f, 5.0f};
+    player.chest_world = {10.0f, 1.38f, 5.0f};
+    player.head_world = {10.0f, 1.72f, 5.0f};
+    player.lip_world = {10.0f, 1.70f, 4.86f};
+
+    nax::sj::KissActorTelemetry spouse{};
+    spouse.valid = true;
+    spouse.pelvis_world = {10.0f, 0.92f, 4.40f};
+    spouse.chest_world = {10.0f, 1.24f, 4.40f};
+    spouse.head_world = {10.0f, 1.56f, 4.40f};
+    spouse.lip_world = {10.0f, 1.54f, 4.54f};
+
+    const auto anchor = nax::sj::compute_kiss_anchor(player, spouse, 13.0f);
+    REQUIRE(anchor.valid);
+    // Contact height sits comfortably between the shorter and taller partner's lip heights.
+    REQUIRE(anchor.lip_contact_world.y > 1.54f && anchor.lip_contact_world.y < 1.66f);
+    // Player and spouse target lip centers are separated by 8mm (outer skin contact, zero tooth clipping).
+    const float lip_sep = nax::sj::vec_len(nax::sj::vec_sub(anchor.spouse_target_lip, anchor.player_target_lip));
+    REQUIRE(std::fabs(lip_sep - 0.008f) < 0.001f);
+
+    // Verify complementary head roll tilt puts top-of-heads leaning in opposite world lateral directions.
+    nax::sj::Vec3 p_fwd{}, p_up{}, s_fwd{}, s_up{};
+    nax::sj::compute_kiss_face_basis(anchor, true, player.head_world, 0.0f, p_fwd, p_up);
+    nax::sj::compute_kiss_face_basis(anchor, false, spouse.head_world, 0.0f, s_fwd, s_up);
+    // Faces point directly opposite along the kiss axis.
+    REQUIRE(nax::sj::vec_dot(p_fwd, s_fwd) < -0.92f);
+    // Horizontal lateral components of p_up and s_up have opposite signs (noses pass cleanly side-by-side).
+    const float p_lat = p_up.x;
+    const float s_lat = s_up.x;
+    REQUIRE(std::fabs(p_lat) > 0.15f && std::fabs(s_lat) > 0.15f);
+    REQUIRE((p_lat * s_lat) < 0.0f);
+
+    // Reject targets that are too far apart (> 4m).
+    spouse.pelvis_world.z = -5.0f;
+    REQUIRE(!nax::sj::compute_kiss_anchor(player, spouse, 13.0f).valid);
+}
+
+TEST_CASE(lip_kiss_local_aim_solver_aligns_head_basis_and_clamps_extreme_angles) {
+    // Row-major identity parent, head initially turned 40 deg sideways around +Y.
+    const nax::sj::Mat4 parent_w = nax::sj::mat4_identity();
+    const nax::sj::Mat4 init_rot = nax::sj::mat4_axis_angle(nax::sj::Vec3{0.0f, 1.0f, 0.0f}, 0.70f);
+    nax::sj::Mat4 cur_local = init_rot;
+    cur_local.m[3][0] = 0.01f;
+    cur_local.m[3][1] = 0.12f;
+    cur_local.m[3][2] = -0.02f;
+
+    const nax::sj::Vec3 cur_fwd = nax::sj::mat4_transform_dir(nax::sj::Vec3{0.0f, 0.0f, -1.0f}, cur_local);
+    const nax::sj::Vec3 cur_up = nax::sj::Vec3{0.0f, 1.0f, 0.0f};
+    const nax::sj::Vec3 dst_fwd = nax::sj::Vec3{0.0f, 0.0f, -1.0f};
+    const nax::sj::Vec3 dst_up = nax::sj::vec_normalize(nax::sj::Vec3{-0.22f, 0.97f, 0.0f});
+
+    const nax::sj::Mat4 solved = nax::sj::solve_local_aim_matrix(
+        cur_local, cur_local, parent_w, cur_fwd, cur_up, dst_fwd, dst_up, 1.2f, 1.0f);
+    REQUIRE(nax::sj::is_finite_mat4(solved));
+    // Translation preserved exactly.
+    REQUIRE(std::fabs(solved.m[3][0] - 0.01f) < 1e-5f);
+    REQUIRE(std::fabs(solved.m[3][1] - 0.12f) < 1e-5f);
+    REQUIRE(std::fabs(solved.m[3][2] + 0.02f) < 1e-5f);
+    // New forward aligns closely with dst_fwd.
+    const nax::sj::Vec3 new_fwd = nax::sj::mat4_transform_dir(nax::sj::Vec3{0.0f, 0.0f, -1.0f}, solved);
+    REQUIRE(nax::sj::vec_dot(new_fwd, dst_fwd) > 0.995f);
+}
+
+TEST_CASE(lip_kiss_two_bone_arm_ik_reaches_embrace_target_without_nan_on_extreme_inputs) {
+    // Simple 2-bone arm: shoulder at (0, 1.5, 0), elbow at (0, 1.2, 0) [len=0.30], hand at (0, 0.92, 0) [len=0.28].
+    const nax::sj::Mat4 parent_w = nax::sj::mat4_identity();
+    nax::sj::Mat4 upper_l = nax::sj::mat4_identity();
+    upper_l.m[3][1] = 1.50f;
+    nax::sj::Mat4 lower_l = nax::sj::mat4_identity();
+    lower_l.m[3][1] = -0.30f;
+    const nax::sj::Mat4 upper_w = upper_l;
+    const nax::sj::Mat4 lower_w = nax::sj::mat4_mul(lower_l, upper_w);
+    const nax::sj::Vec3 hand_w{0.0f, 0.92f, 0.0f};
+    const nax::sj::Vec3 target{0.08f, 1.48f, -0.34f};
+    const nax::sj::Vec3 pole{0.25f, 1.15f, -0.10f};
+
+    const auto ik = nax::sj::solve_two_bone_arm_ik(upper_l, lower_l, parent_w, upper_w, lower_w, hand_w, target, pole, 1.0f);
+    REQUIRE(ik.valid);
+    REQUIRE(nax::sj::is_finite_mat4(ik.upper_local) && nax::sj::is_finite_mat4(ik.lower_local));
+
+    // Recompute solved hand world position and verify hand lands within 5mm of target.
+    const nax::sj::Mat4 upd_u = nax::sj::mat4_mul(ik.upper_local, parent_w);
+    const nax::sj::Mat4 upd_l = nax::sj::mat4_mul(ik.lower_local, upd_u);
+    const nax::sj::Vec3 solved_hand = nax::sj::mat4_transform_point(nax::sj::Vec3{0.0f, -0.28f, 0.0f}, upd_l);
+    REQUIRE(nax::sj::vec_len(nax::sj::vec_sub(solved_hand, target)) < 0.005f);
+
+    // Out-of-reach target clamps cleanly with zero NaNs.
+    const auto far_ik = nax::sj::solve_two_bone_arm_ik(
+        upper_l, lower_l, parent_w, upper_w, lower_w, hand_w, nax::sj::Vec3{0.0f, 1.5f, -5.0f}, pole, 1.0f);
+    REQUIRE(far_ik.valid && nax::sj::is_finite_mat4(far_ik.upper_local) && nax::sj::is_finite_mat4(far_ik.lower_local));
+
+    // Mirrored right-side parent (negative determinant diag(1, 1, -1)) must NOT flip 180 degrees and must reach < 5mm.
+    nax::sj::Mat4 mirrored_parent = nax::sj::mat4_identity();
+    mirrored_parent.m[2][2] = -1.0f;
+    nax::sj::Mat4 m_upper_l = nax::sj::mat4_axis_angle(nax::sj::Vec3{1.0f, 0.0f, 0.0f}, 0.45f);
+    m_upper_l.m[3][0] = -0.18f;
+    m_upper_l.m[3][1] = 1.50f;
+    nax::sj::Mat4 m_lower_l = nax::sj::mat4_identity();
+    m_lower_l.m[3][1] = -0.30f;
+    const nax::sj::Mat4 m_upper_w = nax::sj::mat4_mul(m_upper_l, mirrored_parent);
+    const nax::sj::Mat4 m_lower_w = nax::sj::mat4_mul(m_lower_l, m_upper_w);
+    const nax::sj::Vec3 m_hand_w = nax::sj::mat4_transform_point(nax::sj::Vec3{0.0f, -0.28f, 0.0f}, m_lower_w);
+    const nax::sj::Vec3 m_target{-0.09f, 1.52f, -0.32f};
+    const nax::sj::Vec3 m_pole{-0.35f, 1.15f, -0.10f};
+    const auto mir_ik = nax::sj::solve_two_bone_arm_ik(
+        m_upper_l, m_lower_l, mirrored_parent, m_upper_w, m_lower_w, m_hand_w, m_target, m_pole, 1.0f);
+    REQUIRE(mir_ik.valid);
+    const nax::sj::Mat4 m_upd_u = nax::sj::mat4_mul(mir_ik.upper_local, mirrored_parent);
+    const nax::sj::Mat4 m_upd_l = nax::sj::mat4_mul(mir_ik.lower_local, m_upd_u);
+    const nax::sj::Vec3 m_solved_hand = nax::sj::mat4_transform_point(nax::sj::Vec3{0.0f, -0.28f, 0.0f}, m_upd_l);
+    REQUIRE(nax::sj::vec_len(nax::sj::vec_sub(m_solved_hand, m_target)) < 0.005f);
+
+    // Handedness round-trip consistency: player facing -Z (left=+X, right=-X) places left hand on +X (waist) and right hand on -X (jaw).
+    nax::sj::KissActorTelemetry p_tel{};
+    p_tel.valid = true;
+    p_tel.pelvis_world = {0.0f, 1.0f, 0.0f};
+    p_tel.chest_world = {0.0f, 1.35f, 0.0f};
+    p_tel.head_world = {0.0f, 1.68f, 0.0f};
+    p_tel.lip_world = {0.0f, 1.66f, -0.14f};
+    nax::sj::KissActorTelemetry s_tel{};
+    s_tel.valid = true;
+    s_tel.pelvis_world = {0.0f, 0.96f, -0.50f};
+    s_tel.chest_world = {0.0f, 1.30f, -0.50f};
+    s_tel.head_world = {0.0f, 1.60f, -0.50f};
+    s_tel.lip_world = {0.0f, 1.58f, -0.36f};
+    const auto anc = nax::sj::compute_kiss_anchor(p_tel, s_tel, 13.0f);
+    REQUIRE(anc.valid && anc.axis_p2s.z < -0.99f);
+    nax::sj::Vec3 p_lh{}, p_rh{}, p_lp{}, p_rp{};
+    nax::sj::compute_embrace_hand_targets(anc, true, s_tel, p_lh, p_rh, p_lp, p_rp);
+    // Player facing -Z has left = +X and right = -X: left hand stays on +X, right hand stays on -X (never crossed).
+    REQUIRE(p_lh.x > 0.05f && p_rh.x < -0.05f);
+    REQUIRE(p_lp.x > 0.05f && p_rp.x < -0.05f);
+}
+
+TEST_CASE(lip_kiss_config_roundtrip_clamping_hub_controls_and_hotkey_slot) {
+    auto def = nax::sj::default_config();
+    REQUIRE(def.enable_real_lip_kiss);
+    REQUIRE(def.relabel_cheek_kiss_prompt);
+    REQUIRE(def.kiss_duration_seconds == 5u);
+    REQUIRE(def.kiss_head_tilt_degrees == 13u);
+    REQUIRE(def.hotkey_kiss == 0u);
+
+    const std::string ini =
+        "[Romance]\n"
+        "EnableRealLipKiss=0\n"
+        "RelabelCheekKissPrompt=0\n"
+        "KissDurationSeconds=99\n"
+        "KissHeadTiltDegrees=45\n"
+        "[Hotkeys]\n"
+        "KissSpouse=Alt+K\n";
+    auto cfg = nax::sj::parse_config_text(ini);
+    REQUIRE(!cfg.enable_real_lip_kiss);
+    REQUIRE(!cfg.relabel_cheek_kiss_prompt);
+    REQUIRE(cfg.kiss_duration_seconds == 10u);
+    REQUIRE(cfg.kiss_head_tilt_degrees == 25u);
+    const uint32_t alt_k = nax::sj::parse_hotkey_value("Alt+K", 0);
+    REQUIRE(alt_k != 0u && cfg.hotkey_kiss == alt_k);
+
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 22));
+    REQUIRE(cfg.enable_real_lip_kiss);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 23));
+    REQUIRE(cfg.relabel_cheek_kiss_prompt);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 4, -1));
+    REQUIRE(cfg.kiss_duration_seconds == 9u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 5, -1));
+    REQUIRE(cfg.kiss_head_tilt_degrees == 23u);
+
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, 0u));
+    REQUIRE(cfg.hotkey_kiss == 0u);
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, alt_k));
+    REQUIRE(cfg.hotkey_kiss == alt_k);
+
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.enable_real_lip_kiss == cfg.enable_real_lip_kiss);
+    REQUIRE(rt.relabel_cheek_kiss_prompt == cfg.relabel_cheek_kiss_prompt);
+    REQUIRE(rt.kiss_duration_seconds == cfg.kiss_duration_seconds);
+    REQUIRE(rt.kiss_head_tilt_degrees == cfg.kiss_head_tilt_degrees);
+    REQUIRE(rt.hotkey_kiss == cfg.hotkey_kiss);
 }
 
 } // namespace

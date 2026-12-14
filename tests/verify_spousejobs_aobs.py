@@ -442,6 +442,52 @@ def run_all(exe_path: str) -> int:
         assert 0x190 <= st_off <= 0x1000, f"Unexpected loading_state_offset: 0x{st_off:X}"
         assert 2 <= term <= 128, f"Unexpected loading_terminal_state: {term}"
 
+    def test_real_lip_kiss_pose_modifier_aobs_resolve_uniquely():
+        o_find_bone = find_unique(
+            code, cva,
+            "44 8B 89 90 00 00 00 41 B8 00 00 00 00 41 83 E9 01 4C 8B 91 88 00 00 00 78 3A"
+        )
+        assert_in_code(cva + o_find_bone, "fn_find_bone_by_hash")
+
+        o_get_ptr = find_unique(
+            code, cva,
+            "48 89 5C 24 08 48 89 7C 24 10 4D 8B 59 68 49 0F BE C0 0F B7 D9 49 8D 3C C3 4C 8D 14 1B 45 84 C0"
+        )
+        assert_in_code(cva + o_get_ptr, "fn_get_bone_ptr")
+
+        o_get_xf = find_unique(
+            code, cva,
+            "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 48 81 EC A0 00 00 00 C5 F8 29 70 D8 C5 F8 29 78 C8 48 8D 68 88 48 83 E5 E0 49 8B 40 68 4D 8B F1"
+        )
+        assert_in_code(cva + o_get_xf, "fn_get_bone_transform")
+
+        o_set_xf = find_unique(
+            code, cva,
+            "48 89 5C 24 08 48 89 7C 24 10 4C 8B 5C 24 28 49 8B D8 44 0F B7 D1 4D 03 D2 49 0F BE F9 45 84 C9 74 20 49 8B 83 88 00 00 00 49 8B 4B 70 46 0F B7 04 10 49 8B 43 78 42 0F B7 04 40 66 41 39 04 0A 75 28 49 8B 84 FB 80 00 00 00 C5 FC 10 02 C5 FC 10 4A 20"
+        )
+        assert_in_code(cva + o_set_xf, "fn_set_bone_transform")
+
+        o_la = find_unique(
+            code, cva,
+            "57 48 83 EC 20 48 8B D9 48 8D 05 ?? ?? ?? ?? 48 89 01 48 81 C1 08 01 00 00 4C 8D 0D ?? ?? ?? ??"
+        )
+        assert code[o_la + 8 : o_la + 11] == bytes.fromhex("48 8D 05")
+        assert_in_module(rip_rel(code, cva, o_la + 8, 3, 7), "vt_pose_modifier_lookat")
+
+        o_eb = find_unique(
+            code, cva,
+            "C6 41 48 03 48 8D 05 ?? ?? ?? ?? 48 89 01 66 89 69 50 C6 41 52 FF E8 ?? ?? ?? ??"
+        )
+        assert code[o_eb + 4 : o_eb + 7] == bytes.fromhex("48 8D 05")
+        assert_in_module(rip_rel(code, cva, o_eb + 4, 3, 7), "vt_pose_modifier_eyeblink")
+
+        o_pm = find_unique(
+            code, cva,
+            "C5 78 28 CA 4C 8B F1 48 8B B9 ?? ?? 00 00 48 85 FF 0F 84 ?? ?? 00 00 48 8D 9F 68 01 00 00"
+        )
+        pm_off = struct.unpack_from("<I", code, o_pm + 10)[0]
+        assert 0x100 <= pm_off <= 0x1000, f"Unexpected scene_pose_mod_mgr_offset: 0x{pm_off:X}"
+
     def test_spousejobs_source_contains_zero_code_patching_apis():
         forbidden = (
             "VirtualProtect",
@@ -497,6 +543,7 @@ def run_all(exe_path: str) -> int:
     check("combat_equip_and_ride_together_aobs_resolve_uniquely", test_combat_equip_and_ride_together_aobs_resolve_uniquely)
     check("spouse_wardrobe_part_prefab_aobs_resolve_uniquely", test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely)
     check("native_store_ui_opener_and_loading_state_aobs_resolve_uniquely", test_native_store_ui_opener_and_loading_state_aobs_resolve_uniquely)
+    check("real_lip_kiss_pose_modifier_aobs_resolve_uniquely", test_real_lip_kiss_pose_modifier_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 

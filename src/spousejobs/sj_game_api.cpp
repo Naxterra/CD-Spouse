@@ -822,6 +822,7 @@ enum class ServerCmdKind : uint8_t {
     MountSpouseOnVehicle = 6,
     DismountSpouseFromVehicle = 7,
     CastWitchMagic = 8,
+    AlignSpouseForKiss = 9,
 };
 
 enum class FeedbackKind : uint8_t {
@@ -835,6 +836,7 @@ enum class FeedbackKind : uint8_t {
     WitchMagic = 7,
     SpouseSpeak = 8,
     AffectionBanterOnly = 9,
+    CheekKissStarted = 10,
 };
 
 struct NaxServerSpouseCmd {
@@ -858,6 +860,12 @@ struct NaxServerSpouseCmd {
     uint8_t witch_school = 0;
     uint8_t witch_blessing_enabled = 0;
     uint32_t vehicle_actor_key = 0;
+    float kiss_offset_x = 0.0f;
+    float kiss_offset_z = 0.48f;
+    float kiss_spouse_yaw = 0.0f;
+    uint8_t kiss_teleport_needed = 0;
+    uint8_t kiss_apply_buff = 0;
+    uint16_t kiss_buff_skill_idx = kInvalidIndex16;
     uint16_t inject_keys[kMaxRomanceKeysPerCmd] = {};
 };
 
@@ -906,6 +914,8 @@ std::atomic<uint64_t> g_affection_buff_cooldown_ms{5000};
 std::atomic<uint64_t> g_last_affection_buff_ms{0};
 std::atomic<uint32_t> g_affection_keys[kMaxTrackedAffectionKeys]{};
 std::atomic<uint32_t> g_affection_key_count{0};
+std::atomic<bool> g_real_lip_kiss_enabled{false};
+std::atomic<uint32_t> g_cheekkiss_interaction_key{0};
 
 constexpr size_t kMaxTrackedTalkKeys = 128;
 std::atomic<bool> g_spouse_speak_hook_enabled{false};
@@ -2166,6 +2176,122 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
     return teleported;
 }
 
+// Repositions the married spouse directly in front of the player (facing him) for DirectEmbrace lip-to-lip kiss
+// and optionally applies the Affection Buff on the server shard. Never allocates heap memory or throws.
+void seh_execute_server_align_kiss_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (!server_self_player || !syms.can_summon_spouse() || cmd.self_char_idx == kInvalidIndex16) {
+        return;
+    }
+
+    const uint8_t* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+    uint32_t spawned_key = 0;
+    bool married = false;
+    uint32_t npc_id = 0;
+    void* skill_comp = nullptr;
+    __try {
+        const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        auto* misc_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x168) : nullptr;
+        skill_comp = comps ? *reinterpret_cast<void* const*>(comps + 0xF0) : nullptr;
+        if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !misc_comp) {
+            return;
+        }
+        if (!seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key) || !married || spawned_key == 0) {
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+
+    if (cmd.kiss_teleport_needed != 0 &&
+        syms.g_server_actor_mgr && syms.fn_find_actor_by_key &&
+        syms.fn_actor_ref_release && syms.actor_ref_dtor_vt && syms.fn_actor_read_lock) {
+        EngineWorldPosition target_pos{};
+        bool got_pos = false;
+        void* lock_holder = nullptr;
+        __try {
+            void* p_lock = *reinterpret_cast<void* const*>(sp + 0x08);
+            const auto* p_comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* p_move = p_comps ? *reinterpret_cast<const uint8_t* const*>(p_comps + 0x1A0) : nullptr;
+            if (p_lock && p_move) {
+                const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(p_lock);
+                if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                    is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                    reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_holder, p_lock);
+                    if (lock_holder) {
+                        std::memcpy(&target_pos, p_move + 0xB4, sizeof(EngineWorldPosition));
+                        got_pos = true;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            got_pos = false;
+        }
+        if (lock_holder) {
+            seh_release_actor_read_lock(lock_holder);
+        }
+        if (got_pos) {
+            const float dx = std::clamp(cmd.kiss_offset_x, -1.2f, 1.2f);
+            const float dz = std::clamp(cmd.kiss_offset_z, -1.2f, 1.2f);
+            target_pos.x += dx;
+            target_pos.z += dz;
+
+            alignas(16) uint8_t spouse_ref[0x28] = {};
+            bool ref_acquired = false;
+            __try {
+                void** sam_slot = *syms.g_server_actor_mgr;
+                if (sam_slot && *sam_slot) {
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
+                    ref_acquired = true;
+                    if (spouse_ref[0x10] != 0) {
+                        const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                        if (sp_actor) {
+                            const auto* sp_comps = *reinterpret_cast<const uint8_t* const*>(sp_actor + 0x68);
+                            void* sp_move = sp_comps ? *reinterpret_cast<void* const*>(sp_comps + 0x1A0) : nullptr;
+                            if (sp_move) {
+                                const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(sp_move);
+                                if (mvt && is_in_range(mvt[0x198 / 8], syms.code_base, syms.code_size)) {
+                                    reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(sp_move, &target_pos, cmd.kiss_spouse_yaw);
+                                }
+                            }
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            if (ref_acquired) {
+                seh_release_actor_ref(syms, spouse_ref);
+            }
+        }
+    }
+
+    if (cmd.kiss_apply_buff != 0 && cmd.kiss_buff_skill_idx != kInvalidIndex16 &&
+        skill_comp && syms.fn_apply_self_skill != 0) {
+        const uint64_t now_ms = GetTickCount64();
+        const uint64_t cooldown = g_affection_buff_cooldown_ms.load(std::memory_order_relaxed);
+        const uint64_t prev_ms = g_last_affection_buff_ms.load(std::memory_order_relaxed);
+        if (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) >= cooldown) {
+            ServerSpouseFeedback fb{};
+            fb.kind = static_cast<uint8_t>(FeedbackKind::AffectionBuff);
+            fb.actor_key = spawned_key;
+            fb.primary_key = cmd.kiss_buff_skill_idx;
+            fb.status = 4;
+            __try {
+                uint32_t err = 0;
+                const uint16_t sidx_local = cmd.kiss_buff_skill_idx;
+                reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(skill_comp, &err, &sidx_local, 1u, 1u, 1u);
+                g_last_affection_buff_ms.store(now_ms, std::memory_order_relaxed);
+                fb.status = (err == 0) ? 1u : 4u;
+                fb.new_count = err;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                fb.status = 4;
+            }
+            push_server_feedback(fb);
+        }
+    }
+}
+
 void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
@@ -2948,7 +3074,9 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
         g_affection_buff_enabled.load(std::memory_order_acquire));
     const bool speak_enabled = (g_spouse_speak_hook_enabled.load(std::memory_order_acquire) &&
         syms.can_summon_spouse());
-    if (!buff_enabled && !speak_enabled) {
+    const uint32_t cheekkiss_key = g_cheekkiss_interaction_key.load(std::memory_order_acquire);
+    const bool kiss_enabled = (g_real_lip_kiss_enabled.load(std::memory_order_acquire) && cheekkiss_key != 0u);
+    if (!buff_enabled && !speak_enabled && !kiss_enabled) {
         return;
     }
 
@@ -2977,7 +3105,8 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
 
     const bool is_affection = buff_enabled && is_tracked_affection_key_lockfree(interaction_key);
     const bool is_talk = speak_enabled && is_tracked_talk_key_lockfree(interaction_key);
-    if (!is_affection && !is_talk) {
+    const bool is_cheekkiss = kiss_enabled && (interaction_key == cheekkiss_key);
+    if (!is_affection && !is_talk && !is_cheekkiss) {
         return;
     }
 
@@ -3053,6 +3182,15 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
             return;
         }
 
+        if (is_cheekkiss) {
+            ServerSpouseFeedback kfb{};
+            kfb.kind = static_cast<uint8_t>(FeedbackKind::CheekKissStarted);
+            kfb.actor_key = target_actor_key;
+            kfb.detail = interaction_key;
+            kfb.status = 1;
+            push_server_feedback(kfb);
+        }
+
         if (is_talk && !is_affection) {
             g_last_spouse_speak_ms.store(now_ms, std::memory_order_relaxed);
             fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseSpeak);
@@ -3097,7 +3235,8 @@ uint32_t* __fastcall nax_troc_dostep_wrapper(void* handler, uint32_t* out_err, c
     if (g_server_shutdown.load(std::memory_order_acquire) ||
         !g_server_syms_ready.load(std::memory_order_acquire) ||
         (!g_affection_buff_enabled.load(std::memory_order_acquire) &&
-         !g_spouse_speak_hook_enabled.load(std::memory_order_acquire)) ||
+         !g_spouse_speak_hook_enabled.load(std::memory_order_acquire) &&
+         !g_real_lip_kiss_enabled.load(std::memory_order_acquire)) ||
         !ctx) {
         return res;
     }
@@ -3231,6 +3370,8 @@ uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out
             seh_execute_server_dismount_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::CastWitchMagic)) {
             seh_execute_server_witch_magic_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::AlignSpouseForKiss)) {
+            seh_execute_server_align_kiss_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
             seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
         }
@@ -3858,8 +3999,54 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 26. Optional v1.10.0 Real Lip-to-Lip Kiss PoseModifier + Skeleton Bone API (zero code patches).
+    if (find_unique_pat("fn_find_bone_by_hash",
+            "44 8B 89 90 00 00 00 41 B8 00 00 00 00 41 83 E9 01 4C 8B 91 88 00 00 00 78 3A",
+            hit)) {
+        syms_.fn_find_bone_by_hash = code_va + hit;
+    }
+    if (find_unique_pat("fn_get_bone_ptr",
+            "48 89 5C 24 08 48 89 7C 24 10 4D 8B 59 68 49 0F BE C0 0F B7 D9 49 8D 3C C3 4C 8D 14 1B 45 84 C0",
+            hit)) {
+        syms_.fn_get_bone_ptr = code_va + hit;
+    }
+    if (find_unique_pat("fn_get_bone_transform",
+            "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 48 81 EC A0 00 00 00 C5 F8 29 70 D8 C5 F8 29 78 C8 48 8D 68 88 48 83 E5 E0 49 8B 40 68 4D 8B F1",
+            hit)) {
+        syms_.fn_get_bone_transform = code_va + hit;
+    }
+    if (find_unique_pat("fn_set_bone_transform",
+            "48 89 5C 24 08 48 89 7C 24 10 4C 8B 5C 24 28 49 8B D8 44 0F B7 D1 4D 03 D2 49 0F BE F9 45 84 C9 74 20 49 8B 83 88 00 00 00 49 8B 4B 70 46 0F B7 04 10 49 8B 43 78 42 0F B7 04 40 66 41 39 04 0A 75 28 49 8B 84 FB 80 00 00 00 C5 FC 10 02 C5 FC 10 4A 20",
+            hit)) {
+        syms_.fn_set_bone_transform = code_va + hit;
+    }
+    if (find_unique_pat("vt_pose_modifier_lookat",
+            "57 48 83 EC 20 48 8B D9 48 8D 05 ?? ?? ?? ?? 48 89 01 48 81 C1 08 01 00 00 4C 8D 0D ?? ?? ?? ??",
+            hit)) {
+        const uintptr_t vt = nax::resolve_rip_relative(code_bytes + hit + 8, code_va + hit + 8, 3, 7);
+        if (is_in_range(vt, module_base, image_size)) {
+            syms_.vt_pose_modifier_lookat = vt;
+        }
+    }
+    if (find_unique_pat("vt_pose_modifier_eyeblink",
+            "C6 41 48 03 48 8D 05 ?? ?? ?? ?? 48 89 01 66 89 69 50 C6 41 52 FF E8 ?? ?? ?? ??",
+            hit)) {
+        const uintptr_t vt = nax::resolve_rip_relative(code_bytes + hit + 4, code_va + hit + 4, 3, 7);
+        if (is_in_range(vt, module_base, image_size)) {
+            syms_.vt_pose_modifier_eyeblink = vt;
+        }
+    }
+    if (find_unique_pat("scene_pose_mod_mgr_offset",
+            "C5 78 28 CA 4C 8B F1 48 8B B9 ?? ?? 00 00 48 85 FF 0F 84 ?? ?? 00 00 48 8D 9F 68 01 00 00",
+            hit) && hit + 14 <= code_sec.size) {
+        const uint32_t pm_off = *reinterpret_cast<const uint32_t*>(code_bytes + hit + 10);
+        if (pm_off >= 0x100u && pm_off <= 0x1000u) {
+            syms_.scene_pose_mod_mgr_offset = pm_off;
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d lipKiss=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -3873,6 +4060,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_open_spouse_shop() ? 1 : 0,
         syms_.can_open_spouse_sell_shop() ? 1 : 0,
         syms_.can_open_witch_workshop() ? 1 : 0,
+        syms_.can_run_real_lip_kiss() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -3889,9 +4077,11 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
 
 void SpouseJobsBridge::notify_shutdown() noexcept {
     exit_spouse_shop_session(false);
+    stop_lip_kiss_and_restore_hooks();
     g_server_shutdown.store(true, std::memory_order_release);
     g_affection_buff_enabled.store(false, std::memory_order_release);
     g_spouse_speak_hook_enabled.store(false, std::memory_order_release);
+    g_real_lip_kiss_enabled.store(false, std::memory_order_release);
     banter_overlay_.request_stop_async();
     wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
@@ -3906,6 +4096,7 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
     wardrobe_overlay_.set_visible(false);
     exit_spouse_shop_session(false);
+    stop_lip_kiss_and_restore_hooks();
     for (auto& t : service_ui_targets_) {
         t.discovered = false;
         t.root_name.clear();
@@ -5468,6 +5659,17 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
     }
     g_affection_key_count.store(pub_cnt, std::memory_order_release);
 
+    uint32_t cheekkiss_key = 0u;
+    for (const auto& re : vanilla_romance_interactions_) {
+        std::string low = re.name;
+        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (low.find("cheekkiss") != std::string::npos || low.find("kiss") != std::string::npos) {
+            cheekkiss_key = re.key;
+            break;
+        }
+    }
+    g_cheekkiss_interaction_key.store(cheekkiss_key, std::memory_order_release);
+
     // 3. Resolve AffectionBuffSkillKey against SkillInfoManager.
     affection_buff_skill_idx_ = kInvalidIndex16;
     affection_buff_skill_name_.clear();
@@ -5510,9 +5712,11 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
         affection_buff_skill_idx_ != kInvalidIndex16 && pub_cnt > 0 && syms_.can_apply_affection_buff();
     const bool speak_on = cfg.enabled && cfg.enable_banter &&
         g_spouse_talk_key_count.load(std::memory_order_acquire) > 0 && syms_.can_summon_spouse();
+    const bool lip_kiss_on = cfg.enabled && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss();
     g_affection_buff_enabled.store(buff_on, std::memory_order_release);
     g_spouse_speak_hook_enabled.store(speak_on, std::memory_order_release);
-    if (buff_on || speak_on) {
+    g_real_lip_kiss_enabled.store(lip_kiss_on, std::memory_order_release);
+    if (buff_on || speak_on || (lip_kiss_on && cheekkiss_key != 0u)) {
         ensure_do_step_vtable_hook_once();
     }
 
@@ -6914,7 +7118,19 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         const auto fb = ring.items[r & (kFeedbackRingCap - 1u)];
         ring.read_idx.store(r + 1u, std::memory_order_release);
 
-        if (fb.kind == static_cast<uint8_t>(FeedbackKind::SummonSpouse)) {
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::CheekKissStarted)) {
+            if (cfg.enabled && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss()) {
+                start_lip_kiss_sequence(
+                    KissSequenceMode::CheekKissOverride,
+                    fb.actor_key,
+                    7.4f,
+                    static_cast<float>(cfg.kiss_head_tilt_degrees),
+                    now_ms);
+                nax::Logger::instance().info(
+                    "RealLipKiss: upgraded radial CheekKiss (key=%u) on spouse actor=0x%X to lip-to-lip embrace.",
+                    fb.detail, fb.actor_key);
+            }
+        } else if (fb.kind == static_cast<uint8_t>(FeedbackKind::SummonSpouse)) {
             if (fb.status == 1) {
                 nax::Logger::instance().info(
                     "SummonSpouse: spouse summoned (npcId=%u prevActor=0x%X).",
@@ -7405,6 +7621,7 @@ bool SpouseJobsBridge::build_pronoun_slots_once() {
     l10n_pool_buf_ = buf;
     l10n_pool_size_ = sz;
     pronoun_slots_.clear();
+    cheek_kiss_prompt_slots_.clear();
 
     // Walk null-terminated UTF-8 strings in the writable heap localization pool once.
     uint32_t pos = 0;
@@ -7425,6 +7642,18 @@ bool SpouseJobsBridge::build_pronoun_slots_once() {
                 slot.male = std::move(male_str);
                 slot.female = std::move(female_str);
                 pronoun_slots_.push_back(std::move(slot));
+            }
+            if (len <= 40u) {
+                std::string low(sv.data(), sv.size());
+                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (low == "kiss on the cheek" || low == "cheek kiss" || low == "kiss cheek" ||
+                    low == "kiss their cheek" || low == "kiss her cheek" || low == "kiss his cheek") {
+                    CheekKissPromptSlot kslot{};
+                    kslot.offset = start;
+                    kslot.orig.assign(sv.data(), sv.size());
+                    kslot.replacement = "Kiss";
+                    cheek_kiss_prompt_slots_.push_back(std::move(kslot));
+                }
             }
         }
         ++pos;
@@ -7455,16 +7684,35 @@ void SpouseJobsBridge::apply_npc_pronoun_gender(NpcGender target_gender) noexcep
     active_prompt_gender_ = target_gender;
 }
 
+void SpouseJobsBridge::apply_cheek_kiss_prompt_relabel(bool relabel) noexcept {
+    if (relabel == cheek_kiss_prompts_relabeled_ || !l10n_pool_buf_ || cheek_kiss_prompt_slots_.empty()) {
+        return;
+    }
+    for (const auto& s : cheek_kiss_prompt_slots_) {
+        const std::string& src = relabel ? s.replacement : s.orig;
+        seh_write_l10n_slot(l10n_pool_buf_, l10n_pool_size_, s.offset, s.orig.size(), src.c_str(), src.size());
+    }
+    cheek_kiss_prompts_relabeled_ = relabel;
+}
+
 void SpouseJobsBridge::restore_npc_pronouns() noexcept {
     apply_npc_pronoun_gender(NpcGender::Unknown);
+    apply_cheek_kiss_prompt_relabel(false);
 }
 
 void SpouseJobsBridge::update_npc_pronouns(const SpouseJobsConfig& cfg, uint64_t /*now_ms*/) {
-    if (!cfg.enabled || !cfg.fix_npc_pronouns) {
+    const bool want_pronouns = cfg.enabled && cfg.fix_npc_pronouns;
+    const bool want_kiss_relabel = cfg.enabled && cfg.enable_real_lip_kiss && cfg.relabel_cheek_kiss_prompt;
+    if (!want_pronouns && !want_kiss_relabel) {
         restore_npc_pronouns();
         return;
     }
-    if (!build_pronoun_slots_once()) {
+    if (!build_pronoun_slots_once() && cheek_kiss_prompt_slots_.empty()) {
+        return;
+    }
+    apply_cheek_kiss_prompt_relabel(want_kiss_relabel);
+    if (!want_pronouns) {
+        apply_npc_pronoun_gender(NpcGender::Unknown);
         return;
     }
     NpcGender desired = NpcGender::Unknown;
@@ -9099,6 +9347,7 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     snap.spouse_following = spouse_following_;
     snap.spouse_has_shop = false;
     snap.spouse_is_witch = false;
+    snap.kiss_active = is_lip_kiss_active();
     if (snap.has_live_spouse) {
         const auto cit = catalog_by_char_idx_.find(wardrobe_last_spouse_char_idx_);
         if (cit != catalog_by_char_idx_.end()) {
@@ -9425,6 +9674,1256 @@ void SpouseJobsBridge::update_wardrobe(
         }
         last_wardrobe_snapshot_ms_ = now_ms;
         publish_wardrobe_snapshot(cfg, true);
+    }
+}
+
+namespace {
+
+// ============================================================================
+// v1.10.0 Real Lip-to-Lip Kiss: Zero-Code-Patch IPoseModifier Vtable Hooks
+// ============================================================================
+constexpr size_t kPoseModVtableSlots = 93;
+constexpr size_t kPoseModSlotDtor = 0;
+constexpr size_t kPoseModSlotPhase = 83; // vtable[+0x298] -> phase byte (1 = post-anim pose pass)
+constexpr size_t kPoseModSlotEval = 90;  // vtable[+0x2D0] -> eval(this, dt, mgr, pose_ctx)
+constexpr size_t kPoseModMgrMaxSlots = 45; // 0x2D verified at 0x3D46381
+constexpr size_t kMaxPoseHooksPerActor = 4;
+constexpr size_t kMaxTotalPoseHooks = 16; // Static pool; slots are only reused once unhooked or destroyed.
+
+using FnPoseModDtor = void*(__fastcall*)(void* self, unsigned int flags);
+using FnPoseModPhase = uint8_t(__fastcall*)(void* self);
+using FnPoseModEval = uint8_t(__fastcall*)(void* self, float dt, void* mgr, void* pose_ctx);
+
+using FnFindBoneByHash = int32_t(__fastcall*)(const void* skel_plus_0x20, uint32_t bone_hash);
+using FnGetBonePtr = Mat4*(__fastcall*)(uint16_t bone_idx, void* local_mats_holder, int8_t lod_level, void* bone_pose_holder);
+using FnGetBoneTransform = void(__fastcall*)(Mat4* out_model_mat, int32_t bone_idx, void* bone_pose_holder, void* local_mats_holder, int8_t lod_level);
+using FnSetBoneTransform = void(__fastcall*)(uint16_t bone_idx, const Mat4* new_local_mat, void* local_mats_holder, int8_t lod_level, void* skel);
+
+struct PoseModHookSlot {
+    alignas(16) uintptr_t vtable_storage[kPoseModVtableSlots + 1] = {};
+    // Once bound to a specific original vtable class, vtable_storage/orig_vtable/orig_dtor/orig_eval stay immutable forever.
+    std::atomic<uintptr_t*> bound_orig_vtable{nullptr};
+    std::atomic<uint32_t> in_flight{0};
+    std::atomic<void*> mod_obj{nullptr};
+    std::atomic<void*> expected_mgr{nullptr};
+    std::atomic<uintptr_t*> orig_vtable{nullptr};
+    std::atomic<FnPoseModDtor> orig_dtor{nullptr};
+    std::atomic<FnPoseModEval> orig_eval{nullptr};
+    std::atomic<uint8_t> is_player{0};
+    std::atomic<uint8_t> is_primary_solver{0};
+    std::atomic<uint8_t> suppress_during_kiss{0};
+    std::atomic<uint8_t> mgr_slot_idx{0xFF};
+};
+
+struct PoseSlotInFlightGuard {
+    std::atomic<uint32_t>& counter;
+    explicit PoseSlotInFlightGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
+        counter.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~PoseSlotInFlightGuard() noexcept {
+        counter.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+};
+
+PoseModHookSlot g_pose_hooks[kMaxTotalPoseHooks]{};
+
+bool has_any_active_pose_hook() noexcept {
+    for (size_t i = 0; i < kMaxTotalPoseHooks; ++i) {
+        if (g_pose_hooks[i].mod_obj.load(std::memory_order_acquire) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct KissRuntimeStateSnapshot {
+    KissSequenceMode mode = KissSequenceMode::None;
+    uint32_t spouse_actor_key = 0;
+    uint64_t start_ms = 0;
+    uint64_t cancel_ms = 0;
+    float duration_sec = 5.5f;
+    float head_tilt_deg = 13.0f;
+    Vec3 player_start_world{};
+    bool has_player_start_world = false;
+    KissAnchor locked_anchor{};
+};
+
+// Lock-free seqlock containers shared between simulation thread and animation evaluation thread(s).
+// Zero heap allocations and zero mutex locks inside pose callbacks.
+struct AtomicKissStateBox {
+    std::atomic<uint32_t> seq{0};
+    KissRuntimeStateSnapshot data{};
+};
+
+struct AtomicTelemetryBox {
+    std::atomic<uint32_t> seq{0};
+    KissActorTelemetry data{};
+};
+
+AtomicKissStateBox g_kiss_state_box{};
+AtomicTelemetryBox g_kiss_telemetry_box[2]{};  // [0] = player pre-kiss, [1] = spouse pre-kiss
+AtomicTelemetryBox g_kiss_post_pose_box[2]{};  // [0] = player post-glide/head, [1] = spouse post-glide/head
+
+void write_kiss_state_snapshot(const KissRuntimeStateSnapshot& src) noexcept {
+    const uint32_t s = g_kiss_state_box.seq.load(std::memory_order_relaxed);
+    g_kiss_state_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_kiss_state_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_kiss_state_box.seq.store(s + 2u, std::memory_order_release);
+}
+
+bool read_kiss_state_snapshot(KissRuntimeStateSnapshot& out) noexcept {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint32_t s1 = g_kiss_state_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const KissRuntimeStateSnapshot tmp = g_kiss_state_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_kiss_state_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
+}
+
+void write_telemetry_box(AtomicTelemetryBox& box, const KissActorTelemetry& src) noexcept {
+    const uint32_t s = box.seq.load(std::memory_order_relaxed);
+    box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    box.seq.store(s + 2u, std::memory_order_release);
+}
+
+bool read_telemetry_box(const AtomicTelemetryBox& box, KissActorTelemetry& out) noexcept {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint32_t s1 = box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const KissActorTelemetry tmp = box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
+}
+
+void write_actor_telemetry(int idx, const KissActorTelemetry& src) noexcept {
+    write_telemetry_box(g_kiss_telemetry_box[idx & 1], src);
+}
+
+bool read_actor_telemetry(int idx, KissActorTelemetry& out) noexcept {
+    return read_telemetry_box(g_kiss_telemetry_box[idx & 1], out);
+}
+
+bool seh_find_self_client_player(const ResolvedSpouseSymbols& syms, const void*& out_self_player) noexcept {
+    out_self_player = nullptr;
+    if (!syms.g_game_client) {
+        return false;
+    }
+    __try {
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+        const auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(gc + 0x30);
+        if (!actor_mgr) return false;
+        const auto* sp = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50);
+        if (!sp || reinterpret_cast<uintptr_t>(sp) < 0x10000u) return false;
+        out_self_player = sp;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_self_player = nullptr;
+        return false;
+    }
+}
+
+bool seh_resolve_actor_pose_mod_mgr(const ResolvedSpouseSymbols& syms, const void* client_actor, void*& out_pm_mgr) noexcept {
+    out_pm_mgr = nullptr;
+    if (!client_actor || syms.scene_pose_mod_mgr_offset < 0x100u || syms.scene_pose_mod_mgr_offset > 0x1000u) {
+        return false;
+    }
+    __try {
+        const auto* actor = reinterpret_cast<const uint8_t*>(client_actor);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x40);
+        if (!scene_comp || reinterpret_cast<uintptr_t>(scene_comp) < 0x10000u) return false;
+        const auto* scene_wrap = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x130);
+        if (!scene_wrap || reinterpret_cast<uintptr_t>(scene_wrap) < 0x10000u) return false;
+        const auto* scene_ptr = *reinterpret_cast<const uint8_t* const*>(scene_wrap);
+        if (!scene_ptr || reinterpret_cast<uintptr_t>(scene_ptr) < 0x10000u) return false;
+        const auto* scene_obj = *reinterpret_cast<const uint8_t* const*>(scene_ptr + 0x08);
+        if (!scene_obj || reinterpret_cast<uintptr_t>(scene_obj) < 0x10000u) return false;
+        void* pm_mgr = *reinterpret_cast<void* const*>(scene_obj + syms.scene_pose_mod_mgr_offset);
+        if (!pm_mgr || reinterpret_cast<uintptr_t>(pm_mgr) < 0x10000u) return false;
+        out_pm_mgr = pm_mgr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_pm_mgr = nullptr;
+        return false;
+    }
+}
+
+struct LiveBoneCtx {
+    Mat4 world_mat{};
+    Mat4 inv_world_mat{};
+    const ResolvedSpouseSymbols* syms = nullptr;
+    void* bone_pose_holder = nullptr;
+    void* skel = nullptr;
+    void* local_mats_holder = nullptr;
+    const uint8_t* bone_info_arr = nullptr;
+    uint32_t bone_count = 0;
+    int8_t lod_level = 0;
+
+    int32_t find_bone(uint32_t hash) const noexcept {
+        const int32_t idx = reinterpret_cast<FnFindBoneByHash>(syms->fn_find_bone_by_hash)(
+            reinterpret_cast<const uint8_t*>(skel) + 0x20, hash);
+        if (idx < 0 || static_cast<uint32_t>(idx) >= bone_count) {
+            return -1;
+        }
+        return idx;
+    }
+
+    int32_t parent_of(int32_t bone_idx) const noexcept {
+        if (bone_idx < 0 || static_cast<uint32_t>(bone_idx) >= bone_count || !bone_info_arr) {
+            return -1;
+        }
+        const int32_t p = *reinterpret_cast<const int32_t*>(bone_info_arr + static_cast<size_t>(bone_idx) * 0xB0u + 0x84u);
+        return (p >= 0 && static_cast<uint32_t>(p) < bone_count) ? p : -1;
+    }
+
+    bool read_local(int32_t bone_idx, Mat4& out) const noexcept {
+        if (bone_idx < 0 || static_cast<uint32_t>(bone_idx) >= bone_count) return false;
+        const Mat4* p = reinterpret_cast<FnGetBonePtr>(syms->fn_get_bone_ptr)(
+            static_cast<uint16_t>(bone_idx), local_mats_holder, lod_level, bone_pose_holder);
+        if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u) return false;
+        out = *p;
+        return is_finite_mat4(out);
+    }
+
+    bool read_world(int32_t bone_idx, Mat4& out) const noexcept {
+        if (bone_idx < 0 || static_cast<uint32_t>(bone_idx) >= bone_count) return false;
+        Mat4 model_m{};
+        reinterpret_cast<FnGetBoneTransform>(syms->fn_get_bone_transform)(
+            &model_m, bone_idx, bone_pose_holder, local_mats_holder, lod_level);
+        if (!is_finite_mat4(model_m)) return false;
+        out = mat4_mul(model_m, world_mat);
+        return is_finite_mat4(out);
+    }
+
+    void write_local(int32_t bone_idx, const Mat4& m) const noexcept {
+        if (bone_idx < 0 || static_cast<uint32_t>(bone_idx) >= bone_count || !is_finite_mat4(m)) return;
+        reinterpret_cast<FnSetBoneTransform>(syms->fn_set_bone_transform)(
+            static_cast<uint16_t>(bone_idx), &m, local_mats_holder, lod_level, skel);
+    }
+};
+
+// Reads live face orientation & lip world position using facial landmarks when available (or calibrated Head fallback).
+void sample_live_face_state(
+    const LiveBoneCtx& bc,
+    int32_t idx_head,
+    int32_t idx_lip_l,
+    int32_t idx_lip_r,
+    int32_t idx_eye_l,
+    int32_t idx_eye_r,
+    Vec3& out_head_pos,
+    Vec3& out_lip_pos,
+    Vec3& out_face_fwd,
+    Vec3& out_face_up,
+    Vec3& out_face_left) noexcept {
+    Mat4 head_w{};
+    if (!bc.read_world(idx_head, head_w)) {
+        out_head_pos = mat4_translation(bc.world_mat);
+        out_lip_pos = out_head_pos;
+        out_face_fwd = Vec3{0.0f, 0.0f, -1.0f};
+        out_face_up = Vec3{0.0f, 1.0f, 0.0f};
+        out_face_left = Vec3{1.0f, 0.0f, 0.0f};
+        return;
+    }
+    out_head_pos = mat4_translation(head_w);
+
+    // Verified from phm_01.pab / phw_01.pab bind pose: Head row0 = Up, row1 = Left, row2 = Face Forward.
+    out_face_up = vec_normalize(Vec3{head_w.m[0][0], head_w.m[0][1], head_w.m[0][2]}, Vec3{0.0f, 1.0f, 0.0f});
+    out_face_left = vec_normalize(Vec3{head_w.m[1][0], head_w.m[1][1], head_w.m[1][2]}, Vec3{1.0f, 0.0f, 0.0f});
+    out_face_fwd = vec_normalize(Vec3{head_w.m[2][0], head_w.m[2][1], head_w.m[2][2]}, Vec3{0.0f, 0.0f, -1.0f});
+    out_lip_pos = mat4_transform_point(Vec3{-0.008f, 0.0f, 0.105f}, head_w);
+
+    Mat4 lip_l_w{}, lip_r_w{};
+    if (bc.lod_level == 0 && idx_lip_l >= 0 && idx_lip_r >= 0 &&
+        bc.read_world(idx_lip_l, lip_l_w) && bc.read_world(idx_lip_r, lip_r_w)) {
+        out_lip_pos = vec_lerp(mat4_translation(lip_l_w), mat4_translation(lip_r_w), 0.5f);
+        Mat4 eye_l_w{}, eye_r_w{};
+        if (idx_eye_l >= 0 && idx_eye_r >= 0 &&
+            bc.read_world(idx_eye_l, eye_l_w) && bc.read_world(idx_eye_r, eye_r_w)) {
+            const Vec3 el = mat4_translation(eye_l_w);
+            const Vec3 er = mat4_translation(eye_r_w);
+            const Vec3 eye_mid = vec_lerp(el, er, 0.5f);
+            const Vec3 up_ref = vec_normalize(vec_sub(eye_mid, out_lip_pos), out_face_up);
+            const Vec3 left_ref = vec_normalize(vec_sub(el, er), out_face_left);
+            const Vec3 fwd_ref = vec_normalize(vec_cross(up_ref, left_ref), out_face_fwd);
+            if (vec_dot(fwd_ref, out_face_fwd) > 0.2f) {
+                out_face_up = up_ref;
+                out_face_left = left_ref;
+                out_face_fwd = fwd_ref;
+            }
+        }
+    }
+}
+
+void seh_publish_and_apply_kiss_pose(
+    bool is_player,
+    void* pose_ctx,
+    const KissRuntimeStateSnapshot& kiss_state,
+    const KissPhaseWeights& w) noexcept {
+    if (!pose_ctx || !g_server_syms_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    const ResolvedSpouseSymbols& syms = g_server_syms;
+    if (!syms.can_run_real_lip_kiss()) {
+        return;
+    }
+
+    __try {
+        const auto* pctx = reinterpret_cast<const uint8_t*>(pose_ctx);
+        LiveBoneCtx bc{};
+        bc.syms = &syms;
+        bc.bone_pose_holder = *reinterpret_cast<void* const*>(pctx + 0x68);
+        bc.skel = *reinterpret_cast<void* const*>(pctx + 0x70);
+        bc.local_mats_holder = *reinterpret_cast<void* const*>(pctx + 0x80);
+        bc.lod_level = *reinterpret_cast<const int8_t*>(pctx + 0x1E5);
+        if (!bc.bone_pose_holder || !bc.skel || !bc.local_mats_holder || bc.lod_level < 0 || bc.lod_level > 4) {
+            return;
+        }
+        std::memcpy(&bc.world_mat, pctx + 0x128, sizeof(Mat4));
+        if (!mat4_invert_affine(bc.world_mat, bc.inv_world_mat)) {
+            return;
+        }
+        const auto* sk = reinterpret_cast<const uint8_t*>(bc.skel);
+        bc.bone_count = *reinterpret_cast<const uint32_t*>(sk + 0x50);
+        bc.bone_info_arr = *reinterpret_cast<const uint8_t* const*>(sk + 0x58);
+        if (bc.bone_count < 32u || bc.bone_count > 2048u || !bc.bone_info_arr) {
+            return;
+        }
+
+        const int32_t idx_bip01 = bc.find_bone(bone_hash::kBip01);
+        const int32_t idx_pelvis = bc.find_bone(bone_hash::kPelvis);
+        const int32_t idx_spine = bc.find_bone(bone_hash::kSpine);
+        const int32_t idx_spine1 = bc.find_bone(bone_hash::kSpine1);
+        const int32_t idx_spine2 = bc.find_bone(bone_hash::kSpine2);
+        const int32_t idx_neck = bc.find_bone(bone_hash::kNeck);
+        const int32_t idx_head = bc.find_bone(bone_hash::kHead);
+        const int32_t idx_lip_l = bc.find_bone(bone_hash::kLip00L);
+        const int32_t idx_lip_r = bc.find_bone(bone_hash::kLip00R);
+        const int32_t idx_eye_l = bc.find_bone(bone_hash::kEyeballL);
+        const int32_t idx_eye_r = bc.find_bone(bone_hash::kEyeballR);
+        if (idx_bip01 < 0 || idx_pelvis < 0 || idx_spine2 < 0 || idx_neck < 0 || idx_head < 0) {
+            return;
+        }
+
+        Mat4 pelvis_w{}, chest_w{};
+        if (!bc.read_world(idx_pelvis, pelvis_w) || !bc.read_world(idx_spine2, chest_w)) {
+            return;
+        }
+
+        Vec3 head_pos{}, lip_pos{}, face_fwd{}, face_up{}, face_left{};
+        sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
+            head_pos, lip_pos, face_fwd, face_up, face_left);
+
+        // Always publish fresh pre-kiss vanilla world telemetry for this actor.
+        KissActorTelemetry tel{};
+        tel.world_pos = mat4_translation(bc.world_mat);
+        tel.pelvis_world = mat4_translation(pelvis_w);
+        tel.chest_world = mat4_translation(chest_w);
+        tel.head_world = head_pos;
+        tel.lip_world = lip_pos;
+        tel.head_left_world = face_left;
+        tel.head_fwd_world = face_fwd;
+        tel.tick_ms = GetTickCount64();
+        tel.valid = true;
+        write_actor_telemetry(is_player ? 0 : 1, tel);
+
+        if (kiss_state.mode == KissSequenceMode::None || w.finished ||
+            (w.body_w <= 1e-4f && w.kiss_w <= 1e-4f && w.eye_w <= 1e-4f)) {
+            return;
+        }
+
+        // Resolve shared world-space lip contact anchor (locked once both actors report valid telemetry).
+        KissAnchor anchor = kiss_state.locked_anchor;
+        KissActorTelemetry partner_tel{};
+        read_actor_telemetry(is_player ? 1 : 0, partner_tel);
+        if (!anchor.valid && partner_tel.valid) {
+            anchor = is_player
+                ? compute_kiss_anchor(tel, partner_tel, kiss_state.head_tilt_deg)
+                : compute_kiss_anchor(partner_tel, tel, kiss_state.head_tilt_deg);
+        }
+        if (!anchor.valid) {
+            return;
+        }
+
+        const Vec3 world_up{0.0f, 1.0f, 0.0f};
+        const Vec3 own_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
+
+        // 1. Smooth horizontal embrace glide + facing turn on Bip01 root bone.
+        Mat4 bip01_local{};
+        if (bc.read_local(idx_bip01, bip01_local) && w.body_w > 1e-4f) {
+            const float desired_half_sep = 0.175f; // 35cm chest-to-chest intimate embrace spacing
+            const Vec3 desired_pelvis_xz = is_player
+                ? vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep))
+                : vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep));
+            Vec3 dxz = vec_sub(desired_pelvis_xz, Vec3{tel.pelvis_world.x, 0.0f, tel.pelvis_world.z});
+            dxz.y = 0.0f;
+            dxz = vec_scale(vec_clamp_len(dxz, 0.55f), w.body_w);
+            const Vec3 local_delta = mat4_transform_dir(dxz, bc.inv_world_mat);
+            bip01_local.m[3][0] += local_delta.x;
+            bip01_local.m[3][1] += local_delta.y;
+            bip01_local.m[3][2] += local_delta.z;
+
+            // Gently face Bip01 squarely toward partner using live shoulder-line chest forward.
+            const int32_t idx_lua_pre = bc.find_bone(bone_hash::kLUpperArm);
+            const int32_t idx_rua_pre = bc.find_bone(bone_hash::kRUpperArm);
+            Mat4 lua_w{}, rua_w{}, bip01_w{};
+            if (idx_lua_pre >= 0 && idx_rua_pre >= 0 &&
+                bc.read_world(idx_lua_pre, lua_w) && bc.read_world(idx_rua_pre, rua_w) &&
+                bc.read_world(idx_bip01, bip01_w)) {
+                Vec3 sh_left = vec_sub(mat4_translation(lua_w), mat4_translation(rua_w));
+                sh_left.y = 0.0f;
+                const Vec3 cur_body_fwd = vec_normalize(vec_cross(world_up, vec_normalize(sh_left)), own_fwd);
+                bip01_local = solve_local_aim_matrix(
+                    bip01_local, bip01_w, bc.world_mat, cur_body_fwd, world_up, own_fwd, world_up,
+                    1.05f, w.body_w * 0.65f);
+            }
+            bc.write_local(idx_bip01, bip01_local);
+        }
+
+        // 2. Distribute chest facing + gentle forward lean across Spine, Spine1, Spine2.
+        const int32_t spine_chain[3] = {idx_spine, idx_spine1, idx_spine2};
+        const float spine_weights[3] = {0.24f, 0.34f, 0.45f};
+        const float spine_max_ang[3] = {0.42f, 0.50f, 0.60f};
+        const int32_t idx_lua = bc.find_bone(bone_hash::kLUpperArm);
+        const int32_t idx_rua = bc.find_bone(bone_hash::kRUpperArm);
+        if (idx_lua >= 0 && idx_rua >= 0 && w.body_w > 1e-4f) {
+            const float dy_lean = anchor.lip_contact_world.y - tel.lip_world.y;
+            const float lean_pitch = std::clamp(dy_lean * 0.45f - 0.05f, -0.18f, 0.08f);
+            const Vec3 spine_target_fwd = vec_normalize(
+                vec_add(vec_scale(own_fwd, std::cos(lean_pitch)), vec_scale(world_up, std::sin(lean_pitch))),
+                own_fwd);
+            for (int si = 0; si < 3; ++si) {
+                const int32_t bidx = spine_chain[si];
+                if (bidx < 0) continue;
+                const int32_t pidx = bc.parent_of(bidx);
+                if (pidx < 0) continue;
+                Mat4 loc_m{}, bone_w{}, parent_w{}, lua_w{}, rua_w{};
+                if (!bc.read_local(bidx, loc_m) || !bc.read_world(bidx, bone_w) || !bc.read_world(pidx, parent_w) ||
+                    !bc.read_world(idx_lua, lua_w) || !bc.read_world(idx_rua, rua_w)) {
+                    continue;
+                }
+                const Vec3 sh_left = vec_normalize(vec_sub(mat4_translation(lua_w), mat4_translation(rua_w)));
+                const Vec3 cur_chest_fwd = vec_normalize(vec_cross(world_up, sh_left), own_fwd);
+                const Mat4 new_loc = solve_local_aim_matrix(
+                    loc_m, bone_w, parent_w, cur_chest_fwd, world_up, spine_target_fwd, world_up,
+                    spine_max_ang[si], w.body_w * spine_weights[si]);
+                bc.write_local(bidx, new_loc);
+            }
+        }
+
+        // 3. Exact World-Space Neck + Head Lip Aim with complementary anti-nose-clip head tilt.
+        if (w.kiss_w > 1e-4f) {
+            Vec3 cur_head_pos{}, cur_lip_pos{}, cur_face_fwd{}, cur_face_up{}, cur_face_left{};
+            sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
+                cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
+
+            Vec3 target_fwd{}, target_up{};
+            compute_kiss_face_basis(anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up);
+
+            // Neck takes 35% of the orientation delta first.
+            const int32_t neck_parent = bc.parent_of(idx_neck);
+            Mat4 neck_loc{}, neck_w{}, neck_pw{};
+            if (neck_parent >= 0 && bc.read_local(idx_neck, neck_loc) &&
+                bc.read_world(idx_neck, neck_w) && bc.read_world(neck_parent, neck_pw)) {
+                const Mat4 new_neck = solve_local_aim_matrix(
+                    neck_loc, neck_w, neck_pw, cur_face_fwd, cur_face_up, target_fwd, target_up,
+                    0.65f, w.kiss_w * 0.35f);
+                bc.write_local(idx_neck, new_neck);
+            }
+
+            // Re-sample Head after Neck update and lock Head directly onto the exact target lip orientation.
+            sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
+                cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
+            compute_kiss_face_basis(anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up);
+
+            const int32_t head_parent = bc.parent_of(idx_head);
+            Mat4 head_loc{}, head_w{}, head_pw{};
+            if (head_parent >= 0 && bc.read_local(idx_head, head_loc) &&
+                bc.read_world(idx_head, head_w) && bc.read_world(head_parent, head_pw)) {
+                const Mat4 new_head = solve_local_aim_matrix(
+                    head_loc, head_w, head_pw, cur_face_fwd, cur_face_up, target_fwd, target_up,
+                    1.15f, w.kiss_w);
+                bc.write_local(idx_head, new_head);
+            }
+
+            // 4. Exact Millimeter Lip-to-Lip Contact Closure via clamped Bip01 root adjustment.
+            sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
+                cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
+            Vec3 target_lip = is_player ? anchor.player_target_lip : anchor.spouse_target_lip;
+            target_lip.y += w.breath_m;
+            Vec3 residual = vec_sub(target_lip, cur_lip_pos);
+            Vec3 res_xz{residual.x, 0.0f, residual.z};
+            res_xz = vec_clamp_len(res_xz, 0.24f);
+            const float res_y = std::clamp(residual.y, -0.12f, 0.09f);
+            const Vec3 clamped_res = vec_scale(Vec3{res_xz.x, res_y, res_xz.z}, w.kiss_w);
+
+            if (bc.read_local(idx_bip01, bip01_local)) {
+                const Vec3 loc_res = mat4_transform_dir(clamped_res, bc.inv_world_mat);
+                bip01_local.m[3][0] += loc_res.x;
+                bip01_local.m[3][1] += loc_res.y;
+                bip01_local.m[3][2] += loc_res.z;
+                bc.write_local(idx_bip01, bip01_local);
+            }
+        }
+
+        // Publish post-glide / post-head world telemetry so the partner's arm IK targets the moved body accurately.
+        {
+            Mat4 post_pelvis_w{}, post_chest_w{}, post_head_w{};
+            if (bc.read_world(idx_pelvis, post_pelvis_w) &&
+                bc.read_world(idx_spine2, post_chest_w) &&
+                bc.read_world(idx_head, post_head_w)) {
+                KissActorTelemetry post_tel = tel;
+                post_tel.pelvis_world = mat4_translation(post_pelvis_w);
+                post_tel.chest_world = mat4_translation(post_chest_w);
+                post_tel.head_world = mat4_translation(post_head_w);
+                post_tel.tick_ms = GetTickCount64();
+                post_tel.valid = true;
+                write_telemetry_box(g_kiss_post_pose_box[is_player ? 0 : 1], post_tel);
+            }
+        }
+
+        // 5. Warm Embracing Arms (2-Bone Analytical IK: Kliff cradles cheek + waist, spouse rests hands on chest/shoulders).
+        if (w.body_w > 1e-4f && partner_tel.valid) {
+            KissActorTelemetry partner_for_ik = partner_tel;
+            KissActorTelemetry post_partner{};
+            const uint64_t now_ik_ms = GetTickCount64();
+            if (read_telemetry_box(g_kiss_post_pose_box[is_player ? 1 : 0], post_partner) &&
+                post_partner.valid && now_ik_ms >= post_partner.tick_ms && (now_ik_ms - post_partner.tick_ms) < 250u) {
+                partner_for_ik = post_partner;
+            } else {
+                // Frame-0 fallback before partner posts post-glide pose: apply partner's expected glide delta toward anchor.
+                const float desired_half_sep = 0.175f;
+                const Vec3 p_desired_xz = is_player
+                    ? vec_add(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep))
+                    : vec_sub(anchor.mid_xz, vec_scale(anchor.axis_p2s, desired_half_sep));
+                Vec3 p_dxz = vec_sub(p_desired_xz, Vec3{partner_tel.pelvis_world.x, 0.0f, partner_tel.pelvis_world.z});
+                p_dxz.y = 0.0f;
+                p_dxz = vec_scale(vec_clamp_len(p_dxz, 0.55f), w.body_w);
+                partner_for_ik.pelvis_world = vec_add(partner_for_ik.pelvis_world, p_dxz);
+                partner_for_ik.chest_world = vec_add(partner_for_ik.chest_world, p_dxz);
+                partner_for_ik.head_world = vec_add(partner_for_ik.head_world, p_dxz);
+            }
+            Vec3 l_hand_tgt{}, r_hand_tgt{}, l_pole{}, r_pole{};
+            compute_embrace_hand_targets(anchor, is_player, partner_for_ik, l_hand_tgt, r_hand_tgt, l_pole, r_pole);
+
+            const int32_t idx_lfa = bc.find_bone(bone_hash::kLForearm);
+            const int32_t idx_lhd = bc.find_bone(bone_hash::kLHand);
+            const int32_t idx_rfa = bc.find_bone(bone_hash::kRForearm);
+            const int32_t idx_rhd = bc.find_bone(bone_hash::kRHand);
+
+            auto solve_arm = [&](int32_t i_up, int32_t i_lo, int32_t i_hd, const Vec3& tgt, const Vec3& pole) {
+                if (i_up < 0 || i_lo < 0 || i_hd < 0) return;
+                const int32_t i_up_p = bc.parent_of(i_up);
+                if (i_up_p < 0) return;
+                Mat4 up_l{}, lo_l{}, up_pw{}, up_w{}, lo_w{}, hd_w{};
+                if (!bc.read_local(i_up, up_l) || !bc.read_local(i_lo, lo_l) ||
+                    !bc.read_world(i_up_p, up_pw) || !bc.read_world(i_up, up_w) ||
+                    !bc.read_world(i_lo, lo_w) || !bc.read_world(i_hd, hd_w)) {
+                    return;
+                }
+                const TwoBoneIkSolution ik = solve_two_bone_arm_ik(
+                    up_l, lo_l, up_pw, up_w, lo_w, mat4_translation(hd_w), tgt, pole, w.body_w * 0.92f);
+                if (ik.valid) {
+                    bc.write_local(i_up, ik.upper_local);
+                    bc.write_local(i_lo, ik.lower_local);
+                }
+            };
+
+            solve_arm(idx_lua, idx_lfa, idx_lhd, l_hand_tgt, l_pole);
+            solve_arm(idx_rua, idx_rfa, idx_rhd, r_hand_tgt, r_pole);
+        }
+
+        // 6. Peacefully Closed Eyes & Soft Kissing Lips (B_face_com child bones, LOD0).
+        if (bc.lod_level == 0) {
+            if (w.eye_w > 1e-4f) {
+                for (uint32_t h : bone_hash::kUpperEyelidPrimary) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0012f * w.eye_w;
+                        m.m[3][1] -= 0.0085f * w.eye_w;
+                        bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kUpperEyelidCrease) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][1] -= 0.0040f * w.eye_w;
+                        bc.write_local(b, m);
+                    }
+                }
+            }
+            if (w.lip_w > 1e-4f) {
+                for (uint32_t h : bone_hash::kUpperLipCenter) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0044f * w.lip_w;
+                        m.m[3][1] -= 0.0008f * w.lip_w;
+                        bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kLowerLipCenter) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0044f * w.lip_w;
+                        m.m[3][1] += 0.0010f * w.lip_w;
+                        bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kInnerLipCenter) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0034f * w.lip_w;
+                        bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kLipCornerL) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0018f * w.lip_w;
+                        m.m[3][2] -= 0.0022f * w.lip_w; // pull left corner slightly toward midline
+                        bc.write_local(b, m);
+                    }
+                }
+                for (uint32_t h : bone_hash::kLipCornerR) {
+                    const int32_t b = bc.find_bone(h);
+                    Mat4 m{};
+                    if (b >= 0 && bc.read_local(b, m)) {
+                        m.m[3][0] += 0.0018f * w.lip_w;
+                        m.m[3][2] += 0.0022f * w.lip_w; // pull right corner slightly toward midline
+                        bc.write_local(b, m);
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+template <size_t SlotIdx>
+void* __fastcall nax_pose_mod_dtor_thunk(void* mod_this, unsigned int flags) noexcept {
+    auto& slot = g_pose_hooks[SlotIdx];
+    PoseSlotInFlightGuard guard(slot.in_flight);
+    auto* orig_vt = slot.orig_vtable.load(std::memory_order_acquire);
+    auto orig_dtor = slot.orig_dtor.load(std::memory_order_acquire);
+    void* expected_vt = slot.vtable_storage + 1;
+    if (mod_this && orig_vt) {
+        InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(mod_this), orig_vt, expected_vt);
+    }
+    if (slot.mod_obj.load(std::memory_order_acquire) == mod_this) {
+        slot.is_primary_solver.store(0, std::memory_order_release);
+        slot.suppress_during_kiss.store(0, std::memory_order_release);
+        slot.expected_mgr.store(nullptr, std::memory_order_release);
+        slot.mod_obj.store(nullptr, std::memory_order_release);
+    }
+    if (orig_dtor) {
+        return orig_dtor(mod_this, flags);
+    }
+    if (mod_this) {
+        auto* live_vt = *reinterpret_cast<uintptr_t* const*>(mod_this);
+        if (live_vt && live_vt != expected_vt) {
+            return reinterpret_cast<FnPoseModDtor>(live_vt[kPoseModSlotDtor])(mod_this, flags);
+        }
+    }
+    return mod_this;
+}
+
+template <size_t SlotIdx>
+uint8_t __fastcall nax_pose_mod_eval_thunk(void* mod_this, float dt, void* mgr, void* pose_ctx) noexcept {
+    auto& slot = g_pose_hooks[SlotIdx];
+    PoseSlotInFlightGuard guard(slot.in_flight);
+    auto orig_eval = slot.orig_eval.load(std::memory_order_acquire);
+    void* expected_vt = slot.vtable_storage + 1;
+
+    auto call_safe_orig = [&]() noexcept -> uint8_t {
+        if (mod_this) {
+            auto* live_vt = *reinterpret_cast<uintptr_t* const*>(mod_this);
+            if (live_vt && live_vt != expected_vt) {
+                return reinterpret_cast<FnPoseModEval>(live_vt[kPoseModSlotEval])(mod_this, dt, mgr, pose_ctx);
+            }
+        }
+        return orig_eval ? orig_eval(mod_this, dt, mgr, pose_ctx) : 0u;
+    };
+
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        slot.mod_obj.load(std::memory_order_acquire) != mod_this ||
+        slot.expected_mgr.load(std::memory_order_acquire) != mgr) {
+        return call_safe_orig();
+    }
+
+    thread_local KissRuntimeStateSnapshot t_cached_snap{};
+    thread_local bool t_have_cached_snap = false;
+    KissRuntimeStateSnapshot snap{};
+    bool have_snap = read_kiss_state_snapshot(snap);
+    if (have_snap) {
+        t_cached_snap = snap;
+        t_have_cached_snap = true;
+    } else if (t_have_cached_snap) {
+        snap = t_cached_snap;
+        have_snap = true;
+    }
+
+    KissPhaseWeights w{};
+    if (have_snap && snap.mode != KissSequenceMode::None) {
+        const uint64_t now_ms = GetTickCount64();
+        const float elapsed = (now_ms >= snap.start_ms)
+            ? (static_cast<float>(now_ms - snap.start_ms) * 0.001f)
+            : 0.0f;
+        const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
+            ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
+            : -1.0f;
+        w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed);
+    } else {
+        w.finished = true;
+    }
+
+    const bool suppress = (slot.suppress_during_kiss.load(std::memory_order_acquire) != 0) &&
+                          !w.finished && (w.kiss_w >= 0.20f || w.eye_w >= 0.30f);
+    uint8_t res = 0u;
+    if (!suppress) {
+        res = call_safe_orig();
+    }
+
+    if (slot.is_primary_solver.load(std::memory_order_acquire) != 0) {
+        seh_publish_and_apply_kiss_pose(slot.is_player.load(std::memory_order_acquire) != 0, pose_ctx, snap, w);
+    }
+    return res;
+}
+
+FnPoseModDtor get_pose_dtor_thunk(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return &nax_pose_mod_dtor_thunk<0>;
+        case 1: return &nax_pose_mod_dtor_thunk<1>;
+        case 2: return &nax_pose_mod_dtor_thunk<2>;
+        case 3: return &nax_pose_mod_dtor_thunk<3>;
+        case 4: return &nax_pose_mod_dtor_thunk<4>;
+        case 5: return &nax_pose_mod_dtor_thunk<5>;
+        case 6: return &nax_pose_mod_dtor_thunk<6>;
+        case 7: return &nax_pose_mod_dtor_thunk<7>;
+        case 8: return &nax_pose_mod_dtor_thunk<8>;
+        case 9: return &nax_pose_mod_dtor_thunk<9>;
+        case 10: return &nax_pose_mod_dtor_thunk<10>;
+        case 11: return &nax_pose_mod_dtor_thunk<11>;
+        case 12: return &nax_pose_mod_dtor_thunk<12>;
+        case 13: return &nax_pose_mod_dtor_thunk<13>;
+        case 14: return &nax_pose_mod_dtor_thunk<14>;
+        case 15: return &nax_pose_mod_dtor_thunk<15>;
+        default: return nullptr;
+    }
+}
+
+FnPoseModEval get_pose_eval_thunk(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return &nax_pose_mod_eval_thunk<0>;
+        case 1: return &nax_pose_mod_eval_thunk<1>;
+        case 2: return &nax_pose_mod_eval_thunk<2>;
+        case 3: return &nax_pose_mod_eval_thunk<3>;
+        case 4: return &nax_pose_mod_eval_thunk<4>;
+        case 5: return &nax_pose_mod_eval_thunk<5>;
+        case 6: return &nax_pose_mod_eval_thunk<6>;
+        case 7: return &nax_pose_mod_eval_thunk<7>;
+        case 8: return &nax_pose_mod_eval_thunk<8>;
+        case 9: return &nax_pose_mod_eval_thunk<9>;
+        case 10: return &nax_pose_mod_eval_thunk<10>;
+        case 11: return &nax_pose_mod_eval_thunk<11>;
+        case 12: return &nax_pose_mod_eval_thunk<12>;
+        case 13: return &nax_pose_mod_eval_thunk<13>;
+        case 14: return &nax_pose_mod_eval_thunk<14>;
+        case 15: return &nax_pose_mod_eval_thunk<15>;
+        default: return nullptr;
+    }
+}
+
+void seh_unhook_actor_pose_slots(bool is_player, void* live_pm_mgr_if_known) noexcept {
+    const uint8_t target_player_flag = is_player ? 1u : 0u;
+    for (size_t i = 0; i < kMaxTotalPoseHooks; ++i) {
+        auto& slot = g_pose_hooks[i];
+        void* mod = slot.mod_obj.load(std::memory_order_acquire);
+        if (!mod || slot.is_player.load(std::memory_order_acquire) != target_player_flag) {
+            continue;
+        }
+        void* emgr = slot.expected_mgr.load(std::memory_order_acquire);
+        auto* orig_vt = slot.orig_vtable.load(std::memory_order_acquire);
+        const uint8_t sidx = slot.mgr_slot_idx.load(std::memory_order_acquire);
+
+        // Always disarm pose intervention immediately so the slot becomes a pure passthrough.
+        slot.is_primary_solver.store(0, std::memory_order_release);
+        slot.suppress_during_kiss.store(0, std::memory_order_release);
+
+        // Restore the original vtable BEFORE releasing the slot for reuse; if the manager is unavailable,
+        // keep mod_obj/orig_vtable intact as a transparent passthrough until dtor or next live manager check.
+        bool restored = false;
+        if (orig_vt && live_pm_mgr_if_known && live_pm_mgr_if_known == emgr && sidx < kPoseModMgrMaxSlots) {
+            __try {
+                auto* const* slots = reinterpret_cast<void* const*>(live_pm_mgr_if_known);
+                if (slots[sidx] == mod) {
+                    void* custom_vt = slot.vtable_storage + 1;
+                    InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(mod), orig_vt, custom_vt);
+                    restored = true;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                restored = false;
+            }
+        }
+        if (restored) {
+            slot.expected_mgr.store(nullptr, std::memory_order_release);
+            slot.mod_obj.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
+bool seh_attach_actor_pose_hooks(const ResolvedSpouseSymbols& syms, bool is_player, void* pm_mgr) noexcept {
+    if (!pm_mgr || !syms.can_run_real_lip_kiss()) {
+        return false;
+    }
+    const uint8_t target_player_flag = is_player ? 1u : 0u;
+
+    // Fast path: if already attached to this exact pm_mgr and primary solver slot is still live, keep hooks intact.
+    bool already_valid = false;
+    __try {
+        auto* const* mgr_slots = reinterpret_cast<void* const*>(pm_mgr);
+        for (size_t i = 0; i < kMaxTotalPoseHooks; ++i) {
+            const auto& slot = g_pose_hooks[i];
+            void* m = slot.mod_obj.load(std::memory_order_acquire);
+            const uint8_t sidx = slot.mgr_slot_idx.load(std::memory_order_acquire);
+            if (m && slot.is_player.load(std::memory_order_acquire) == target_player_flag &&
+                slot.expected_mgr.load(std::memory_order_acquire) == pm_mgr &&
+                slot.is_primary_solver.load(std::memory_order_acquire) != 0 &&
+                sidx < kPoseModMgrMaxSlots && mgr_slots[sidx] == m) {
+                already_valid = true;
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        already_valid = false;
+    }
+    if (already_valid) {
+        return true;
+    }
+
+    // Disarm / unhook any previous hooks for this actor before attaching to pm_mgr.
+    seh_unhook_actor_pose_slots(is_player, pm_mgr);
+
+    struct CandidateMod {
+        void* mod = nullptr;
+        uintptr_t* orig_vt = nullptr;
+        uint8_t mgr_slot = 0xFF;
+        bool suppress = false;
+    };
+    CandidateMod picked[kMaxPoseHooksPerActor]{};
+    size_t picked_cnt = 0;
+    CandidateMod highest_phase1{};
+
+    __try {
+        auto* const* mgr_slots = reinterpret_cast<void* const*>(pm_mgr);
+        for (size_t s = 0; s < kPoseModMgrMaxSlots; ++s) {
+            void* mod = mgr_slots[s];
+            if (!mod || reinterpret_cast<uintptr_t>(mod) < 0x10000u) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(mod);
+            if (bytes[0x48] == 3u) continue; // disabled/finished modifier
+
+            auto* vt = *reinterpret_cast<uintptr_t* const*>(mod);
+            const uintptr_t vt_va = reinterpret_cast<uintptr_t>(vt);
+            if (!vt || vt_va < 0x10000u) continue;
+
+            // Skip any object already pointing at one of our own cloned vtables (re-arm via existing slot if needed).
+            bool is_own_vt = false;
+            for (size_t hi = 0; hi < kMaxTotalPoseHooks; ++hi) {
+                if (vt == g_pose_hooks[hi].vtable_storage + 1) {
+                    is_own_vt = true;
+                    break;
+                }
+            }
+            if (is_own_vt) {
+                continue;
+            }
+
+            // Validate key vtable entries point inside primary code section.
+            const uintptr_t fn_dtor = vt[kPoseModSlotDtor];
+            const uintptr_t fn_phase = vt[kPoseModSlotPhase];
+            const uintptr_t fn_eval = vt[kPoseModSlotEval];
+            if (!is_in_range(fn_dtor, syms.code_base, syms.code_size) ||
+                !is_in_range(fn_phase, syms.code_base, syms.code_size) ||
+                !is_in_range(fn_eval, syms.code_base, syms.code_size)) {
+                continue;
+            }
+
+            const bool is_lookat = (vt_va == syms.vt_pose_modifier_lookat);
+            const bool is_eyeblink = (vt_va == syms.vt_pose_modifier_eyeblink);
+            const uint8_t phase = reinterpret_cast<FnPoseModPhase>(fn_phase)(mod);
+            if (phase != 1u && !is_lookat && !is_eyeblink) {
+                continue;
+            }
+
+            CandidateMod cm{mod, vt, static_cast<uint8_t>(s), (is_lookat || is_eyeblink)};
+            if (is_lookat || is_eyeblink) {
+                if (picked_cnt + 1u < kMaxPoseHooksPerActor) {
+                    picked[picked_cnt++] = cm;
+                }
+            }
+            highest_phase1 = cm;
+        }
+
+        // Ensure the highest-slot active phase-1 modifier is also in picked[] so our lip-kiss solver always runs LAST.
+        if (highest_phase1.mod != nullptr) {
+            bool already_in = false;
+            for (size_t i = 0; i < picked_cnt; ++i) {
+                if (picked[i].mod == highest_phase1.mod) {
+                    already_in = true;
+                    break;
+                }
+            }
+            if (!already_in && picked_cnt < kMaxPoseHooksPerActor) {
+                picked[picked_cnt++] = highest_phase1;
+            }
+        }
+        if (picked_cnt == 0) {
+            return false;
+        }
+
+        // Identify the highest mgr_slot among picked[] to act as primary solver.
+        size_t primary_i = 0;
+        for (size_t i = 1; i < picked_cnt; ++i) {
+            if (picked[i].mgr_slot > picked[primary_i].mgr_slot) {
+                primary_i = i;
+            }
+        }
+
+        size_t installed = 0;
+        for (size_t i = 0; i < picked_cnt; ++i) {
+            const auto& cm = picked[i];
+            // Prefer an idle slot already permanently bound to cm.orig_vt (zero vtable mutation),
+            // else claim a never-used slot (bound_orig_vtable == nullptr). Never overwrite a slot bound to another class.
+            size_t free_idx = kMaxTotalPoseHooks;
+            for (size_t si = 0; si < kMaxTotalPoseHooks; ++si) {
+                if (g_pose_hooks[si].mod_obj.load(std::memory_order_acquire) == nullptr &&
+                    g_pose_hooks[si].in_flight.load(std::memory_order_acquire) == 0u &&
+                    g_pose_hooks[si].bound_orig_vtable.load(std::memory_order_acquire) == cm.orig_vt) {
+                    free_idx = si;
+                    break;
+                }
+            }
+            if (free_idx >= kMaxTotalPoseHooks) {
+                for (size_t si = 0; si < kMaxTotalPoseHooks; ++si) {
+                    if (g_pose_hooks[si].mod_obj.load(std::memory_order_acquire) == nullptr &&
+                        g_pose_hooks[si].in_flight.load(std::memory_order_acquire) == 0u &&
+                        g_pose_hooks[si].bound_orig_vtable.load(std::memory_order_acquire) == nullptr) {
+                        free_idx = si;
+                        break;
+                    }
+                }
+            }
+            if (free_idx >= kMaxTotalPoseHooks) {
+                break;
+            }
+            auto& slot = g_pose_hooks[free_idx];
+            if (slot.bound_orig_vtable.load(std::memory_order_acquire) == nullptr) {
+                slot.vtable_storage[0] = cm.orig_vt[-1]; // preserve MSVC RTTI CompleteObjectLocator
+                std::memcpy(slot.vtable_storage + 1, cm.orig_vt, kPoseModVtableSlots * sizeof(uintptr_t));
+                slot.vtable_storage[1 + kPoseModSlotDtor] = reinterpret_cast<uintptr_t>(get_pose_dtor_thunk(free_idx));
+                slot.vtable_storage[1 + kPoseModSlotEval] = reinterpret_cast<uintptr_t>(get_pose_eval_thunk(free_idx));
+
+                slot.orig_vtable.store(cm.orig_vt, std::memory_order_release);
+                slot.orig_dtor.store(reinterpret_cast<FnPoseModDtor>(cm.orig_vt[kPoseModSlotDtor]), std::memory_order_release);
+                slot.orig_eval.store(reinterpret_cast<FnPoseModEval>(cm.orig_vt[kPoseModSlotEval]), std::memory_order_release);
+                slot.bound_orig_vtable.store(cm.orig_vt, std::memory_order_release);
+            }
+            slot.is_player.store(target_player_flag, std::memory_order_release);
+            slot.is_primary_solver.store((i == primary_i) ? 1u : 0u, std::memory_order_release);
+            slot.suppress_during_kiss.store(cm.suppress ? 1u : 0u, std::memory_order_release);
+            slot.mgr_slot_idx.store(cm.mgr_slot, std::memory_order_release);
+            slot.expected_mgr.store(pm_mgr, std::memory_order_release);
+            slot.mod_obj.store(cm.mod, std::memory_order_release);
+
+            void* custom_vt = slot.vtable_storage + 1;
+            if (InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(cm.mod), custom_vt, cm.orig_vt) == cm.orig_vt) {
+                ++installed;
+            } else {
+                slot.is_primary_solver.store(0, std::memory_order_release);
+                slot.suppress_during_kiss.store(0, std::memory_order_release);
+                slot.expected_mgr.store(nullptr, std::memory_order_release);
+                slot.mod_obj.store(nullptr, std::memory_order_release);
+            }
+        }
+        return installed > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        seh_unhook_actor_pose_slots(is_player, pm_mgr);
+        return false;
+    }
+}
+
+} // namespace
+
+bool SpouseJobsBridge::is_lip_kiss_active() const noexcept {
+    KissRuntimeStateSnapshot snap{};
+    if (!read_kiss_state_snapshot(snap) || snap.mode == KissSequenceMode::None) {
+        return false;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    const float elapsed = (now_ms >= snap.start_ms) ? (static_cast<float>(now_ms - snap.start_ms) * 0.001f) : 0.0f;
+    const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
+        ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
+        : -1.0f;
+    return !evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed).finished;
+}
+
+void SpouseJobsBridge::start_lip_kiss_sequence(
+    KissSequenceMode mode,
+    uint32_t spouse_actor_key,
+    float duration_sec,
+    float head_tilt_deg,
+    uint64_t now_ms) noexcept {
+    KissRuntimeStateSnapshot snap{};
+    snap.mode = mode;
+    snap.spouse_actor_key = spouse_actor_key;
+    snap.start_ms = now_ms;
+    snap.cancel_ms = 0;
+    snap.duration_sec = std::clamp(duration_sec, 3.0f, 10.0f);
+    snap.head_tilt_deg = std::clamp(head_tilt_deg, 0.0f, 25.0f);
+
+    KissActorTelemetry pt{}, st{};
+    if (read_actor_telemetry(0, pt) && pt.valid) {
+        snap.player_start_world = pt.world_pos;
+        snap.has_player_start_world = true;
+    }
+    if (pt.valid && read_actor_telemetry(1, st) && st.valid &&
+        (now_ms >= pt.tick_ms && (now_ms - pt.tick_ms) < 500u) &&
+        (now_ms >= st.tick_ms && (now_ms - st.tick_ms) < 500u)) {
+        snap.locked_anchor = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
+    }
+    write_kiss_state_snapshot(snap);
+}
+
+void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks() noexcept {
+    write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
+    void* player_pm = nullptr;
+    void* spouse_pm = nullptr;
+    const void* self_player = nullptr;
+    if (seh_find_self_client_player(syms_, self_player) && self_player) {
+        seh_resolve_actor_pose_mod_mgr(syms_, self_player, player_pm);
+    }
+    LiveMarriedSpouseInfo live{};
+    if (seh_find_live_married_spouse(syms_, 250.0f * 250.0f, live)) {
+        if (!player_pm && live.self_player) seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm);
+        if (live.spouse_actor) seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm);
+    }
+    seh_unhook_actor_pose_slots(true, player_pm);
+    seh_unhook_actor_pose_slots(false, spouse_pm);
+    kiss_ui_was_active_ = false;
+}
+
+bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_real_lip_kiss || !syms_.can_run_real_lip_kiss()) {
+        return false;
+    }
+    if (last_kiss_request_ms_ != 0 && now_ms >= last_kiss_request_ms_ && (now_ms - last_kiss_request_ms_) < 1200u) {
+        return false;
+    }
+
+    LiveMarriedSpouseInfo spouse{};
+    if (!seh_find_live_married_spouse(syms_, 8.0f * 8.0f, spouse) || !spouse.self_player || !spouse.spouse_actor) {
+        nax::Logger::instance().info("KissSpouse: no spawned married spouse within 8.0m (summon her first).");
+        return false;
+    }
+
+    void* player_pm = nullptr;
+    void* spouse_pm = nullptr;
+    const bool ok_p = seh_resolve_actor_pose_mod_mgr(syms_, spouse.self_player, player_pm) &&
+                      seh_attach_actor_pose_hooks(syms_, true, player_pm);
+    const bool ok_s = seh_resolve_actor_pose_mod_mgr(syms_, spouse.spouse_actor, spouse_pm) &&
+                      seh_attach_actor_pose_hooks(syms_, false, spouse_pm);
+    if (!ok_p || !ok_s) {
+        nax::Logger::instance().warn("KissSpouse: PoseModifier hooks unavailable (player=%d spouse=%d).", ok_p ? 1 : 0, ok_s ? 1 : 0);
+        return false;
+    }
+
+    // Align spouse cleanly in front of player (0.48m) if further than 0.65m or facing away, and apply Affection Buff.
+    bool need_tp = (spouse.dist_sq > (0.65f * 0.65f));
+    RawPlayerState ps{};
+    if (seh_read_player_state(syms_, ps) && ps.ready && syms_.can_summon_spouse() && init_server_handler_once()) {
+        KissActorTelemetry pt{}, st{};
+        read_actor_telemetry(0, pt);
+        read_actor_telemetry(1, st);
+        Vec3 fwd{0.0f, 0.0f, -1.0f};
+        if (pt.valid) {
+            fwd = vec_normalize(Vec3{pt.head_fwd_world.x, 0.0f, pt.head_fwd_world.z}, fwd);
+        }
+        if (!need_tp && pt.valid && st.valid) {
+            const Vec3 p2s = vec_normalize(Vec3{st.pelvis_world.x - pt.pelvis_world.x, 0.0f, st.pelvis_world.z - pt.pelvis_world.z}, fwd);
+            if (vec_dot(fwd, p2s) < 0.45f) {
+                need_tp = true;
+            }
+        }
+        const float off_x = fwd.x * 0.48f;
+        const float off_z = fwd.z * 0.48f;
+        const float spouse_yaw = std::atan2(-fwd.x, -fwd.z);
+
+        const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+        auto& slot = g_server_cmd_slots[seq & (kServerCmdSlotCount - 1u)];
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (slot.ready_seq.load(std::memory_order_acquire) == 0u ||
+            (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) >= 5000u)) {
+            NaxServerSpouseCmd cmd{};
+            cmd.seq = seq;
+            cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::AlignSpouseForKiss);
+            cmd.self_char_idx = ps.self_char_idx;
+            cmd.target_actor_key = spouse.spouse_actor_key;
+            cmd.kiss_offset_x = off_x;
+            cmd.kiss_offset_z = off_z;
+            cmd.kiss_spouse_yaw = spouse_yaw;
+            cmd.kiss_teleport_needed = need_tp ? 1u : 0u;
+            cmd.kiss_apply_buff = (cfg.enable_affection_buff && affection_buff_skill_idx_ != kInvalidIndex16) ? 1u : 0u;
+            cmd.kiss_buff_skill_idx = affection_buff_skill_idx_;
+            slot.data = cmd;
+            slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+            slot.ready_seq.store(seq, std::memory_order_release);
+
+            NaxServerSpouseWireToken tok{};
+            tok.seq = seq;
+            if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+                slot.dispatched_ms.store(0, std::memory_order_relaxed);
+                slot.ready_seq.store(0, std::memory_order_release);
+            }
+        }
+    }
+
+    last_kiss_request_ms_ = now_ms;
+    // Hide Hub overlay so the player has an unobstructed full-screen view of the lip-to-lip kiss.
+    if (wardrobe_overlay_.is_visible()) {
+        wardrobe_overlay_.set_visible(false);
+    }
+
+    // Start DirectEmbrace kiss; if spouse was just repositioned (distance or facing), leave locked_anchor invalid
+    // for the first ~220ms so update_lip_kiss locks the anchor cleanly AFTER she arrives face-to-face!
+    start_lip_kiss_sequence(
+        KissSequenceMode::DirectEmbrace,
+        spouse.spouse_actor_key,
+        static_cast<float>(cfg.kiss_duration_seconds),
+        static_cast<float>(cfg.kiss_head_tilt_degrees),
+        now_ms);
+    if (need_tp) {
+        KissRuntimeStateSnapshot snap{};
+        if (read_kiss_state_snapshot(snap)) {
+            snap.locked_anchor = KissAnchor{};
+            write_kiss_state_snapshot(snap);
+        }
+    }
+    fire_spouse_banter(BanterEvent::AffectionKiss, cfg, now_ms, false);
+    nax::Logger::instance().info(
+        "KissSpouse: started real lip-to-lip embrace with spouse actor=0x%X (duration=%us tilt=%u deg).",
+        spouse.spouse_actor_key, cfg.kiss_duration_seconds, cfg.kiss_head_tilt_degrees);
+    return true;
+}
+
+void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
+    if (!cfg.enabled || !cfg.enable_real_lip_kiss || !syms_.can_run_real_lip_kiss()) {
+        if (kiss_ui_was_active_ || is_lip_kiss_active() || has_any_active_pose_hook()) {
+            stop_lip_kiss_and_restore_hooks();
+        }
+        return;
+    }
+
+    // Periodically attach/verify PoseModifier hooks whenever a married spouse is spawned nearby (<= 12m),
+    // so both radial CheekKiss and direct KissSpouse have instant live telemetry and zero-latency activation.
+    if (last_kiss_hook_sync_ms_ == 0 || (now_ms >= last_kiss_hook_sync_ms_ && (now_ms - last_kiss_hook_sync_ms_) >= 400u)) {
+        last_kiss_hook_sync_ms_ = now_ms;
+        LiveMarriedSpouseInfo live{};
+        if (seh_find_live_married_spouse(syms_, 12.0f * 12.0f, live) && live.self_player && live.spouse_actor) {
+            void* player_pm = nullptr;
+            void* spouse_pm = nullptr;
+            if (seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm)) {
+                seh_attach_actor_pose_hooks(syms_, true, player_pm);
+            }
+            if (seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm)) {
+                seh_attach_actor_pose_hooks(syms_, false, spouse_pm);
+            }
+        }
+    }
+
+    KissRuntimeStateSnapshot snap{};
+    if (!read_kiss_state_snapshot(snap) || snap.mode == KissSequenceMode::None) {
+        if (kiss_ui_was_active_) {
+            kiss_ui_was_active_ = false;
+            publish_wardrobe_snapshot(cfg, true);
+        }
+        return;
+    }
+
+    const float elapsed = (now_ms >= snap.start_ms) ? (static_cast<float>(now_ms - snap.start_ms) * 0.001f) : 0.0f;
+    const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
+        ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
+        : -1.0f;
+    const KissPhaseWeights w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed);
+
+    if (w.finished) {
+        write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
+        kiss_ui_was_active_ = false;
+        publish_wardrobe_snapshot(cfg, true);
+        return;
+    }
+
+    if (!kiss_ui_was_active_) {
+        kiss_ui_was_active_ = true;
+        publish_wardrobe_snapshot(cfg, true);
+    }
+
+    // Lock the shared world-space lip anchor once both actors have settled face-to-face (after ~220ms).
+    KissActorTelemetry pt{}, st{};
+    const bool got_p = read_actor_telemetry(0, pt) && pt.valid;
+    const bool got_s = read_actor_telemetry(1, st) && st.valid;
+
+    if (!snap.locked_anchor.valid && got_p && got_s && elapsed >= 0.22f) {
+        const KissAnchor anc = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
+        if (anc.valid) {
+            snap.locked_anchor = anc;
+            if (!snap.has_player_start_world) {
+                snap.player_start_world = pt.world_pos;
+                snap.has_player_start_world = true;
+            }
+            write_kiss_state_snapshot(snap);
+        }
+    }
+
+    // Smoothly cancel DirectEmbrace if the player walks away (WASD / displacement > 0.40m).
+    if (snap.mode == KissSequenceMode::DirectEmbrace && snap.cancel_ms == 0 && got_p && snap.has_player_start_world && elapsed >= 0.35f) {
+        const Vec3 d = vec_sub(pt.world_pos, snap.player_start_world);
+        const float horiz_dist = std::sqrt(d.x * d.x + d.z * d.z);
+        if (horiz_dist > 0.40f) {
+            snap.cancel_ms = now_ms;
+            write_kiss_state_snapshot(snap);
+            nax::Logger::instance().info("KissSpouse: player moved (%.2fm); easing out of embrace smoothly.", horiz_dist);
+        }
     }
 }
 

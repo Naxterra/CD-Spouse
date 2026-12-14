@@ -176,6 +176,14 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.witch_wisdom_spell_key > 99999999u) cfg.witch_wisdom_spell_key = 0u;
     if (cfg.witch_goodness_spell_key > 99999999u) cfg.witch_goodness_spell_key = 0u;
     if (cfg.witch_modesty_spell_key > 99999999u) cfg.witch_modesty_spell_key = 0u;
+    if (cfg.kiss_duration_seconds < 3u) {
+        cfg.kiss_duration_seconds = 3u;
+    } else if (cfg.kiss_duration_seconds > 10u) {
+        cfg.kiss_duration_seconds = 10u;
+    }
+    if (cfg.kiss_head_tilt_degrees > 25u) {
+        cfg.kiss_head_tilt_degrees = 25u;
+    }
     // Keep ToggleMenu always safely bindable so the user can never lock themselves out of the in-game Hub.
     constexpr uint32_t kDefaultMenuHotkey = nax::hk::make_chord(VK_F2, nax::hk::kModCtrl);
     if (cfg.hotkey_menu == 0u || !is_supported_hotkey(cfg.hotkey_menu)) {
@@ -194,6 +202,7 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
         &cfg.hotkey_toggle_ride,
         &cfg.hotkey_wardrobe,
         &cfg.hotkey_open_shop,
+        &cfg.hotkey_kiss,
     };
     for (size_t i = 0; i < std::size(hotkeys); ++i) {
         uint32_t& hk = *hotkeys[i];
@@ -238,6 +247,8 @@ bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
         case 19: cfg.audio_feedback = !cfg.audio_feedback; break;
         case 20: cfg.enable_witch_combat_magic = !cfg.enable_witch_combat_magic; break;
         case 21: cfg.witch_magic_blessing_player = !cfg.witch_magic_blessing_player; break;
+        case 22: cfg.enable_real_lip_kiss = !cfg.enable_real_lip_kiss; break;
+        case 23: cfg.relabel_cheek_kiss_prompt = !cfg.relabel_cheek_kiss_prompt; break;
         default: return false;
     }
     cfg = clamp_config(cfg);
@@ -266,6 +277,12 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
         case 3:
             cfg.witch_magic_cooldown_seconds = adjust_u32(cfg.witch_magic_cooldown_seconds, sign * 2, 3u, 120u);
             break;
+        case 4:
+            cfg.kiss_duration_seconds = adjust_u32(cfg.kiss_duration_seconds, sign * 1, 3u, 10u);
+            break;
+        case 5:
+            cfg.kiss_head_tilt_degrees = adjust_u32(cfg.kiss_head_tilt_degrees, sign * 2, 0u, 25u);
+            break;
         default:
             return false;
     }
@@ -278,6 +295,7 @@ bool assign_hub_hotkey_slot(SpouseJobsConfig& cfg, int slot, uint32_t chord) noe
         &cfg.hotkey_menu,
         &cfg.hotkey_wardrobe,
         &cfg.hotkey_summon,
+        &cfg.hotkey_kiss,
         &cfg.hotkey_open_shop,
         &cfg.hotkey_toggle_follow,
         &cfg.hotkey_toggle_combat_mode,
@@ -351,6 +369,10 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
+            else if (key == "enablereallipkiss") cfg.enable_real_lip_kiss = parse_bool(val, cfg.enable_real_lip_kiss);
+            else if (key == "relabelcheekkiprompt" || key == "relabelcheekkissprompt") cfg.relabel_cheek_kiss_prompt = parse_bool(val, cfg.relabel_cheek_kiss_prompt);
+            else if (key == "kissdurationseconds") cfg.kiss_duration_seconds = parse_u32(val, cfg.kiss_duration_seconds);
+            else if (key == "kissheadtiltdegrees") cfg.kiss_head_tilt_degrees = parse_u32(val, cfg.kiss_head_tilt_degrees);
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
         } else if (section == "romance" || section == "companion") {
             if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
@@ -360,6 +382,10 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "enableaffectionbuff") cfg.enable_affection_buff = parse_bool(val, cfg.enable_affection_buff);
             else if (key == "affectionbuffskillkey") cfg.affection_buff_skill_key = parse_u32(val, cfg.affection_buff_skill_key);
             else if (key == "affectionbuffcooldownseconds") cfg.affection_buff_cooldown_seconds = parse_u32(val, cfg.affection_buff_cooldown_seconds);
+            else if (key == "enablereallipkiss") cfg.enable_real_lip_kiss = parse_bool(val, cfg.enable_real_lip_kiss);
+            else if (key == "relabelcheekkissprompt") cfg.relabel_cheek_kiss_prompt = parse_bool(val, cfg.relabel_cheek_kiss_prompt);
+            else if (key == "kissdurationseconds") cfg.kiss_duration_seconds = parse_u32(val, cfg.kiss_duration_seconds);
+            else if (key == "kissheadtiltdegrees") cfg.kiss_head_tilt_degrees = parse_u32(val, cfg.kiss_head_tilt_degrees);
             else if (key == "extraspouseinteractions") cfg.extra_spouse_interactions = trim(val);
         } else if (section == "banter") {
             if (key == "enablebanter") cfg.enable_banter = parse_bool(val, cfg.enable_banter);
@@ -408,6 +434,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "togglespouseride") cfg.hotkey_toggle_ride = parse_hotkey_value(val, cfg.hotkey_toggle_ride);
             else if (key == "togglespousewardrobe") cfg.hotkey_wardrobe = parse_hotkey_value(val, cfg.hotkey_wardrobe);
             else if (key == "openspouseshop" || key == "openspouseworkshop") cfg.hotkey_open_shop = parse_hotkey_value(val, cfg.hotkey_open_shop);
+            else if (key == "kissspouse") cfg.hotkey_kiss = parse_hotkey_value(val, cfg.hotkey_kiss);
         }
     }
 
@@ -439,6 +466,14 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "; Vanilla SkillInfo key used for the affection buff (default 10030; 0 disables).\n";
     out << "AffectionBuffSkillKey=" << cfg.affection_buff_skill_key << "\n";
     out << "AffectionBuffCooldownSeconds=" << cfg.affection_buff_cooldown_seconds << "\n";
+    out << "; Transform the vanilla Cheek Kiss into a real lip-to-lip embrace kiss (and enable direct Kiss Spouse from Hub/hotkey).\n";
+    out << "EnableRealLipKiss=" << (cfg.enable_real_lip_kiss ? 1 : 0) << "\n";
+    out << "; Relabel 'Kiss on the cheek' / 'Cheek Kiss' radial prompts to 'Kiss' when near your married spouse.\n";
+    out << "RelabelCheekKissPrompt=" << (cfg.relabel_cheek_kiss_prompt ? 1 : 0) << "\n";
+    out << "; Duration in seconds for direct Kiss Spouse embrace (3-10; radial Cheek Kiss tracks its full 7.4s animation).\n";
+    out << "KissDurationSeconds=" << cfg.kiss_duration_seconds << "\n";
+    out << "; Complementary head tilt angle in degrees during the lip-to-lip kiss (0-25, prevents nose clipping).\n";
+    out << "KissHeadTiltDegrees=" << cfg.kiss_head_tilt_degrees << "\n";
     out << "; Optional comma-separated InteractionInfo names or numeric keys to add to married spouses.\n";
     out << "ExtraSpouseInteractions=" << cfg.extra_spouse_interactions << "\n\n";
     out << "[Banter]\n";
@@ -498,6 +533,7 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "ToggleSpouseRide=" << hotkey_name(cfg.hotkey_toggle_ride) << "\n";
     out << "ToggleSpouseWardrobe=" << hotkey_name(cfg.hotkey_wardrobe) << "\n";
     out << "OpenSpouseShop=" << hotkey_name(cfg.hotkey_open_shop) << "\n";
+    out << "KissSpouse=" << hotkey_name(cfg.hotkey_kiss) << "\n";
     return out.str();
 }
 

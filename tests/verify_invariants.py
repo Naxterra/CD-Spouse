@@ -20,7 +20,7 @@ MOD_SPECS = {
         "aob_script": ROOT / "tests" / "verify_spousejobs_aobs.py",
         "binary": ROOT / "dist" / "NaxSpouseJobs.asi",
         "ini": ROOT / "dist" / "NaxSpouseJobs.ini",
-        "hotkey_keys": {"ToggleMenu", "ToggleEnabled", "DumpSpouseStatus", "SummonSpouse", "ToggleSpouseFollow", "TriggerSpouseBanter", "ToggleSpouseCombatMode", "EquipSpouseWeapon", "ToggleSpouseRide", "ToggleSpouseWardrobe"},
+        "hotkey_keys": {"ToggleMenu", "ToggleEnabled", "DumpSpouseStatus", "SummonSpouse", "ToggleSpouseFollow", "TriggerSpouseBanter", "ToggleSpouseCombatMode", "EquipSpouseWeapon", "ToggleSpouseRide", "ToggleSpouseWardrobe", "OpenSpouseShop", "KissSpouse"},
     },
     "loader": {
         "src_dir": ROOT / "src" / "loader",

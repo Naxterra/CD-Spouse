@@ -41,6 +41,7 @@ bool g_prev_equip_weapon_down = false;
 bool g_prev_ride_down = false;
 bool g_prev_wardrobe_down = false;
 bool g_prev_open_shop_down = false;
+bool g_prev_kiss_down = false;
 bool g_prev_esc_down = false;
 
 int g_capture_active_slot = -1;
@@ -142,6 +143,7 @@ void sync_hotkeys() noexcept {
     g_prev_ride_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_toggle_ride);
     g_prev_wardrobe_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_wardrobe);
     g_prev_open_shop_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_open_shop);
+    g_prev_kiss_down = nax::hk::is_chord_vk_down_async(g_cfg.hotkey_kiss);
     g_prev_esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 }
 
@@ -299,6 +301,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     bool open_socket_add_pressed = false;
     bool open_socket_equip_pressed = false;
     bool open_socket_unequip_pressed = false;
+    bool kiss_pressed = false;
     bool dump_pressed = false;
     if (is_current_process_foreground()) {
         bool capture_saved_cfg = false;
@@ -354,6 +357,9 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             }
             if (consume_rising_edge(g_cfg.hotkey_open_shop, g_prev_open_shop_down)) {
                 open_shop_pressed = true;
+            }
+            if (consume_rising_edge(g_cfg.hotkey_kiss, g_prev_kiss_down)) {
+                kiss_pressed = true;
             }
             const bool esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
             if (esc_down && !g_prev_esc_down && g_bridge.is_wardrobe_overlay_visible()) {
@@ -454,6 +460,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
                 case nax::sj::HubActionId::OpenWitchSocketAdd: open_socket_add_pressed = true; break;
                 case nax::sj::HubActionId::OpenWitchSocketEquip: open_socket_equip_pressed = true; break;
                 case nax::sj::HubActionId::OpenWitchSocketUnequip: open_socket_unequip_pressed = true; break;
+                case nax::sj::HubActionId::KissSpouse: kiss_pressed = true; break;
             }
         }
     }
@@ -528,6 +535,12 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
             nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
         }
     }
+    if (kiss_pressed && g_cfg.enabled && g_cfg.enable_real_lip_kiss) {
+        if (g_bridge.request_kiss_spouse(g_cfg, now_ms) && g_cfg.audio_feedback) {
+            nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        }
+    }
+    g_bridge.update_lip_kiss(g_cfg, now_ms);
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -556,7 +569,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v1.9.12 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v1.10.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
