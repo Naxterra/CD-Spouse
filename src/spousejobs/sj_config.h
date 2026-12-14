@@ -68,6 +68,7 @@ struct SpouseJobsConfig {
     uint32_t hotkey_equip_weapon = 0;       // None by default (equips configured SpouseWeaponItemKey onto spouse)
     uint32_t hotkey_toggle_ride = 0;        // None by default (mounts/dismounts spouse on player's Horse or Wyvern)
     uint32_t hotkey_wardrobe = 0;           // None by default (opens Dark-Mode Spouse Wardrobe outfit overlay)
+    uint32_t hotkey_open_shop = 0;          // None by default (opens married Witch/Merchant spouse's Workshop/Shop UI)
 };
 
 enum class ConfigLoadStatus {
@@ -76,7 +77,7 @@ enum class ConfigLoadStatus {
     FailedToWriteDefault,
 };
 
-constexpr int kHubHotkeySlotCount = 10;
+constexpr int kHubHotkeySlotCount = 11;
 
 SpouseJobsConfig default_config() noexcept;
 SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept;

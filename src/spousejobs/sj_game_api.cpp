@@ -7,6 +7,9 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 
 namespace nax::sj {
@@ -90,217 +93,311 @@ struct EngineInteractionCheckResult {
 };
 static_assert(sizeof(EngineInteractionCheckResult) == 0x10, "EngineInteractionCheckResult must be 16 bytes");
 
-// v1.9.3 Zero-code-patch Client & Server InteractionHandler::checkCanInteract (vtable[+0x18], slot 3) hook
-// to bypass eErrNoInvalidStageInteraction (0x16E3ED6C, verified via pa_hash at 0x0253B643) on preserved
-// Witch/Job NPC shop interactions while letting distance, angle, facing, and condition checks run natively.
-constexpr uint32_t kErrNoInvalidStageInteraction = 0x16E3ED6Cu;
-constexpr size_t kInterHandlerVtableSlots = 9u;
-constexpr size_t kInterHandlerCheckSlot = 3u; // +0x18
-constexpr size_t kMaxHookedInterHandlers = 8u;
+// v1.9.5 Native Store UI opening via UIRequestOpenUIEvent::notify (0x0074B530 on v2.07.01, zero code patches).
+// Uses immortal refcount=-1 PaStringNodes inside a process-lifetime ring buffer so async UI thread consumption never hits stack UAF.
+struct NativePaStringNode {
+    const char* data = nullptr; // +0x00
+    uint64_t reserved = 0;      // +0x08
+    int32_t refcount = -1;      // +0x10: negative = immortal static string (0x0074B5C7 / 0x003F8E31 skip inc/dec/free)
+    int32_t pad = 0;            // +0x14
+};
+static_assert(offsetof(NativePaStringNode, refcount) == 0x10, "NativePaStringNode::refcount must be at +0x10");
 
-using FnHandlerCheckCanInteract = void(__fastcall*)(
-    void* handler,
-    void* self_player,
-    void* target_actor,
-    const uint16_t* inter_key_ptr,
-    EngineInteractionCheckResult* out_res);
-
-struct HookedInterHandlerSlot {
-    std::atomic<void*> handler_obj{nullptr};
-    uintptr_t orig_vt = 0;
-    uintptr_t orig_fn = 0;
-    uintptr_t cloned_vt[kInterHandlerVtableSlots]{};
-    uint8_t handler_type = 0xFFu;
-    bool is_server = false;
+struct NativePaString {
+    NativePaStringNode* node = nullptr;
 };
 
-static HookedInterHandlerSlot g_hooked_inter_handlers[kMaxHookedInterHandlers]{};
-static std::atomic<uint32_t> g_hooked_inter_handler_count{0};
-static std::atomic<bool> g_stage_bypass_active{false};
-static std::atomic<uint16_t> g_stage_bypass_keys[3]{kInvalidIndex16, kInvalidIndex16, kInvalidIndex16};
-static std::atomic<uint64_t> g_stage_bypass_char_bitset[1024]{};
-static std::atomic<uint32_t> g_stage_hook_calls{0};
-static std::atomic<uint32_t> g_stage_hook_stage_errs{0};
-static std::atomic<uint32_t> g_stage_bypass_hit_count{0};
+struct NativeOpenUIValue {
+    uint8_t val_type = 4u; // +0x00: 4 = string (matched at 0x00711F75)
+    uint8_t pad[7] = {};
+    NativePaString str{};  // +0x08: decimal ASCII actor_key parsed by 0x016FE4A0 + strtoul
+};
+static_assert(sizeof(NativeOpenUIValue) == 0x10, "NativeOpenUIValue must be 16 bytes");
 
-bool seh_read_stage_bypass_target(const void* target_actor, const uint16_t* inter_key_ptr,
-    uint16_t& out_key, uint16_t& out_char_idx) noexcept {
-    out_key = kInvalidIndex16;
-    out_char_idx = kInvalidIndex16;
+struct NativeOpenUIParam {
+    uint8_t param_type = 5u; // +0x00: 5 = actor key list (matched at 0x010C2120)
+    uint8_t pad[7] = {};
+    NativeOpenUIValue* data = nullptr; // +0x08
+    uint32_t count = 0;                // +0x10
+    uint32_t capacity = 0;             // +0x14
+};
+static_assert(sizeof(NativeOpenUIParam) == 0x18, "NativeOpenUIParam must be 24 bytes");
+
+struct NativeOpenUIArgs {
+    uint8_t op_code = 9u;              // +0x00: 9 = Open Store (0x010C2217 -> vt[+0x498] NpcBuyStore2::onOpen)
+    uint8_t pad[7] = {};
+    NativeOpenUIParam* data = nullptr; // +0x08
+    uint32_t count = 0;                // +0x10
+    uint32_t capacity = 0;             // +0x14
+};
+static_assert(sizeof(NativeOpenUIArgs) == 0x18, "NativeOpenUIArgs must be 24 bytes");
+
+using FnUiOpenEventNotify = void(__fastcall*)(
+    void* event_channel,
+    uint32_t self_actor_key,
+    const NativePaString* root_view_name,
+    const NativePaString* child_control_name,
+    const uint64_t* stage_uid_ptr,
+    const NativeOpenUIArgs* open_args);
+
+struct ImmortalOpenShopSlot {
+    char root_buf[128]{};
+    char child_buf[128]{};
+    char actor_buf[32]{};
+    NativePaStringNode root_node{};
+    NativePaStringNode child_node{};
+    NativePaStringNode actor_node{};
+};
+constexpr size_t kImmortalOpenShopRingSize = 8u;
+static ImmortalOpenShopSlot g_open_shop_ring[kImmortalOpenShopRingSize]{};
+static uint32_t g_open_shop_ring_cursor = 0u;
+
+bool seh_copy_printable_ascii_cstr(const char* s, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 2u) return false;
+    out_buf[0] = '\0';
     __try {
-        if (!target_actor || !inter_key_ptr) return false;
-        out_key = *inter_key_ptr;
-        const auto* ta = reinterpret_cast<const uint8_t*>(target_actor);
-        const auto* tinfo = *reinterpret_cast<const uint8_t* const*>(ta + 0x88);
-        if (!tinfo || tinfo[1] == 0u || tinfo[1] == kActorTypeGimmick) return false; // Exclude null/gimmick actors; match seh_probe_loaded_npc
-        const auto* comps = *reinterpret_cast<const uint8_t* const*>(ta + 0x68);
-        const auto* status = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
-        if (!status) return false;
-        out_char_idx = *reinterpret_cast<const uint16_t*>(status + 0x30);
-        return out_char_idx != kInvalidIndex16;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void __fastcall nax_sj_handler_check_can_interact_hook(
-    void* handler,
-    void* self_player,
-    void* target_actor,
-    const uint16_t* inter_key_ptr,
-    EngineInteractionCheckResult* out_res) {
-    uintptr_t orig_fn = 0;
-    const uint32_t cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-    for (uint32_t i = 0; i < cnt && i < kMaxHookedInterHandlers; ++i) {
-        if (g_hooked_inter_handlers[i].handler_obj.load(std::memory_order_relaxed) == handler) {
-            orig_fn = g_hooked_inter_handlers[i].orig_fn;
-            break;
+        if (!s || reinterpret_cast<uintptr_t>(s) < 0x10000u) return false;
+        size_t len = 0;
+        while (len + 1u < out_cap) {
+            const unsigned char ch = static_cast<unsigned char>(s[len]);
+            if (ch == 0u) break;
+            if (ch < 0x20u || ch >= 0x7Fu) return false;
+            out_buf[len] = static_cast<char>(ch);
+            ++len;
         }
-    }
-    if (orig_fn == 0) {
-        return;
-    }
-    g_stage_hook_calls.fetch_add(1u, std::memory_order_relaxed);
-    reinterpret_cast<FnHandlerCheckCanInteract>(orig_fn)(
-        handler, self_player, target_actor, inter_key_ptr, out_res);
-
-    if (!g_stage_bypass_active.load(std::memory_order_acquire) ||
-        out_res == nullptr) {
-        return;
-    }
-    if (out_res->state != 0u || out_res->err_code != kErrNoInvalidStageInteraction) {
-        return;
-    }
-    g_stage_hook_stage_errs.fetch_add(1u, std::memory_order_relaxed);
-    uint16_t key = kInvalidIndex16;
-    uint16_t char_idx = kInvalidIndex16;
-    if (!seh_read_stage_bypass_target(target_actor, inter_key_ptr, key, char_idx)) {
-        return;
-    }
-    if (key == kInvalidIndex16) {
-        return;
-    }
-    const bool is_job_key =
-        (key == g_stage_bypass_keys[0].load(std::memory_order_relaxed) ||
-         key == g_stage_bypass_keys[1].load(std::memory_order_relaxed) ||
-         key == g_stage_bypass_keys[2].load(std::memory_order_relaxed));
-    if (!is_job_key) {
-        return;
-    }
-    const uint64_t mask = 1ULL << (char_idx & 63u);
-    const uint64_t word = g_stage_bypass_char_bitset[char_idx >> 6u].load(std::memory_order_relaxed);
-    if ((word & mask) == 0ULL) {
-        return;
-    }
-    out_res->state = 2u;
-    out_res->err_code = 0u;
-    out_res->failed_cond_idx = -1;
-    out_res->cond_source = 0u;
-    g_stage_bypass_hit_count.fetch_add(1u, std::memory_order_relaxed);
-}
-
-bool seh_resolve_inter_handler_obj(void* const* table, uint8_t handler_type, void*& out_handler) noexcept {
-    out_handler = nullptr;
-    __try {
-        if (!table) return false;
-        void* h = (handler_type < 0x15u) ? table[handler_type] : nullptr;
-        if (!h) {
-            h = table[0x15u];
-        }
-        out_handler = h;
-        return h != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool seh_read_client_inter_handler_table(const ResolvedSpouseSymbols& syms, void* const*& out_table) noexcept {
-    out_table = nullptr;
-    __try {
-        if (!syms.g_game_client || syms.client_inter_handler_mgr_offset == 0) return false;
-        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
-        if (!gc) return false;
-        const auto* sub = *reinterpret_cast<const uint8_t* const*>(gc + 0x20);
-        if (!sub) return false;
-        out_table = *reinterpret_cast<void* const* const*>(sub + syms.client_inter_handler_mgr_offset);
-        return out_table != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool seh_read_server_inter_handler_table(const ResolvedSpouseSymbols& syms, void* const*& out_table) noexcept {
-    out_table = nullptr;
-    __try {
-        if (!syms.g_server_inter_handler_root) return false;
-        const auto* root = reinterpret_cast<const uint8_t*>(*syms.g_server_inter_handler_root);
-        if (!root) return false;
-        out_table = *reinterpret_cast<void* const* const*>(root + 0x08);
-        return out_table != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool seh_install_inter_handler_vtable_hook(const ResolvedSpouseSymbols& syms, void* handler_obj,
-    uint8_t handler_type, bool is_server, uintptr_t& out_orig_vt) noexcept {
-    out_orig_vt = 0;
-    if (!handler_obj) return false;
-    const uint32_t cur_cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-    for (uint32_t i = 0; i < cur_cnt && i < kMaxHookedInterHandlers; ++i) {
-        if (g_hooked_inter_handlers[i].handler_obj.load(std::memory_order_relaxed) == handler_obj) {
-            out_orig_vt = g_hooked_inter_handlers[i].orig_vt;
-            return true;
-        }
-    }
-    if (cur_cnt >= kMaxHookedInterHandlers) {
-        return false;
-    }
-    __try {
-        auto* vt_slot = reinterpret_cast<uintptr_t*>(handler_obj);
-        const uintptr_t orig_vt = *vt_slot;
-        if (orig_vt < 0x10000u) return false;
-        const auto* orig_entries = reinterpret_cast<const uintptr_t*>(orig_vt);
-        const uintptr_t orig_fn = orig_entries[kInterHandlerCheckSlot];
-        if (orig_fn < syms.code_base || (orig_fn - syms.code_base) >= syms.code_size) {
+        if (len == 0 || (len + 1u == out_cap && s[len] != '\0')) {
+            out_buf[0] = '\0';
             return false;
         }
-        auto& slot = g_hooked_inter_handlers[cur_cnt];
-        for (size_t k = 0; k < kInterHandlerVtableSlots; ++k) {
-            slot.cloned_vt[k] = orig_entries[k];
+        out_buf[len] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+void extract_view_stem_inplace(char* buf) noexcept {
+    if (!buf || !buf[0]) return;
+    char* last_slash = nullptr;
+    for (char* p = buf; *p; ++p) {
+        if (*p == '/' || *p == '\\') {
+            last_slash = p;
         }
-        slot.orig_vt = orig_vt;
-        slot.orig_fn = orig_fn;
-        slot.handler_type = handler_type;
-        slot.is_server = is_server;
-        slot.cloned_vt[kInterHandlerCheckSlot] = reinterpret_cast<uintptr_t>(&nax_sj_handler_check_can_interact_hook);
-        slot.handler_obj.store(handler_obj, std::memory_order_release);
-        g_hooked_inter_handler_count.store(cur_cnt + 1u, std::memory_order_release);
-        MemoryBarrier();
-        *vt_slot = reinterpret_cast<uintptr_t>(slot.cloned_vt);
-        MemoryBarrier();
-        out_orig_vt = orig_vt;
+    }
+    if (last_slash) {
+        const size_t rem = std::strlen(last_slash + 1);
+        std::memmove(buf, last_slash + 1, rem + 1u);
+    }
+    char* last_dot = nullptr;
+    for (char* p = buf; *p; ++p) {
+        if (*p == '.') {
+            last_dot = p;
+        }
+    }
+    if (last_dot && last_dot > buf) {
+        *last_dot = '\0';
+    }
+}
+
+bool seh_read_pa_or_cstr(const void* slot_ptr, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 2u) return false;
+    out_buf[0] = '\0';
+    __try {
+        if (!slot_ptr) return false;
+        const void* p1 = *reinterpret_cast<void* const*>(slot_ptr);
+        if (!p1 || reinterpret_cast<uintptr_t>(p1) < 0x10000u) return false;
+        if (seh_copy_printable_ascii_cstr(reinterpret_cast<const char*>(p1), out_buf, out_cap)) {
+            return true;
+        }
+        const void* p2 = *reinterpret_cast<void* const*>(p1);
+        if (!p2 || reinterpret_cast<uintptr_t>(p2) < 0x10000u) return false;
+        return seh_copy_printable_ascii_cstr(reinterpret_cast<const char*>(p2), out_buf, out_cap);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_read_u16_val(const void* ptr, uint16_t& out_val) noexcept {
+    out_val = kInvalidIndex16;
+    __try {
+        if (!ptr) return false;
+        out_val = *reinterpret_cast<const uint16_t*>(ptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_val = kInvalidIndex16;
+        return false;
+    }
+}
+
+bool seh_read_ui_store_channel(const ResolvedSpouseSymbols& syms, void*& out_channel) noexcept {
+    out_channel = nullptr;
+    __try {
+        if (!syms.g_ui_mgr) return false;
+        const auto* ui_mgr = reinterpret_cast<const uint8_t*>(*syms.g_ui_mgr);
+        if (!ui_mgr) return false;
+        const auto* disp = *reinterpret_cast<const uint8_t* const*>(ui_mgr + 0xB0);
+        if (!disp) return false;
+        out_channel = *reinterpret_cast<void* const*>(disp + 0xA48);
+        return out_channel != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_store_receiver_root_name(const uint8_t* receiver, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 2u) return false;
+    out_buf[0] = '\0';
+    __try {
+        if (!receiver) return false;
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(receiver + 0x08);
+        if (!owner) return false;
+        const uint16_t view_idx = *reinterpret_cast<const uint16_t*>(owner + 0x8A);
+        if (view_idx == kInvalidIndex16) return false;
+        const auto* sub58 = *reinterpret_cast<const uint8_t* const*>(owner + 0x58);
+        if (!sub58) return false;
+        const auto* subb0 = *reinterpret_cast<const uint8_t* const*>(sub58 + 0xB0);
+        if (!subb0) return false;
+        const auto* vec_b8 = *reinterpret_cast<const uint8_t* const*>(subb0 + 0xB8);
+        if (!vec_b8) return false;
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(vec_b8 + 0x08);
+        if (view_idx >= cnt) return false;
+        const auto* arr = *reinterpret_cast<const uint8_t* const* const*>(vec_b8);
+        if (!arr) return false;
+        const uint8_t* view_obj = arr[view_idx];
+        if (!view_obj) return false;
+
+        const char* cached = *reinterpret_cast<const char* const*>(view_obj + 0x108);
+        if (cached && seh_copy_printable_ascii_cstr(cached, out_buf, out_cap)) {
+            return true;
+        }
+        if (seh_read_pa_or_cstr(view_obj + 0x60, out_buf, out_cap)) {
+            extract_view_stem_inplace(out_buf);
+            return out_buf[0] != '\0';
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_discover_buy_store_ui_target(
+    const ResolvedSpouseSymbols& syms,
+    char* out_root_buf,
+    size_t out_root_cap,
+    char* out_child_buf,
+    size_t out_child_cap,
+    uint32_t& out_handler_count,
+    uint32_t& out_store_receivers) noexcept {
+    if (!out_root_buf || out_root_cap < 2u || !out_child_buf || out_child_cap < 2u) return false;
+    out_root_buf[0] = '\0';
+    out_child_buf[0] = '\0';
+    out_handler_count = 0;
+    out_store_receivers = 0;
+    void* channel = nullptr;
+    if (!seh_read_ui_store_channel(syms, channel) || !channel) {
+        return false;
+    }
+    __try {
+        const auto* ch = reinterpret_cast<const uint8_t*>(channel);
+        const auto* handlers = *reinterpret_cast<const uint8_t* const*>(ch + 0x40);
+        const uint32_t hcount = *reinterpret_cast<const uint32_t*>(ch + 0x48);
+        out_handler_count = hcount;
+        if (!handlers || hcount == 0 || hcount > 4096u) {
+            return false;
+        }
+        for (uint32_t i = 0; i < hcount; ++i) {
+            const uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
+            const auto* receiver = *reinterpret_cast<const uint8_t* const*>(h + 0x00);
+            const uintptr_t cb = *reinterpret_cast<const uintptr_t*>(h + 0x08);
+            if (!receiver || cb != syms.fn_store_open_thunk) {
+                continue;
+            }
+            ++out_store_receivers;
+            const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x80);
+            const uint32_t entry_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x84);
+            const auto* buckets = *reinterpret_cast<const uint8_t* const*>(receiver + 0x90);
+            const auto* entries = *reinterpret_cast<const uint8_t* const* const*>(receiver + 0x98);
+            if (!buckets || !entries || bucket_cnt == 0 || bucket_cnt > 4096u || entry_cnt == 0 || entry_cnt > 4096u) {
+                continue;
+            }
+            for (uint32_t b = 0; b < bucket_cnt; ++b) {
+                const uint8_t* bkt = buckets + static_cast<size_t>(b) * 0x100u;
+                const uint32_t blen = *reinterpret_cast<const uint32_t*>(bkt);
+                if (blen == 0 || blen > 31u) continue;
+                for (uint32_t j = 0; j < blen; ++j) {
+                    const uint32_t eidx = *reinterpret_cast<const uint32_t*>(bkt + 8u + static_cast<size_t>(j) * 8u + 4u);
+                    if (eidx >= entry_cnt + 256u) continue;
+                    const uint8_t* entry = entries[eidx];
+                    if (!entry) continue;
+                    const auto* child_panel = *reinterpret_cast<const uint8_t* const*>(entry + 0x10);
+                    if (!child_panel) continue;
+                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(child_panel);
+                    if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
+                    if (vt[0x498 / 8] == syms.fn_npc_buy_store_on_open) {
+                        if (seh_read_store_receiver_root_name(receiver, out_root_buf, out_root_cap) &&
+                            seh_read_pa_or_cstr(entry + 0x08, out_child_buf, out_child_cap)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_root_buf[0] = '\0';
+        out_child_buf[0] = '\0';
+        return false;
+    }
+}
+
+bool seh_dispatch_open_store_ui(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t self_actor_key,
+    uint32_t spouse_actor_key,
+    const std::string& root_view_name,
+    const std::string& child_control_name) noexcept {
+    void* channel = nullptr;
+    if (!seh_read_ui_store_channel(syms, channel) || !channel || syms.fn_ui_open_event_notify == 0) {
+        return false;
+    }
+    if (root_view_name.empty() || root_view_name.size() >= sizeof(ImmortalOpenShopSlot::root_buf) ||
+        child_control_name.empty() || child_control_name.size() >= sizeof(ImmortalOpenShopSlot::child_buf)) {
+        return false;
+    }
+    auto& slot = g_open_shop_ring[g_open_shop_ring_cursor++ & (kImmortalOpenShopRingSize - 1u)];
+    std::memcpy(slot.root_buf, root_view_name.c_str(), root_view_name.size() + 1u);
+    std::memcpy(slot.child_buf, child_control_name.c_str(), child_control_name.size() + 1u);
+    std::snprintf(slot.actor_buf, sizeof(slot.actor_buf), "%u", spouse_actor_key);
+    slot.root_node = NativePaStringNode{slot.root_buf, 0u, -1, 0};
+    slot.child_node = NativePaStringNode{slot.child_buf, 0u, -1, 0};
+    slot.actor_node = NativePaStringNode{slot.actor_buf, 0u, -1, 0};
+
+    NativePaString root_str{&slot.root_node};
+    NativePaString child_str{&slot.child_node};
+    NativeOpenUIValue actor_val{};
+    actor_val.val_type = 4u;
+    actor_val.str = NativePaString{&slot.actor_node};
+    NativeOpenUIParam actor_param{};
+    actor_param.param_type = 5u;
+    actor_param.data = &actor_val;
+    actor_param.count = 1u;
+    actor_param.capacity = 1u;
+    NativeOpenUIArgs open_args{};
+    open_args.op_code = 9u;
+    open_args.data = &actor_param;
+    open_args.count = 1u;
+    open_args.capacity = 1u;
+    uint64_t zero_stage_uid = 0u;
+
+    __try {
+        reinterpret_cast<FnUiOpenEventNotify>(syms.fn_ui_open_event_notify)(
+            channel, self_actor_key, &root_str, &child_str, &zero_stage_uid, &open_args);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
-    }
-}
-
-void seh_restore_inter_handler_vtable_hooks() noexcept {
-    g_stage_bypass_active.store(false, std::memory_order_release);
-    const uint32_t cnt = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-    for (uint32_t i = 0; i < cnt && i < kMaxHookedInterHandlers; ++i) {
-        auto& slot = g_hooked_inter_handlers[i];
-        void* obj = slot.handler_obj.load(std::memory_order_acquire);
-        if (!obj || slot.orig_vt == 0) continue;
-        __try {
-            auto* vt_slot = reinterpret_cast<uintptr_t*>(obj);
-            if (*vt_slot == reinterpret_cast<uintptr_t>(slot.cloned_vt)) {
-                *vt_slot = slot.orig_vt;
-                MemoryBarrier();
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
     }
 }
 
@@ -3334,23 +3431,30 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
-    // 24. Optional v1.9.3 Client/Server InteractionHandler manager pointers for StageInteraction shop bypass.
-    if (find_unique_pat("client_inter_handlers",
-            "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B7 12 48 8B 48 20 48 8B 99 ?? ?? 00 00 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15",
-            hit) && hit + 0x1B <= code_sec.size) {
-        const uint32_t mgr_off = *reinterpret_cast<const uint32_t*>(code_bytes + hit + 0x17);
-        if (mgr_off >= 0x100u && mgr_off <= 0x4000u) {
-            syms_.client_inter_handler_mgr_offset = mgr_off;
+    // 24. Optional v1.9.5 Native Store UI opener (UIRequestOpenUIEvent::notify + Store event channel + NpcBuyStore2::onOpen).
+    if (find_unique_pat("ui_open_event_notify",
+            "4C 8B DC 49 89 5B 18 49 89 73 20 89 54 24 10 57 41 56 41 57 48 81 EC 90 00 00 00 4D 8B F1 4D 8B",
+            hit)) {
+        syms_.fn_ui_open_event_notify = code_va + hit;
+    }
+    if (find_unique_pat("ui_store_channel_and_thunk",
+            "48 8B 05 ?? ?? ?? ?? 4C 8B B8 B0 00 00 00 4C 89 7D 40 49 8B BF 48 0A 00 00",
+            hit) && hit + 0x2E <= code_sec.size) {
+        uintptr_t ui_mgr = 0;
+        uintptr_t store_thunk = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kMovRaxRip, 3, 3, 7, ui_mgr) &&
+            is_in_module(ui_mgr, module_base, image_size)) {
+            syms_.g_ui_mgr = reinterpret_cast<void**>(ui_mgr);
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x27, code_va + hit + 0x27, kLeaRdxRip, 3, 3, 7, store_thunk) &&
+            is_in_range(store_thunk, code_va, code_sec.size)) {
+            syms_.fn_store_open_thunk = store_thunk;
         }
     }
-    if (find_unique_pat("server_inter_handlers",
-            "48 8B 05 ?? ?? ?? ?? 48 8B 58 08 0F B7 56 08 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B6 41 1A 3C 15",
-            hit) && hit + 0x07 <= code_sec.size) {
-        uintptr_t srv_root = 0;
-        if (seh_resolve_rip_checked(code_bytes + hit, code_va + hit, kMovRaxRip, 3, 3, 7, srv_root) &&
-            is_in_module(srv_root, module_base, image_size)) {
-            syms_.g_server_inter_handler_root = reinterpret_cast<void**>(srv_root);
-        }
+    if (find_unique_pat("npc_buy_store_on_open",
+            "48 89 5C 24 08 57 48 83 EC 50 48 8B D9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84 ?? ?? ?? ?? 4C 8B 02 49 8B 40 08 48 8B 50 68 48 8B 42 20 0F B7 48 30 66 89 8B F4 02 00 00",
+            hit)) {
+        syms_.fn_npc_buy_store_on_open = code_va + hit;
     }
 
     // 25. Optional v1.9.3 LoadingManager load_state offset + terminal state (0x254, term=25 on v2.07.01).
@@ -3366,7 +3470,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     }
 
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -3377,6 +3481,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_control_spouse_combat() ? 1 : 0,
         syms_.can_ride_together() ? 1 : 0,
         syms_.can_customize_spouse_wardrobe() ? 1 : 0,
+        syms_.can_open_spouse_shop() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -3399,7 +3504,6 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
     wardrobe_overlay_.request_stop_async();
     restore_npc_pronouns();
     seh_restore_dostep_vtable_hook();
-    seh_restore_inter_handler_vtable_hooks();
     for (auto& slot : g_server_cmd_slots) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
         slot.ready_seq.store(0, std::memory_order_release);
@@ -3409,6 +3513,9 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
     wardrobe_overlay_.set_visible(false);
+    store_ui_target_discovered_ = false;
+    store_ui_root_name_.clear();
+    store_ui_child_name_.clear();
     wardrobe_auto_applied_actor_key_ = 0;
     wardrobe_reconcile_all_slots_ = false;
     wardrobe_outfits_dirty_for_ui_ = false;
@@ -4415,102 +4522,8 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
         out_summary.restored_count,
         out_summary.total_marriageable_job_npcs);
     reconcile_marital_shop_conditions(cfg);
-    reconcile_stage_interaction_bypass(cfg);
     reconcile_vehicle_seats(cfg, allow_pointer_restore);
     return true;
-}
-
-void SpouseJobsBridge::reconcile_stage_interaction_bypass(const SpouseJobsConfig& cfg) noexcept {
-    if (!cfg.enabled || !catalog_built_) {
-        g_stage_bypass_active.store(false, std::memory_order_release);
-        return;
-    }
-
-    // 1. Publish active job/shop interaction indices atomically.
-    g_stage_bypass_keys[0].store(job_keys_.shop_360_idx, std::memory_order_relaxed);
-    g_stage_bypass_keys[1].store(job_keys_.shop_120_idx, std::memory_order_relaxed);
-    g_stage_bypass_keys[2].store(job_keys_.func_talk_360_idx, std::memory_order_relaxed);
-
-    // 2. Rebuild lock-free preserved job-NPC bitset (65536 bits = 1024 uint64_t words).
-    uint64_t local_bits[1024]{};
-    for (const auto& rec : catalog_) {
-        if (should_preserve_character_job(rec, cfg)) {
-            local_bits[rec.char_idx >> 6u] |= (1ULL << (rec.char_idx & 63u));
-        }
-    }
-    for (size_t w = 0; w < 1024u; ++w) {
-        g_stage_bypass_char_bitset[w].store(local_bits[w], std::memory_order_relaxed);
-    }
-
-    // 3. Resolve distinct InteractionType bytes for shop_360, shop_120, and func_talk_360 from InteractionInfoManager.
-    uint8_t unique_types[3]{0xFFu, 0xFFu, 0xFFu};
-    size_t unique_cnt = 0;
-    InfoMgrView ii_view{};
-    if (syms_.g_interaction_info_mgr && seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view)) {
-        const uint16_t keys[3] = {job_keys_.shop_360_idx, job_keys_.shop_120_idx, job_keys_.func_talk_360_idx};
-        for (uint16_t k : keys) {
-            if (k == kInvalidIndex16 || k >= ii_view.count) continue;
-            uint32_t ikey = 0;
-            const uint8_t* nm = nullptr;
-            uint8_t* ip = nullptr;
-            uint8_t itype = 0xFFu;
-            if (seh_read_info_entry(ii_view, k, ikey, nm, ip) && ip && seh_read_u8(ip + 0x1Au, itype)) {
-                bool dup = false;
-                for (size_t j = 0; j < unique_cnt; ++j) {
-                    if (unique_types[j] == itype) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup && unique_cnt < 3u) {
-                    unique_types[unique_cnt++] = itype;
-                }
-            }
-        }
-    }
-
-    void* const* client_table = nullptr;
-    void* const* server_table = nullptr;
-    seh_read_client_inter_handler_table(syms_, client_table);
-    seh_read_server_inter_handler_table(syms_, server_table);
-
-    size_t newly_hooked_client = 0;
-    size_t newly_hooked_server = 0;
-    const uint32_t prev_total = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-    for (size_t i = 0; i < unique_cnt; ++i) {
-        const uint8_t t = unique_types[i];
-        void* ch = nullptr;
-        if (client_table && seh_resolve_inter_handler_obj(client_table, t, ch)) {
-            const uint32_t before = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-            uintptr_t orig_vt = 0;
-            if (seh_install_inter_handler_vtable_hook(syms_, ch, t, false, orig_vt) &&
-                g_hooked_inter_handler_count.load(std::memory_order_acquire) > before) {
-                ++newly_hooked_client;
-            }
-        }
-        void* sh = nullptr;
-        if (server_table && seh_resolve_inter_handler_obj(server_table, t, sh)) {
-            const uint32_t before = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-            uintptr_t orig_vt = 0;
-            if (seh_install_inter_handler_vtable_hook(syms_, sh, t, true, orig_vt) &&
-                g_hooked_inter_handler_count.load(std::memory_order_acquire) > before) {
-                ++newly_hooked_server;
-            }
-        }
-    }
-
-    const uint32_t total_hooked = g_hooked_inter_handler_count.load(std::memory_order_acquire);
-    g_stage_bypass_active.store(total_hooked > 0u, std::memory_order_release);
-    if (total_hooked > prev_total) {
-        nax::Logger::instance().info(
-            "StageInteractionBypass: hooked %zu client and %zu server InteractionHandler vtable(s) (total=%u, jobTypes=[%u,%u,%u]).",
-            newly_hooked_client,
-            newly_hooked_server,
-            total_hooked,
-            static_cast<unsigned>(unique_cnt > 0 ? unique_types[0] : 255u),
-            static_cast<unsigned>(unique_cnt > 1 ? unique_types[1] : 255u),
-            static_cast<unsigned>(unique_cnt > 2 ? unique_types[2] : 255u));
-    }
 }
 
 namespace {
@@ -4953,7 +4966,6 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
         nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo (+0x208/+0x218) interaction tables to original engine pointers.", restored);
     }
     restore_all_marital_conditions();
-    g_stage_bypass_active.store(false, std::memory_order_release);
     restore_all_vehicle_seats_quiesced();
 }
 
@@ -5839,12 +5851,6 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
         return;
     }
 
-    // Retry installing Client/Server StageInteraction handler vtable hooks if either side initialized late.
-    if (g_hooked_inter_handler_count.load(std::memory_order_acquire) < 2u &&
-        (syms_.client_inter_handler_mgr_offset != 0 || syms_.g_server_inter_handler_root != nullptr)) {
-        reconcile_stage_interaction_bypass(cfg);
-    }
-
     RawPlayerState ps{};
     if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
         return;
@@ -6019,12 +6025,8 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                 seh_read_char_interaction_array(spouse_cp, kCharInfoExtInteractionsPtrOffset, p218, c218, cap218);
                 seh_read_char_interact_entries_vec(spouse_cp, p2e0, c2e0);
                 nax::Logger::instance().info(
-                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u stageHooks=%u stageCalls=%u stageErrs=%u stageBypassHits=%u",
-                    cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0,
-                    g_hooked_inter_handler_count.load(std::memory_order_acquire),
-                    g_stage_hook_calls.load(std::memory_order_relaxed),
-                    g_stage_hook_stage_errs.load(std::memory_order_relaxed),
-                    g_stage_bypass_hit_count.load(std::memory_order_relaxed));
+                    "SpouseInteractionAudit '%s' (charIdx=%u dyn=%u): base208=%u ext218=%u custom2E0=%u",
+                    cname, static_cast<unsigned>(npc.char_idx), new_cnt, c208, c218, c2e0);
                 for (uint32_t e = 0; e < c2e0 && e < 24u; ++e) {
                     uint16_t ek = kInvalidIndex16;
                     uint8_t* ec = nullptr;
@@ -6103,14 +6105,164 @@ void SpouseJobsBridge::run_live_dynamic_guard(const SpouseJobsConfig& cfg, uint6
                         cond_desc.c_str());
                 }
             }
-            nax::Logger::instance().info(
-                "StageInteractionBypass post-audit: hooks=%u calls=%u stageErrs=%u bypassed=%u",
-                g_hooked_inter_handler_count.load(std::memory_order_acquire),
-                g_stage_hook_calls.load(std::memory_order_relaxed),
-                g_stage_hook_stage_errs.load(std::memory_order_relaxed),
-                g_stage_bypass_hit_count.load(std::memory_order_relaxed));
         }
     }
+}
+
+bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled) {
+        return false;
+    }
+    if (!syms_.can_open_spouse_shop()) {
+        nax::Logger::instance().warn("OpenSpouseShop unavailable: native Store UI symbols did not resolve.");
+        return false;
+    }
+    if (last_open_shop_ms_ != 0 && now_ms >= last_open_shop_ms_ && (now_ms - last_open_shop_ms_) < 750u) {
+        return false;
+    }
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    if (!seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+        return false;
+    }
+
+    LiveNpcProbe best_spouse{};
+    uint16_t best_store_idx = kInvalidIndex16;
+    std::string best_name;
+    double best_dist_sq = 1e30;
+    bool best_same_sector = false;
+    EngineWorldPosition self_pos{};
+    const bool has_self_pos = seh_read_actor_world_pos_locked(syms_, ps.self_player, self_pos);
+
+    InfoMgrView char_view{};
+    InfoMgrView npc_view{};
+    const bool has_char_view = syms_.g_char_info_mgr && seh_get_info_mgr_view(syms_.g_char_info_mgr, char_view);
+    const bool has_npc_view = syms_.g_npc_info_mgr && seh_get_info_mgr_view(syms_.g_npc_info_mgr, npc_view);
+
+    for (uint32_t i = 0; i < actor_cnt; ++i) {
+        LiveNpcProbe npc{};
+        if (!seh_probe_loaded_npc(actors, i, ps.self_actor_key, npc) || npc.npc_id == 0) {
+            continue;
+        }
+        bool found_lt = false;
+        uint8_t marital_state = 0;
+        if (!seh_query_marital_state(syms_, ps.self_player, ps.self_comps, ps.self_char_idx, npc.npc_id,
+                found_lt, marital_state) ||
+            !found_lt || !is_marital_state_married(marital_state)) {
+            continue;
+        }
+
+        uint16_t store_idx = kInvalidIndex16;
+        std::string nm = "<spouse>";
+        const auto cit = catalog_by_char_idx_.find(npc.char_idx);
+        if (cit != catalog_by_char_idx_.end()) {
+            store_idx = catalog_[cit->second].store_idx;
+            nm = catalog_[cit->second].char_name;
+        }
+        if (store_idx == kInvalidIndex16 && has_char_view && has_npc_view && npc.char_idx < char_view.count) {
+            uint32_t ckey = 0;
+            const uint8_t* cnm = nullptr;
+            uint8_t* cptr = nullptr;
+            uint16_t npc_idx = kInvalidIndex16;
+            if (seh_read_info_entry(char_view, npc.char_idx, ckey, cnm, cptr) && cptr &&
+                seh_read_u16_val(cptr + kCharInfoNpcIdxOffset, npc_idx) &&
+                npc_idx != kInvalidIndex16 && npc_idx < npc_view.count) {
+                uint32_t nkey = 0;
+                const uint8_t* nnm = nullptr;
+                uint8_t* nptr = nullptr;
+                if (seh_read_info_entry(npc_view, npc_idx, nkey, nnm, nptr) && nptr) {
+                    seh_read_u16_val(nptr + 0x12u, store_idx);
+                }
+            }
+        }
+
+        double dist_sq = 0.0;
+        bool same_sector = false;
+        if (has_self_pos) {
+            EngineWorldPosition npc_pos{};
+            if (seh_read_actor_world_pos_locked(syms_, npc.actor, npc_pos)) {
+                same_sector = (npc_pos.sector_x == self_pos.sector_x && npc_pos.sector_z == self_pos.sector_z);
+                if (same_sector) {
+                    const double dx = static_cast<double>(npc_pos.x) - static_cast<double>(self_pos.x);
+                    const double dy = static_cast<double>(npc_pos.y) - static_cast<double>(self_pos.y);
+                    const double dz = static_cast<double>(npc_pos.z) - static_cast<double>(self_pos.z);
+                    dist_sq = dx * dx + dy * dy + dz * dz;
+                }
+            }
+        }
+        if (best_spouse.actor == nullptr ||
+            (best_store_idx == kInvalidIndex16 && store_idx != kInvalidIndex16) ||
+            (store_idx != kInvalidIndex16 && dist_sq < best_dist_sq)) {
+            best_spouse = npc;
+            best_store_idx = store_idx;
+            best_name = std::move(nm);
+            best_dist_sq = dist_sq;
+            best_same_sector = same_sector;
+        }
+    }
+
+    if (best_spouse.actor == nullptr) {
+        nax::Logger::instance().info("OpenSpouseShop: no spawned married spouse nearby (summon her first).");
+        return false;
+    }
+    if (best_store_idx == kInvalidIndex16) {
+        nax::Logger::instance().info(
+            "OpenSpouseShop: married spouse '%s' (charIdx=%u actor=0x%X) has no NpcInfo store inventory.",
+            best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
+        return false;
+    }
+    if (has_self_pos && best_same_sector && best_dist_sq > (25.0 * 25.0)) {
+        nax::Logger::instance().info(
+            "OpenSpouseShop: married spouse '%s' is %.1fm away; move closer or use Summon to Me first so server purchases succeed.",
+            best_name.c_str(), std::sqrt(best_dist_sq));
+        return false;
+    }
+
+    if (!store_ui_target_discovered_) {
+        char rbuf[128]{};
+        char cbuf[128]{};
+        uint32_t hcount = 0;
+        uint32_t srecv = 0;
+        if (seh_discover_buy_store_ui_target(syms_, rbuf, sizeof(rbuf), cbuf, sizeof(cbuf), hcount, srecv)) {
+            store_ui_root_name_ = rbuf;
+            store_ui_child_name_ = cbuf;
+            store_ui_target_discovered_ = true;
+            nax::Logger::instance().info(
+                "OpenSpouseShop: discovered native store UI target root='%s' child='%s' (handlers=%u storeReceivers=%u).",
+                store_ui_root_name_.c_str(), store_ui_child_name_.c_str(), hcount, srecv);
+        } else {
+            store_ui_root_name_ = "NpcStoreBuyView";
+            store_ui_child_name_ = "UIGamePlayControlRootNpcBuyStore2";
+            nax::Logger::instance().warn(
+                "OpenSpouseShop: dynamic store UI target scan returned no match (handlers=%u storeReceivers=%u); trying fallback root='%s' child='%s'.",
+                hcount, srecv, store_ui_root_name_.c_str(), store_ui_child_name_.c_str());
+        }
+    }
+
+    hide_wardrobe_overlay();
+    if (!seh_dispatch_open_store_ui(
+            syms_, ps.self_actor_key, best_spouse.actor_key, store_ui_root_name_, store_ui_child_name_)) {
+        nax::Logger::instance().warn(
+            "OpenSpouseShop: native UIRequestOpenUIEvent::notify dispatch failed for '%s' (actor=0x%X).",
+            best_name.c_str(), best_spouse.actor_key);
+        return false;
+    }
+
+    last_open_shop_ms_ = now_ms;
+    nax::Logger::instance().info(
+        "OpenSpouseShop: opened native store UI (root='%s', child='%s') for spouse '%s' (actor=0x%X charIdx=%u storeIdx=%u).",
+        store_ui_root_name_.c_str(),
+        store_ui_child_name_.c_str(),
+        best_name.c_str(),
+        best_spouse.actor_key,
+        static_cast<unsigned>(best_spouse.char_idx),
+        static_cast<unsigned>(best_store_idx));
+    return true;
 }
 
 void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
@@ -7894,6 +8046,15 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     snap.wardrobe_api_ready = syms_.can_customize_spouse_wardrobe();
     snap.has_live_spouse = (wardrobe_last_spouse_actor_key_ != 0 && wardrobe_last_spouse_char_idx_ != kInvalidIndex16);
     snap.spouse_following = spouse_following_;
+    snap.spouse_has_shop = false;
+    snap.spouse_is_witch = false;
+    if (snap.has_live_spouse) {
+        const auto cit = catalog_by_char_idx_.find(wardrobe_last_spouse_char_idx_);
+        if (cit != catalog_by_char_idx_.end()) {
+            snap.spouse_has_shop = (catalog_[cit->second].store_idx != kInvalidIndex16);
+            snap.spouse_is_witch = catalog_[cit->second].is_witch_store;
+        }
+    }
     snap.spouse_char_idx = wardrobe_last_spouse_char_idx_;
     snap.spouse_actor_key = wardrobe_last_spouse_actor_key_;
     snap.spouse_gender = wardrobe_last_spouse_gender_;

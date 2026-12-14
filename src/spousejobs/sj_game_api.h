@@ -94,9 +94,11 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_check_marital_state = 0;
     uintptr_t vt_has_living_together = 0;
 
-    // Optional v1.9.3 Client/Server InteractionHandler managers for zero-patch StageInteraction bypass.
-    uint32_t client_inter_handler_mgr_offset = 0;
-    void** g_server_inter_handler_root = nullptr;
+    // Optional v1.9.5 Native Store UI opening symbols (UIRequestOpenUIEvent::notify + Store receiver discovery, zero code patches).
+    void** g_ui_mgr = nullptr;
+    uintptr_t fn_ui_open_event_notify = 0;
+    uintptr_t fn_store_open_thunk = 0;
+    uintptr_t fn_npc_buy_store_on_open = 0;
 
     // Optional v1.9.3 LoadingManager state layout (verified +0x254, terminal=25 in v2.07.01).
     uint32_t loading_state_offset = 0x254u;
@@ -186,6 +188,16 @@ struct ResolvedSpouseSymbols {
                fn_change_part_prefabs != 0 &&
                g_empty_pa_string_sentinel != 0 &&
                g_empty_part_opt_sentinel != 0 &&
+               fn_actor_read_lock != 0 &&
+               fn_get_living_together_entry != 0;
+    }
+
+    bool can_open_spouse_shop() const noexcept {
+        return g_game_client != nullptr &&
+               g_ui_mgr != nullptr &&
+               fn_ui_open_event_notify != 0 &&
+               fn_store_open_thunk != 0 &&
+               fn_npc_buy_store_on_open != 0 &&
                fn_actor_read_lock != 0 &&
                fn_get_living_together_entry != 0;
     }
@@ -288,6 +300,9 @@ public:
     bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_toggle_spouse_ride(uint64_t now_ms);
 
+    // v1.9.5: Opens Crimson Desert's native Workshop / Store UI directly for the nearby married Witch or Merchant spouse.
+    bool request_open_spouse_shop(const SpouseJobsConfig& cfg, uint64_t now_ms);
+
     // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
     void init_wardrobe(const std::wstring& outfits_ini_path);
     void shutdown_wardrobe_ui() noexcept;
@@ -330,7 +345,6 @@ private:
     void restore_all_vehicle_seats_quiesced() noexcept;
     void reconcile_marital_shop_conditions(const SpouseJobsConfig& cfg);
     void restore_all_marital_conditions() noexcept;
-    void reconcile_stage_interaction_bypass(const SpouseJobsConfig& cfg) noexcept;
     bool apply_char_vec_keys(
         uint8_t* char_info_ptr,
         size_t vec_offset,
@@ -416,7 +430,11 @@ private:
     std::string affection_buff_skill_name_;
     uint64_t last_summon_ms_ = 0;
     uint64_t last_follow_toggle_ms_ = 0;
+    uint64_t last_open_shop_ms_ = 0;
     bool spouse_following_ = false;
+    bool store_ui_target_discovered_ = false;
+    std::string store_ui_root_name_;
+    std::string store_ui_child_name_;
 
     struct GenderedPromptSlot {
         uint32_t offset = 0;

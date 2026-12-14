@@ -193,6 +193,7 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
         &cfg.hotkey_equip_weapon,
         &cfg.hotkey_toggle_ride,
         &cfg.hotkey_wardrobe,
+        &cfg.hotkey_open_shop,
     };
     for (size_t i = 0; i < std::size(hotkeys); ++i) {
         uint32_t& hk = *hotkeys[i];
@@ -277,6 +278,7 @@ bool assign_hub_hotkey_slot(SpouseJobsConfig& cfg, int slot, uint32_t chord) noe
         &cfg.hotkey_menu,
         &cfg.hotkey_wardrobe,
         &cfg.hotkey_summon,
+        &cfg.hotkey_open_shop,
         &cfg.hotkey_toggle_follow,
         &cfg.hotkey_toggle_combat_mode,
         &cfg.hotkey_toggle_ride,
@@ -405,6 +407,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "equipspouseweapon") cfg.hotkey_equip_weapon = parse_hotkey_value(val, cfg.hotkey_equip_weapon);
             else if (key == "togglespouseride") cfg.hotkey_toggle_ride = parse_hotkey_value(val, cfg.hotkey_toggle_ride);
             else if (key == "togglespousewardrobe") cfg.hotkey_wardrobe = parse_hotkey_value(val, cfg.hotkey_wardrobe);
+            else if (key == "openspouseshop" || key == "openspouseworkshop") cfg.hotkey_open_shop = parse_hotkey_value(val, cfg.hotkey_open_shop);
         }
     }
 
@@ -494,6 +497,7 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EquipSpouseWeapon=" << hotkey_name(cfg.hotkey_equip_weapon) << "\n";
     out << "ToggleSpouseRide=" << hotkey_name(cfg.hotkey_toggle_ride) << "\n";
     out << "ToggleSpouseWardrobe=" << hotkey_name(cfg.hotkey_wardrobe) << "\n";
+    out << "OpenSpouseShop=" << hotkey_name(cfg.hotkey_open_shop) << "\n";
     return out.str();
 }
 

@@ -28,6 +28,7 @@ enum class HubActionId : uint8_t {
     TriggerBanter = 4,
     EquipWeapon = 5,
     DumpStatus = 6,
+    OpenSpouseShop = 7,
 };
 
 struct WardrobeUiItem {
@@ -40,6 +41,8 @@ struct WardrobeUiSnapshot {
     bool wardrobe_api_ready = false;
     bool has_live_spouse = false;
     bool spouse_following = false;
+    bool spouse_has_shop = false;
+    bool spouse_is_witch = false;
     uint16_t spouse_char_idx = kInvalidIndex16;
     uint32_t spouse_actor_key = 0;
     NpcGender spouse_gender = NpcGender::Female;

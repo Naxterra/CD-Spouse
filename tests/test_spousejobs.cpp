@@ -965,6 +965,26 @@ TEST_CASE(witch_magic_config_roundtrip_clamping_and_hub_delta_controls) {
     REQUIRE(rt.witch_modesty_spell_key == cfg.witch_modesty_spell_key);
 }
 
+TEST_CASE(open_spouse_shop_hotkey_parses_serializes_and_assigns_in_hub_slot) {
+    auto def = nax::sj::default_config();
+    REQUIRE(def.hotkey_open_shop == 0u);
+    REQUIRE(nax::sj::kHubHotkeySlotCount == 11);
+
+    const auto parsed = nax::sj::parse_config_text("[Hotkeys]\nOpenSpouseShop=Alt+B\n");
+    const uint32_t alt_b = nax::sj::parse_hotkey_value("Alt+B", 0);
+    REQUIRE(alt_b != 0u);
+    REQUIRE(parsed.hotkey_open_shop == alt_b);
+
+    const std::string text = nax::sj::serialize_config(parsed);
+    REQUIRE(text.find("OpenSpouseShop=Alt+B") != std::string::npos);
+
+    auto cfg = nax::sj::default_config();
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, alt_b));
+    REQUIRE(cfg.hotkey_open_shop == alt_b);
+    REQUIRE(nax::sj::assign_hub_hotkey_slot(cfg, 3, 0u));
+    REQUIRE(cfg.hotkey_open_shop == 0u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

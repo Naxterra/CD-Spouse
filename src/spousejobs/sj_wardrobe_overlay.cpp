@@ -127,13 +127,14 @@ uint32_t get_hotkey_by_slot(const SpouseJobsConfig& cfg, int slot) noexcept {
         case 0: return cfg.hotkey_menu;
         case 1: return cfg.hotkey_wardrobe;
         case 2: return cfg.hotkey_summon;
-        case 3: return cfg.hotkey_toggle_follow;
-        case 4: return cfg.hotkey_toggle_combat_mode;
-        case 5: return cfg.hotkey_toggle_ride;
-        case 6: return cfg.hotkey_banter;
-        case 7: return cfg.hotkey_equip_weapon;
-        case 8: return cfg.hotkey_toggle;
-        case 9: return cfg.hotkey_dump;
+        case 3: return cfg.hotkey_open_shop;
+        case 4: return cfg.hotkey_toggle_follow;
+        case 5: return cfg.hotkey_toggle_combat_mode;
+        case 6: return cfg.hotkey_toggle_ride;
+        case 7: return cfg.hotkey_banter;
+        case 8: return cfg.hotkey_equip_weapon;
+        case 9: return cfg.hotkey_toggle;
+        case 10: return cfg.hotkey_dump;
         default: return 0u;
     }
 }
@@ -1090,12 +1091,16 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 return;
             }
             case HitRect::Kind::ActionBtn: {
-                if (hr.index >= 0 && hr.index <= static_cast<int>(HubActionId::DumpStatus)) {
+                if (hr.index >= 0 && hr.index <= static_cast<int>(HubActionId::OpenSpouseShop)) {
                     const auto act = static_cast<HubActionId>(hr.index);
                     SpouseJobsConfig cur_cfg{};
+                    bool has_spouse = false;
+                    bool has_shop = false;
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         cur_cfg = snap_.config;
+                        has_spouse = snap_.has_live_spouse;
+                        has_shop = snap_.spouse_has_shop;
                         WardrobeUiCommand cmd{};
                         cmd.kind = WardrobeUiCommand::Kind::TriggerAction;
                         cmd.action = act;
@@ -1106,6 +1111,11 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                     } else {
                         switch (act) {
                             case HubActionId::SummonSpouse: show_toast(L"Summoning your spouse to your location...", false); break;
+                            case HubActionId::OpenSpouseShop:
+                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
+                                else if (!has_shop) show_toast(L"Current spouse has no shop or workshop inventory", true);
+                                else show_toast(L"Opening spouse workshop / shop...", false);
+                                break;
                             case HubActionId::ToggleFollow: show_toast(L"Updated spouse follow state", false); break;
                             case HubActionId::ToggleCombatMode:
                                 if (!cur_cfg.enable_spouse_combat) show_toast(L"Enable Combat Stance Control in Settings first", true);
@@ -1204,11 +1214,23 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
         int idx;
         bool accent;
     };
-    const CompanionActionRow rows[6] = {
+    const std::wstring shop_title = snap.spouse_is_witch ? L"Open Witch Workshop" : L"Open Spouse Shop";
+    const std::wstring shop_sub = snap.spouse_is_witch
+        ? L"Open your married Witch spouse's workshop and store directly"
+        : L"Open your married merchant spouse's store directly";
+    const std::wstring shop_badge = !snap.has_live_spouse
+        ? L"Away"
+        : (snap.spouse_has_shop ? L"Open Shop" : L"No Shop");
+    const D2D1_COLOR_F shop_badge_col = (!snap.has_live_spouse || !snap.spouse_has_shop) ? kColDimText : kColGoldBright;
+
+    const CompanionActionRow rows[7] = {
         {L"Summon to Me", L"Warp your married spouse directly beside you anywhere on the map",
             snap.has_live_spouse ? L"Nearby" : L"Summon",
             snap.has_live_spouse ? kColGreen : kColGoldBright,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse), true},
+        {shop_title, shop_sub,
+            shop_badge, shop_badge_col,
+            HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::OpenSpouseShop), snap.has_live_spouse && snap.spouse_has_shop},
         {snap.spouse_following ? L"Stop Following" : L"Follow Me",
             L"Travel and fight together in your party",
             snap.spouse_following ? L"Following" : L"Idle",
@@ -1234,9 +1256,9 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             HitRect::Kind::NavTab, static_cast<int>(HubTab::Wardrobe), false},
     };
 
-    const float row_h = 64.0f;
-    const float row_gap = 10.0f;
-    for (int i = 0; i < 6; ++i) {
+    const float row_h = 54.0f;
+    const float row_gap = 8.0f;
+    for (int i = 0; i < 7; ++i) {
         const D2D1_RECT_F rc = D2D1::RectF(x0, y, x1, y + row_h);
         const bool hov = is_hov();
         const D2D1_COLOR_F fill = hov ? kColCardHover : (rows[i].accent ? kColCardActive : kColCard);
@@ -1245,17 +1267,17 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
 
         // Subtle left gold indicator bar on hover or primary action.
         if (hov || rows[i].accent) {
-            const D2D1_RECT_F bar = D2D1::RectF(rc.left + 1.0f, rc.top + 12.0f, rc.left + 4.0f, rc.bottom - 12.0f);
+            const D2D1_RECT_F bar = D2D1::RectF(rc.left + 1.0f, rc.top + 10.0f, rc.left + 4.0f, rc.bottom - 10.0f);
             br->SetColor(hov ? kColGoldBright : kColGold);
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
 
-        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc.left + 18.0f, rc.top + 10.0f, rc.right - 120.0f, rc.top + 34.0f),
+        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc.left + 18.0f, rc.top + 6.0f, rc.right - 120.0f, rc.top + 29.0f),
             rows[i].title, kColText);
-        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 35.0f, rc.right - 120.0f, rc.bottom - 8.0f),
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 29.0f, rc.right - 120.0f, rc.bottom - 6.0f),
             rows[i].subtitle, kColMuted);
 
-        const D2D1_RECT_F badge_rc = D2D1::RectF(rc.right - 108.0f, rc.top + 18.0f, rc.right - 14.0f, rc.bottom - 18.0f);
+        const D2D1_RECT_F badge_rc = D2D1::RectF(rc.right - 108.0f, rc.top + 13.0f, rc.right - 14.0f, rc.bottom - 13.0f);
         draw_rrect(rt, br, badge_rc, 13.0f, kColPanel, hov ? kColGold : kColBorderDim, 1.0f);
         draw_text_d2d(rt, br, f_tiny, badge_rc, rows[i].badge, rows[i].badge_col, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -1664,13 +1686,14 @@ void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnap
         {0, L"Open Spouse Hub", true},
         {1, L"Open Wardrobe Directly", false},
         {2, L"Summon Spouse to Me", false},
-        {3, L"Toggle Spouse Follow", false},
-        {4, L"Toggle Combat Stance", false},
-        {5, L"Toggle Ride Together", false},
-        {6, L"Speak Spouse Banter", false},
-        {7, L"Equip Spouse Weapon", false},
-        {8, L"Toggle Mod Enabled", false},
-        {9, L"Save Diagnostic Log", false},
+        {3, L"Open Spouse Workshop / Shop", false},
+        {4, L"Toggle Spouse Follow", false},
+        {5, L"Toggle Combat Stance", false},
+        {6, L"Toggle Ride Together", false},
+        {7, L"Speak Spouse Banter", false},
+        {8, L"Equip Spouse Weapon", false},
+        {9, L"Toggle Mod Enabled", false},
+        {10, L"Save Diagnostic Log", false},
     };
 
     const int cap_slot = capture_hotkey_slot_.load(std::memory_order_acquire);
@@ -1856,7 +1879,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.9.4", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.9.5", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
