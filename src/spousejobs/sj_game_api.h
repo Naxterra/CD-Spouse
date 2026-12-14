@@ -94,11 +94,13 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_check_marital_state = 0;
     uintptr_t vt_has_living_together = 0;
 
-    // Optional v1.9.5 Native Store UI opening symbols (UIRequestOpenUIEvent::notify + Store receiver discovery, zero code patches).
+    // Optional v1.9.5+ Native Store UI opening symbols (UIRequestOpenUIEvent::notify + UIViewController::openView, zero code patches).
     void** g_ui_mgr = nullptr;
     uintptr_t fn_ui_open_event_notify = 0;
     uintptr_t fn_store_open_thunk = 0;
     uintptr_t fn_npc_buy_store_on_open = 0;
+    uintptr_t fn_open_ui_view = 0;
+    uintptr_t fn_is_ui_view_open = 0;
 
     // Optional v1.9.3 LoadingManager state layout (verified +0x254, terminal=25 in v2.07.01).
     uint32_t loading_state_offset = 0x254u;
