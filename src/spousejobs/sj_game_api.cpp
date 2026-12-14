@@ -3090,11 +3090,15 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
         std::memcpy(&server_self_player, c + 0x00, sizeof(server_self_player));
         std::memcpy(&payload_sz, c + 0x10, sizeof(payload_sz));
         std::memcpy(&payload_buf, c + 0x18, sizeof(payload_buf));
-        if (!server_self_player || !payload_buf || payload_sz < 13u) {
+        // Verified from TrocTrInteractionDoStepReq (0x0B3D, 0xd8bdf0 & 0xb5c990):
+        //   +0x00..+0x04 = 5-byte header, +0x05 = initiator_actor_key (self),
+        //   +0x09 = target_actor_key (looked up in g_server_actor_mgr at 0xb5cad2),
+        //   +0x0D = interaction_key (looked up in g_interaction_info_mgr at 0xb5ca07).
+        if (!server_self_player || !payload_buf || payload_sz < 17u) {
             return;
         }
-        std::memcpy(&target_actor_key, payload_buf + 0x05, sizeof(target_actor_key));
-        std::memcpy(&interaction_key, payload_buf + 0x09, sizeof(interaction_key));
+        std::memcpy(&target_actor_key, payload_buf + 0x09, sizeof(target_actor_key));
+        std::memcpy(&interaction_key, payload_buf + 0x0D, sizeof(interaction_key));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -7382,7 +7386,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         ring.read_idx.store(r + 1u, std::memory_order_release);
 
         if (fb.kind == static_cast<uint8_t>(FeedbackKind::CheekKissStarted)) {
-            if (cfg.enabled && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss()) {
+            if (cfg.enabled && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss() && !is_lip_kiss_active()) {
                 start_lip_kiss_sequence(
                     KissSequenceMode::CheekKissOverride,
                     fb.actor_key,
@@ -11064,7 +11068,8 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         snap.player_start_world = pt.world_pos;
         snap.has_player_start_world = true;
     }
-    if (pt.valid && read_actor_telemetry(1, st) && st.valid &&
+    if (mode != KissSequenceMode::CheekKissOverride &&
+        pt.valid && read_actor_telemetry(1, st) && st.valid &&
         (now_ms >= pt.tick_ms && (now_ms - pt.tick_ms) < 500u) &&
         (now_ms >= st.tick_ms && (now_ms - st.tick_ms) < 500u)) {
         snap.locked_anchor = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
@@ -11258,14 +11263,15 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         return;
     }
 
-    if (!logged_radial_kiss_eval_ && elapsed >= 0.45f) {
+    if (!logged_radial_kiss_eval_ && elapsed >= 1.50f) {
         logged_radial_kiss_eval_ = true;
         KissActorTelemetry pt{}, st{};
         read_telemetry_box(g_kiss_post_pose_box[0], pt);
         read_telemetry_box(g_kiss_post_pose_box[1], st);
         const float lip_cm = (pt.valid && st.valid) ? (vec_len(vec_sub(pt.lip_world, st.lip_world)) * 100.0f) : -1.0f;
         nax::Logger::instance().info(
-            "RealLipKiss active diag: evalFrames(P=%u S=%u) appliedFrames(P=%u S=%u) postLipDist=%.1fcm anchorValid=%d",
+            "RealLipKiss active diag (t=%.2fs): evalFrames(P=%u S=%u) appliedFrames(P=%u S=%u) postLipDist=%.1fcm anchorValid=%d",
+            elapsed,
             g_kiss_eval_frames[0].load(std::memory_order_relaxed),
             g_kiss_eval_frames[1].load(std::memory_order_relaxed),
             g_kiss_applied_frames[0].load(std::memory_order_relaxed),
@@ -11279,20 +11285,28 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         publish_wardrobe_snapshot(cfg, true);
     }
 
-    // Lock the shared world-space lip anchor once both actors have settled face-to-face (after ~220ms).
+    // Lock the shared world-space lip anchor once both actors have settled face-to-face.
+    // For radial CheekKissOverride, let the engine's initial approach step bring Kliff close (<= 0.90m or >= 0.70s) before locking.
     KissActorTelemetry pt{}, st{};
     const bool got_p = read_actor_telemetry(0, pt) && pt.valid;
     const bool got_s = read_actor_telemetry(1, st) && st.valid;
 
-    if (!snap.locked_anchor.valid && got_p && got_s && elapsed >= 0.22f) {
-        const KissAnchor anc = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
-        if (anc.valid) {
-            snap.locked_anchor = anc;
-            if (!snap.has_player_start_world) {
-                snap.player_start_world = pt.world_pos;
-                snap.has_player_start_world = true;
+    if (!snap.locked_anchor.valid && got_p && got_s) {
+        const Vec3 dp = vec_sub(st.pelvis_world, pt.pelvis_world);
+        const float horiz_sep = std::sqrt(dp.x * dp.x + dp.z * dp.z);
+        const bool ready_to_lock = (snap.mode == KissSequenceMode::CheekKissOverride)
+            ? (elapsed >= 0.70f || (elapsed >= 0.25f && horiz_sep <= 0.90f))
+            : (elapsed >= 0.22f);
+        if (ready_to_lock) {
+            const KissAnchor anc = compute_kiss_anchor(pt, st, snap.head_tilt_deg);
+            if (anc.valid) {
+                snap.locked_anchor = anc;
+                if (!snap.has_player_start_world) {
+                    snap.player_start_world = pt.world_pos;
+                    snap.has_player_start_world = true;
+                }
+                write_kiss_state_snapshot(snap);
             }
-            write_kiss_state_snapshot(snap);
         }
     }
 
