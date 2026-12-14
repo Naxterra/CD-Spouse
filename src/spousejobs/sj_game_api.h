@@ -94,13 +94,12 @@ struct ResolvedSpouseSymbols {
     uintptr_t vt_check_marital_state = 0;
     uintptr_t vt_has_living_together = 0;
 
-    // Optional v1.9.5+ Native Store UI opening symbols (ClientUIStageManager::enterUIStage + UIRequestOpenUIEvent::notify, zero code patches).
+    // Optional v1.9.5+ Native Store UI opening symbols (UIMode + OpenUIFromItem +0xA60 + ActivateView +0xA58 + StageChartUIControl +0xA48, zero code patches).
     void** g_ui_mgr = nullptr;
-    void** g_ui_stage_info_mgr = nullptr;
-    void** g_ui_view_info_mgr = nullptr;
-    uintptr_t fn_find_ui_stage_info = 0;
-    uintptr_t fn_find_ui_view_info = 0;
-    uintptr_t fn_enter_ui_stage = 0;
+    void** g_ui_mode_holder = nullptr;
+    uintptr_t fn_set_ui_mode = 0;
+    uintptr_t fn_open_ui_from_item = 0;
+    uintptr_t fn_activate_ui_view_notify = 0;
     uintptr_t fn_ui_open_event_notify = 0;
     uintptr_t fn_store_open_thunk = 0;
     uintptr_t fn_npc_buy_store_on_open = 0;
@@ -201,6 +200,9 @@ struct ResolvedSpouseSymbols {
     bool can_open_spouse_shop() const noexcept {
         return g_game_client != nullptr &&
                g_ui_mgr != nullptr &&
+               g_ui_mode_holder != nullptr &&
+               fn_set_ui_mode != 0 &&
+               fn_open_ui_from_item != 0 &&
                fn_ui_open_event_notify != 0 &&
                fn_store_open_thunk != 0 &&
                fn_npc_buy_store_on_open != 0 &&
@@ -443,11 +445,15 @@ private:
     bool store_ui_target_discovered_ = false;
     std::string store_ui_root_name_;
     std::string store_ui_child_name_;
-    uint16_t store_ui_stage_idx_ = kInvalidIndex16;
-    uint8_t store_ui_mode_byte_ = 5u; // 5 = Store
-    uint32_t last_enter_stage_err_ = 0;
-    uint32_t last_enter_stage_exc_ = 0;
-    uintptr_t last_enter_stage_exc_rva_ = 0;
+    bool spouse_shop_session_active_ = false;
+    bool spouse_shop_seen_open_ = false;
+    uint64_t spouse_shop_opened_ms_ = 0;
+    bool spouse_shop_esc_was_down_ = false;
+    uint64_t spouse_shop_esc_pressed_ms_ = 0;
+    bool last_open_shop_mode_ok_ = false;
+    bool last_open_shop_view_ok_ = false;
+    uint32_t spouse_shop_self_actor_key_ = 0;
+    void exit_spouse_shop_session(bool force_close_view) noexcept;
 
     struct GenderedPromptSlot {
         uint32_t offset = 0;

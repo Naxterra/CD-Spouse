@@ -380,24 +380,26 @@ def run_all(exe_path: str) -> int:
         )
         assert_in_code(cva + o_buy, "fn_npc_buy_store_on_open")
 
-        o_enter_stage = find_unique(
+        o_mode = find_unique(
             code, cva,
-            "48 89 5C 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 F9 48 81 EC D0 00 00 00"
+            "48 8B 85 87 00 00 00 0F B6 10 80 FA 12 73 13 41 B0 01 48 8B 0D ?? ?? ?? ?? 48 8B 49 20 E8 ?? ?? ?? ??"
         )
-        assert_in_code(cva + o_enter_stage, "fn_enter_ui_stage")
+        assert code[o_mode + 0x12 : o_mode + 0x15] == bytes.fromhex("48 8B 0D")
+        assert code[o_mode + 0x1D] == 0xE8
+        assert_writable(rip_rel(code, cva, o_mode + 0x12, 3, 7), "g_ui_mode_holder")
+        assert_in_code(rip_rel(code, cva, o_mode + 0x1D, 1, 5), "fn_set_ui_mode")
 
-        o_stage_mgrs = find_unique(
+        o_open_item = find_unique(
             code, cva,
-            "41 0F B7 55 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 0F B7 51 1A 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ??"
+            "48 89 5C 24 10 48 89 6C 24 20 56 57 41 54 41 56 41 57 48 83 EC 30 48 8D 71 10 48 8B 06 4C 8B 00 4D 85 C0 0F 84 ?? ?? ?? ?? 41 80 38 00 0F 84 ?? ?? ?? ?? 80 79 09 00 0F 84 ?? ?? ?? ?? 48 8B BA 60 0A 00 00"
         )
-        assert code[o_stage_mgrs + 0x05 : o_stage_mgrs + 0x08] == bytes.fromhex("48 8B 0D")
-        assert code[o_stage_mgrs + 0x0C] == 0xE8
-        assert code[o_stage_mgrs + 0x23 : o_stage_mgrs + 0x26] == bytes.fromhex("48 8B 0D")
-        assert code[o_stage_mgrs + 0x2A] == 0xE8
-        assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x05, 3, 7), "g_ui_stage_info_mgr")
-        assert_in_code(rip_rel(code, cva, o_stage_mgrs + 0x0C, 1, 5), "fn_find_ui_stage_info")
-        assert_writable(rip_rel(code, cva, o_stage_mgrs + 0x23, 3, 7), "g_ui_view_info_mgr")
-        assert_in_code(rip_rel(code, cva, o_stage_mgrs + 0x2A, 1, 5), "fn_find_ui_view_info")
+        assert_in_code(cva + o_open_item, "fn_open_ui_from_item")
+
+        o_act_view = find_unique(
+            code, cva,
+            "4C 8B DC 66 45 89 4B 20 45 88 43 18 53 55 56 57 41 54 41 56 41 57 48 83 EC 50 41 0F B7 F9 45 0F B6 F8 48 8B EA 48 8B F1 80 79 1A 00 74 27 48 8D 51 40"
+        )
+        assert_in_code(cva + o_act_view, "fn_activate_ui_view_notify")
 
         o_is_open = find_unique(
             code, cva,
