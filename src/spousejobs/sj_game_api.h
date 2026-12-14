@@ -405,6 +405,8 @@ private:
     void restore_all_vehicle_seats_quiesced() noexcept;
     void reconcile_marital_shop_conditions(const SpouseJobsConfig& cfg);
     void restore_all_marital_conditions() noexcept;
+    void reconcile_radial_kiss_interaction(const SpouseJobsConfig& cfg, bool allow_pointer_restore);
+    void restore_radial_kiss_group_quiesced() noexcept;
     bool apply_char_vec_keys(
         uint8_t* char_info_ptr,
         size_t vec_offset,
@@ -457,6 +459,10 @@ private:
     std::vector<std::unique_ptr<uint16_t[]>> retired_interaction_buffers_;
     std::vector<PatchedConditionEntry> patched_conditions_;
     std::unordered_map<uint8_t*, size_t> patched_conditions_by_ptr_;
+    uint8_t* radial_kiss_group_ptr_ = nullptr;
+    CharInteractionVecPatch radial_kiss_group_vec_{};
+    bool radial_kiss_group_initialized_ = false;
+    bool logged_cheekkiss_conds_ = false;
     std::unordered_map<uint16_t, uint64_t> married_char_table_sig_;
 
     // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).

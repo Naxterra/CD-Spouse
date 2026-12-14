@@ -5119,8 +5119,130 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
         out_summary.restored_count,
         out_summary.total_marriageable_job_npcs);
     reconcile_marital_shop_conditions(cfg);
+    reconcile_radial_kiss_interaction(cfg, allow_pointer_restore);
     reconcile_vehicle_seats(cfg, allow_pointer_restore);
     return true;
+}
+
+void SpouseJobsBridge::restore_radial_kiss_group_quiesced() noexcept {
+    if (radial_kiss_group_initialized_ && radial_kiss_group_ptr_) {
+        if (restore_char_vec(radial_kiss_group_ptr_, 0xE8u, radial_kiss_group_vec_, true)) {
+            nax::Logger::instance().info(
+                "Quiesced world exit: restored InteractionGroup (+0xE8) radial sub-interaction array to original engine pointer.");
+        }
+    }
+}
+
+void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig& cfg, bool allow_pointer_restore) {
+    if (!syms_.g_interaction_info_mgr) {
+        return;
+    }
+    InfoMgrView ii_view{};
+    if (!seh_get_info_mgr_view(syms_.g_interaction_info_mgr, ii_view)) {
+        return;
+    }
+
+    const bool want_radial_kiss = cfg.enabled && cfg.enable_romance_interactions && cfg.enable_real_lip_kiss;
+
+    // Resolve InteractionGroup (radial spouse menu container, verified idx=14) and CheekKiss (verified idx=27).
+    uint16_t group_idx = kInvalidIndex16;
+    uint8_t* group_ptr = nullptr;
+    uint16_t kiss_idx = kInvalidIndex16;
+    uint8_t* kiss_ptr = nullptr;
+    const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
+    for (uint32_t i = 0; i < ii_limit; ++i) {
+        uint32_t ikey = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* ip = nullptr;
+        if (!seh_read_info_entry(ii_view, i, ikey, nm_obj, ip) || !ip) continue;
+        const std::string iname = read_pa_str(nm_obj);
+        if (group_idx == kInvalidIndex16 && iname == "InteractionGroup") {
+            uint16_t* sarr = nullptr;
+            uint32_t scnt = 0, scap = 0;
+            if (seh_read_char_interaction_array(ip, 0xE8u, sarr, scnt, scap) && scnt > 0) {
+                group_idx = static_cast<uint16_t>(i);
+                group_ptr = ip;
+            }
+        } else if (kiss_idx == kInvalidIndex16) {
+            std::string low = iname;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (low == "cheekkiss") {
+                kiss_idx = static_cast<uint16_t>(i);
+                kiss_ptr = ip;
+            }
+        }
+        if (group_idx != kInvalidIndex16 && kiss_idx != kInvalidIndex16) {
+            break;
+        }
+    }
+
+    if (group_ptr && !radial_kiss_group_initialized_) {
+        uint16_t* sarr = nullptr;
+        uint32_t scnt = 0, scap = 0;
+        if (seh_read_char_interaction_array(group_ptr, 0xE8u, sarr, scnt, scap)) {
+            radial_kiss_group_ptr_ = group_ptr;
+            radial_kiss_group_vec_.orig_ptr = sarr;
+            radial_kiss_group_vec_.orig_count = scnt;
+            radial_kiss_group_vec_.orig_cap = scap;
+            radial_kiss_group_initialized_ = true;
+        }
+    }
+
+    if (!want_radial_kiss) {
+        if (radial_kiss_group_initialized_ && radial_kiss_group_ptr_) {
+            restore_char_vec(radial_kiss_group_ptr_, 0xE8u, radial_kiss_group_vec_, allow_pointer_restore);
+        }
+        return;
+    }
+
+    // 1. Add CheekKiss into InteractionGroup (+0xE8) so Kiss appears directly on the married spouse radial menu.
+    if (radial_kiss_group_initialized_ && radial_kiss_group_ptr_ && kiss_idx != kInvalidIndex16) {
+        bool already = false;
+        const uint16_t desired[1] = {kiss_idx};
+        if (apply_char_vec_keys(radial_kiss_group_ptr_, 0xE8u, radial_kiss_group_vec_, desired, 1u, true, already) && !already) {
+            nax::Logger::instance().info(
+                "RadialKiss: added CheekKiss (idx=%u) into InteractionGroup (idx=%u, +0xE8) spouse radial menu.",
+                static_cast<unsigned>(kiss_idx), static_cast<unsigned>(group_idx));
+        }
+    }
+
+    // 2. Bypass ONLY CheckBuffTag condition(s) on CheekKiss (never bypassing CheckMaritalState / HasLivingTogether,
+    // so Kiss remains exclusively available on confirmed married spouses and never appears on unmarried NPCs).
+    if (kiss_ptr && kiss_idx != kInvalidIndex16) {
+        uint8_t** cond_ptrs = nullptr;
+        uint32_t cond_cnt = 0;
+        if (seh_read_interaction_info_conds(kiss_ptr, cond_ptrs, cond_cnt)) {
+            size_t bypassed = 0;
+            for (uint32_t c = 0; c < cond_cnt; ++c) {
+                uint8_t* ce = seh_read_ptr_elem(cond_ptrs, c);
+                if (!ce) continue;
+                const std::string desc = describe_condition_entry(syms_, ce);
+                if (!logged_cheekkiss_conds_) {
+                    nax::Logger::instance().info(
+                        "RadialKiss: CheekKiss (idx=%u) cond[%u] = '%s'",
+                        static_cast<unsigned>(kiss_idx), c, desc.c_str());
+                }
+                std::string low = desc;
+                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const bool is_buff_tag = (low.find("checkbufftag") != std::string::npos || low.find("bufftag") != std::string::npos);
+                const bool is_marital = (low.find("marital") != std::string::npos ||
+                                         low.find("livingtogether") != std::string::npos ||
+                                         low.find("spouse") != std::string::npos ||
+                                         low.find("wedding") != std::string::npos ||
+                                         low.find("marriage") != std::string::npos);
+                if (is_buff_tag && !is_marital) {
+                    if (record_and_bypass_condition(ce)) {
+                        ++bypassed;
+                        nax::Logger::instance().info(
+                            "RadialKiss: bypassed CheckBuffTag cond #%u (%s) on CheekKiss (idx=%u) so Kiss shows in spouse radial menu.",
+                            c, desc.c_str(), static_cast<unsigned>(kiss_idx));
+                    }
+                }
+            }
+            logged_cheekkiss_conds_ = true;
+            (void)bypassed;
+        }
+    }
 }
 
 namespace {
@@ -5564,6 +5686,7 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
         nax::Logger::instance().info("Quiesced world exit: restored %zu CharacterInfo (+0x208/+0x218) interaction tables to original engine pointers.", restored);
     }
     restore_all_marital_conditions();
+    restore_radial_kiss_group_quiesced();
     restore_all_vehicle_seats_quiesced();
 }
 
@@ -7130,6 +7253,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     "RealLipKiss: upgraded radial CheekKiss (key=%u) on spouse actor=0x%X to lip-to-lip embrace.",
                     fb.detail, fb.actor_key);
             }
+            continue;
         } else if (fb.kind == static_cast<uint8_t>(FeedbackKind::SummonSpouse)) {
             if (fb.status == 1) {
                 nax::Logger::instance().info(
@@ -7643,11 +7767,11 @@ bool SpouseJobsBridge::build_pronoun_slots_once() {
                 slot.female = std::move(female_str);
                 pronoun_slots_.push_back(std::move(slot));
             }
-            if (len <= 40u) {
+            if (len <= 40u && sv.find('\n') == std::string_view::npos && sv.find('{') == std::string_view::npos &&
+                sv.find('<') == std::string_view::npos) {
                 std::string low(sv.data(), sv.size());
                 for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (low == "kiss on the cheek" || low == "cheek kiss" || low == "kiss cheek" ||
-                    low == "kiss their cheek" || low == "kiss her cheek" || low == "kiss his cheek") {
+                if (low.find("kiss") != std::string::npos && low.find("cheek") != std::string::npos) {
                     CheekKissPromptSlot kslot{};
                     kslot.offset = start;
                     kslot.orig.assign(sv.data(), sv.size());
@@ -7660,13 +7784,19 @@ bool SpouseJobsBridge::build_pronoun_slots_once() {
     }
 
     nax::Logger::instance().info(
-        "Indexed %zu singular NPC chat prompt(s) in g_l10n_mgr heap pool (size=%u bytes) for dynamic he/she pronoun fix.",
-        pronoun_slots_.size(), sz);
+        "Indexed %zu singular NPC chat prompt(s) and %zu CheekKiss prompt(s) in g_l10n_mgr heap pool (size=%u bytes).",
+        pronoun_slots_.size(), cheek_kiss_prompt_slots_.size(), sz);
     for (size_t i = 0; i < pronoun_slots_.size() && i < 12u; ++i) {
         const auto& s = pronoun_slots_[i];
         nax::Logger::instance().info(
             "  Pronoun prompt[%zu]: '%s' -> M:'%s' / F:'%s'",
             i, s.orig.c_str(), s.male.c_str(), s.female.c_str());
+    }
+    for (size_t i = 0; i < cheek_kiss_prompt_slots_.size() && i < 8u; ++i) {
+        const auto& s = cheek_kiss_prompt_slots_[i];
+        nax::Logger::instance().info(
+            "  CheekKiss prompt[%zu]: '%s' -> '%s'",
+            i, s.orig.c_str(), s.replacement.c_str());
     }
     return !pronoun_slots_.empty();
 }
@@ -9865,11 +9995,17 @@ bool seh_resolve_actor_pose_mod_mgr(const ResolvedSpouseSymbols& syms, const voi
         if (!scene_ptr || reinterpret_cast<uintptr_t>(scene_ptr) < 0x10000u) return false;
         const auto* scene_obj = *reinterpret_cast<const uint8_t* const*>(scene_ptr + 0x08);
         if (!scene_obj || reinterpret_cast<uintptr_t>(scene_obj) < 0x10000u) return false;
-        // scene_obj is the SceneObject interface subobject at CharacterScene + 0x28 (verified at 0x31b39b8
-        // `add rcx, -0x28` and 0x321f6f8 `lea rcx, [rax + 0x28]`). CharacterPartManager sits at
-        // CharacterScene + 0xD8 (scene_obj + 0xB0), and PoseModifierManager sits at
-        // CharacterScene + scene_pose_mod_mgr_offset (0x230, i.e., scene_obj + 0x208).
-        const auto* char_scene = scene_obj - 0x28u;
+        // Verified at five engine call sites (0x31b136f, 0x31b3b4d, 0x6cf5b3, 0x7f7d27, 0x7f8afb):
+        //   scene_obj (+0xB0 = CharacterPartManager*) holds the main body SceneObject smart pointer at +0x50:
+        //   inner_scene_ptr = *(scene_obj + 0x50) -> inner_scene_obj = *(inner_scene_ptr + 0x08) ->
+        //   check inner_scene_obj[0x15] == 0 -> CharacterScene* = inner_scene_obj - 0x28 ->
+        //   PoseModifierManager* = *(CharacterScene + scene_pose_mod_mgr_offset [0x230]).
+        const auto* inner_scene_ptr = *reinterpret_cast<const uint8_t* const*>(scene_obj + 0x50);
+        if (!inner_scene_ptr || reinterpret_cast<uintptr_t>(inner_scene_ptr) < 0x10000u) return false;
+        const auto* inner_scene_obj = *reinterpret_cast<const uint8_t* const*>(inner_scene_ptr + 0x08);
+        if (!inner_scene_obj || reinterpret_cast<uintptr_t>(inner_scene_obj) < 0x10000u) return false;
+        if (inner_scene_obj[0x15] != 0u) return false;
+        const auto* char_scene = inner_scene_obj - 0x28u;
         const uintptr_t cs_vt = *reinterpret_cast<const uintptr_t*>(char_scene);
         if (!is_in_range(cs_vt, syms.module_base, syms.image_size)) return false;
         void* pm_mgr = *reinterpret_cast<void* const*>(char_scene + syms.scene_pose_mod_mgr_offset);
@@ -10753,6 +10889,23 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
     float duration_sec,
     float head_tilt_deg,
     uint64_t now_ms) noexcept {
+    // Eagerly attach PoseModifier hooks on both player and spouse if not yet attached (e.g. radial CheekKiss trigger).
+    LiveMarriedSpouseInfo live{};
+    if (seh_find_live_married_spouse(syms_, 12.0f * 12.0f, live) && live.self_player && live.spouse_actor) {
+        void* player_pm = nullptr;
+        void* spouse_pm = nullptr;
+        PoseAttachDiag diag_p{}, diag_s{};
+        const bool ok_p = seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm) &&
+                          seh_attach_actor_pose_hooks(syms_, true, player_pm, &diag_p);
+        const bool ok_s = seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm) &&
+                          seh_attach_actor_pose_hooks(syms_, false, spouse_pm, &diag_s);
+        if (!ok_p || !ok_s) {
+            nax::Logger::instance().warn(
+                "RealLipKiss: start_lip_kiss_sequence pose hook check (player=%d[pm=%p] spouse=%d[pm=%p]).",
+                ok_p ? 1 : 0, player_pm, ok_s ? 1 : 0, spouse_pm);
+        }
+    }
+
     KissRuntimeStateSnapshot snap{};
     snap.mode = mode;
     snap.spouse_actor_key = spouse_actor_key;

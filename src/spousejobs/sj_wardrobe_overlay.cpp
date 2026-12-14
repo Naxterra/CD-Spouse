@@ -1352,12 +1352,10 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
         y += h + 6.0f;
     };
 
-    // Row 1: Primary split row — Summon to Me + Kiss Spouse (lip-to-lip embrace).
+    // Row 1: Primary Summon to Me card (full width; Kiss lives in the married spouse radial menu).
     {
         const float h = 50.0f;
-        const float gap = 8.0f;
-        const float sum_w = (x1 - x0 - gap) * 0.56f;
-        const D2D1_RECT_F rc_sum = D2D1::RectF(x0, y, x0 + sum_w, y + h);
+        const D2D1_RECT_F rc_sum = D2D1::RectF(x0, y, x1, y + h);
         const bool hov_sum = is_hov();
         draw_rrect(rt, br, rc_sum, 8.0f, hov_sum ? kColCardHover : kColCardActive, hov_sum ? kColGoldBright : kColGold, hov_sum ? 1.25f : 1.0f);
         {
@@ -1365,33 +1363,15 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             br->SetColor(hov_sum ? kColGoldBright : kColGold);
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
-        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 5.0f, rc_sum.right - 84.0f, rc_sum.top + 26.0f),
+        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 5.0f, rc_sum.right - 104.0f, rc_sum.top + 26.0f),
             L"Summon to Me", kColText);
-        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 26.0f, rc_sum.right - 84.0f, rc_sum.bottom - 5.0f),
-            L"Warp spouse beside you", kColMuted);
-        const D2D1_RECT_F sum_badge = D2D1::RectF(rc_sum.right - 78.0f, rc_sum.top + 11.0f, rc_sum.right - 10.0f, rc_sum.bottom - 11.0f);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 26.0f, rc_sum.right - 104.0f, rc_sum.bottom - 5.0f),
+            L"Warp your married spouse beside you anywhere", kColMuted);
+        const D2D1_RECT_F sum_badge = D2D1::RectF(rc_sum.right - 96.0f, rc_sum.top + 11.0f, rc_sum.right - 12.0f, rc_sum.bottom - 11.0f);
         draw_rrect(rt, br, sum_badge, 12.0f, kColPanel, hov_sum ? kColGold : kColBorderDim, 1.0f);
         draw_text_d2d(rt, br, f_tiny, sum_badge, snap.has_live_spouse ? L"Nearby" : L"Summon",
             snap.has_live_spouse ? kColGreen : kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(rc_sum, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse));
-
-        const D2D1_RECT_F rc_kiss = D2D1::RectF(x0 + sum_w + gap, y, x1, y + h);
-        const bool hov_kiss = is_hov();
-        const bool kiss_ready = snap.has_live_spouse && snap.config.enabled && snap.config.enable_real_lip_kiss;
-        draw_rrect(rt, br, rc_kiss, 8.0f,
-            hov_kiss ? kColCardHover : (snap.kiss_active ? kColCrimsonBg : (kiss_ready ? kColCardActive : kColCard)),
-            hov_kiss ? kColGoldBright : (snap.kiss_active ? kColGoldBright : (kiss_ready ? kColGold : kColBorder)),
-            hov_kiss ? 1.25f : 1.0f);
-        draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_kiss.left + 14.0f, rc_kiss.top + 5.0f, rc_kiss.right - 72.0f, rc_kiss.top + 26.0f),
-            L"Kiss Spouse", kiss_ready ? kColText : kColDimText);
-        draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_kiss.left + 14.0f, rc_kiss.top + 26.0f, rc_kiss.right - 72.0f, rc_kiss.bottom - 5.0f),
-            L"Real lip-to-lip embrace", kColMuted);
-        const D2D1_RECT_F kiss_badge = D2D1::RectF(rc_kiss.right - 68.0f, rc_kiss.top + 11.0f, rc_kiss.right - 10.0f, rc_kiss.bottom - 11.0f);
-        draw_rrect(rt, br, kiss_badge, 12.0f, kColPanel, hov_kiss ? kColGold : kColBorderDim, 1.0f);
-        draw_text_d2d(rt, br, f_tiny, kiss_badge,
-            snap.kiss_active ? L"Kissing" : (kiss_ready ? L"Kiss" : L"Away"),
-            snap.kiss_active ? kColGreen : (kiss_ready ? kColGoldBright : kColDimText), DWRITE_TEXT_ALIGNMENT_CENTER);
-        push_hit(rc_kiss, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::KissSpouse));
         y += h + 6.0f;
     }
 
@@ -2113,7 +2093,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.10.1", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v1.10.2", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
