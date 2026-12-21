@@ -25320,7 +25320,8 @@ void seh_publish_and_apply_kiss_pose(
         const int32_t idx_rua = bc.find_bone(bone_hash::kRUpperArm);
         if (idx_lua >= 0 && idx_rua >= 0 && w.body_w > 1e-4f) {
             const float dy_lean = anchor.lip_contact_world.y - tel.lip_world.y;
-            const float lean_pitch = std::clamp(dy_lean * 0.25f + w.torso_lean_rad, -0.14f, 0.14f);
+            const float variant_lean = is_player ? w.player_torso_lean_off_rad : w.spouse_torso_lean_off_rad;
+            const float lean_pitch = std::clamp(dy_lean * 0.25f + w.torso_lean_rad + variant_lean, -0.42f, 0.42f);
             const Vec3 spine_target_fwd = vec_normalize(
                 vec_add(vec_scale(own_fwd, std::cos(lean_pitch)), vec_scale(world_up, std::sin(lean_pitch))),
                 own_fwd);
@@ -25360,10 +25361,12 @@ void seh_publish_and_apply_kiss_pose(
             sample_live_face_state(bc, idx_head, idx_lip_l, idx_lip_r, idx_eye_l, idx_eye_r,
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
 
+            const float extra_yaw = is_player ? w.player_yaw_rad : w.spouse_yaw_rad;
+            const float extra_pitch = is_player ? w.player_pitch_off_rad : w.spouse_pitch_off_rad;
             Vec3 target_fwd{}, target_up{};
             compute_kiss_face_basis(
                 anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up,
-                w.tilt_scale, w.head_nod_rad);
+                w.tilt_scale, w.head_nod_rad, extra_yaw, extra_pitch);
 
             // Neck takes 35% of the orientation delta first.
             const int32_t neck_parent = bc.parent_of(idx_neck);
@@ -25381,7 +25384,7 @@ void seh_publish_and_apply_kiss_pose(
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
             compute_kiss_face_basis(
                 anchor, is_player, cur_head_pos, w.sway_rad, target_fwd, target_up,
-                w.tilt_scale, w.head_nod_rad);
+                w.tilt_scale, w.head_nod_rad, extra_yaw, extra_pitch);
 
             const int32_t head_parent = bc.parent_of(idx_head);
             Mat4 head_loc{}, head_w{}, head_pw{};
@@ -25398,15 +25401,18 @@ void seh_publish_and_apply_kiss_pose(
                 cur_head_pos, cur_lip_pos, cur_face_fwd, cur_face_up, cur_face_left);
             Vec3 target_lip = is_player ? anchor.player_target_lip : anchor.spouse_target_lip;
             target_lip = vec_add(target_lip, coupled_sway_xz);
+            if (is_player && std::fabs(w.contact_side_m) > 1e-4f) {
+                target_lip = vec_add(target_lip, vec_scale(anchor_left, w.contact_side_m));
+            }
             const float half_gap = 0.5f * w.lip_gap_m;
             target_lip = is_player
                 ? vec_sub(target_lip, vec_scale(anchor.axis_p2s, half_gap))
                 : vec_add(target_lip, vec_scale(anchor.axis_p2s, half_gap));
-            target_lip.y += w.breath_m;
+            target_lip.y += w.breath_m + (is_player ? w.player_lip_y_off_m : w.spouse_lip_y_off_m);
             Vec3 residual = vec_sub(target_lip, cur_lip_pos);
             Vec3 res_xz{residual.x, 0.0f, residual.z};
             res_xz = vec_clamp_len(res_xz, 0.38f);
-            const float res_y = std::clamp(residual.y, -0.16f, 0.14f);
+            const float res_y = std::clamp(residual.y, -0.22f, 0.20f);
             const Vec3 clamped_res = vec_scale(Vec3{res_xz.x, res_y, res_xz.z}, w.kiss_w);
 
             if (bc.read_local(idx_bip01, bip01_local)) {

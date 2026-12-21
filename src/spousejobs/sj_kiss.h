@@ -244,6 +244,15 @@ struct KissPhaseWeights {
     float embrace_deepen = 0.0f; // Arm embrace depth [0..1]: lifts spouse hands onto shoulders & tightens waist/neck hold
     float caress_phase = 0.0f;   // Smooth hand-caress travel [-1..+1] along jawline/neck and shoulders
     float finger_curl = 0.0f;    // Natural inward finger curl [0..1]
+    float player_lip_y_off_m = 0.0f;        // Vertical kiss-target shift for player (e.g. +0.092m forehead, -0.042m neck, -0.075m dip)
+    float spouse_lip_y_off_m = 0.0f;        // Vertical head/lip shift for spouse (e.g. -0.075m dip)
+    float contact_side_m = 0.0f;            // Lateral shift along anchor_left for player mouth (e.g. cheek / jawline kiss)
+    float player_yaw_rad = 0.0f;            // Extra head yaw for player (rad, + = own left)
+    float spouse_yaw_rad = 0.0f;            // Extra head yaw for spouse (rad, + = own left)
+    float player_pitch_off_rad = 0.0f;      // Extra head pitch for player (rad, + = chin up)
+    float spouse_pitch_off_rad = 0.0f;      // Extra head pitch for spouse (rad, + = chin up)
+    float player_torso_lean_off_rad = 0.0f; // Extra torso lean for player (rad, + = lean forward over spouse)
+    float spouse_torso_lean_off_rad = 0.0f; // Extra torso lean for spouse (rad, - = dramatic romantic dip back)
     bool finished = false;
 };
 
@@ -341,7 +350,9 @@ void compute_kiss_face_basis(
     Vec3& out_target_fwd_world,
     Vec3& out_target_up_world,
     float tilt_scale = 1.0f,
-    float head_nod_rad = 0.0f) noexcept;
+    float head_nod_rad = 0.0f,
+    float extra_yaw_rad = 0.0f,
+    float extra_pitch_rad = 0.0f) noexcept;
 
 // Computes world-space embrace hand targets for player and spouse, adapted to the active KissVariant.
 void compute_embrace_hand_targets(

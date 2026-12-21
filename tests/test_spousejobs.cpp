@@ -2765,11 +2765,18 @@ TEST_CASE(lip_kiss_all_six_variants_produce_distinct_bounded_choreography_and_ha
         REQUIRE(nax::sj::is_finite_vec3(lh) && nax::sj::is_finite_vec3(rh));
     }
 
-    // Verify ForeheadToLips opens with forehead touch gap while PassionatePullIn presses close.
-    const auto fh = nax::sj::evaluate_kiss_phase(1.6f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::ForeheadToLips);
-    const auto pa = nax::sj::evaluate_kiss_phase(1.6f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::PassionatePullIn);
-    REQUIRE(fh.lip_gap_m > 0.015f);
+    // Verify all 6 variants produce genuinely distinct third-person silhouettes and contact points.
+    const auto fh = nax::sj::evaluate_kiss_phase(3.2f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::ForeheadToLips);
+    const auto pa = nax::sj::evaluate_kiss_phase(3.2f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::PassionatePullIn);
+    const auto ck = nax::sj::evaluate_kiss_phase(3.2f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::CheekCuppedDeep);
+    const auto pk = nax::sj::evaluate_kiss_phase(2.4f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::PlayfulDoublePeck);
+    const auto nk = nax::sj::evaluate_kiss_phase(2.4f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::JawlineCaressSway);
+    REQUIRE(fh.player_lip_y_off_m > 0.06f);
+    REQUIRE(pa.spouse_torso_lean_off_rad < -0.20f);
     REQUIRE(pa.lip_gap_m < 0.002f);
+    REQUIRE(ck.contact_side_m > 0.04f);
+    REQUIRE(pk.lip_gap_m > 0.06f);
+    REQUIRE(nk.contact_side_m < -0.04f && nk.player_lip_y_off_m < -0.02f);
 }
 
 TEST_CASE(companion_loadout_catalog_icons_unique_and_slot_matched) {
