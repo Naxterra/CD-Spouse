@@ -596,94 +596,54 @@ KissPhaseWeights evaluate_kiss_phase(
     out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.35f - 0.5f);
     out.finger_curl = std::clamp(body_env * (0.72f + 0.28f * out.embrace_deepen), 0.0f, 1.0f);
 
-    // Apply unmistakably distinct third-person choreography for the 5 additional romantic Kiss variants.
+    // Apply distinct, rock-solid lip-to-lip choreography across all real kiss variants
+    // (zero off-center forehead/cheek/neck offsets and zero broken torso dip angles).
     if (variant == KissVariant::CheekCuppedDeep) {
-        // Tender Cheek Kiss: Kliff cradles her face and kisses her left cheek while she turns slightly with a warm smile.
-        const float cheek_env = hold_env * quintic_smoothstep(0.05f, 0.22f, u) * (1.0f - quintic_smoothstep(0.82f, 0.96f, u));
-        out.contact_side_m = cheek_env * 0.060f;
-        out.player_lip_y_off_m = cheek_env * 0.018f;
-        out.player_yaw_rad = cheek_env * (-0.16f);
-        out.spouse_yaw_rad = cheek_env * (-0.26f);
-        out.spouse_pitch_off_rad = cheek_env * 0.06f;
-        out.tilt_scale = cheek_env * 0.65f;
-        out.lip_gap_m = cheek_env * 0.008f + breath_pause * 0.018f;
-        out.pelvis_pull_m = body_env * (-0.014f * cheek_env);
-        out.embrace_deepen = std::clamp(body_env * (0.35f + 0.60f * cheek_env), 0.0f, 1.0f);
-        out.breath_m = hold_env * (0.0060f * std::sin(elapsed_sec * 1.45f));
+        // Deep cheek-cupped lip-to-lip kiss: both of Kliff's hands cradle her face, slow tender rhythm.
+        out.pelvis_pull_m = body_env * (-0.022f * beat2_env - 0.032f * beat4_env + 0.004f * breath_pause);
+        out.embrace_deepen = std::clamp(body_env * (0.45f + 0.55f * quintic_smoothstep(0.05f, 0.38f, u)), 0.0f, 1.0f);
+        out.breath_m = hold_env * (0.0065f * std::sin(elapsed_sec * 1.45f)) + breath_pause * 0.011f;
         out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 0.95f);
-        out.smile_w = std::clamp(cheek_env * 0.85f + release_linger * 0.92f, 0.0f, 1.0f);
+        out.smile_w = std::clamp(breath_pause * 0.70f + release_linger * 0.88f, 0.0f, 1.0f);
     } else if (variant == KissVariant::PlayfulDoublePeck) {
-        // Playful Double Peck + Visible Pull-Back Smile + Lingering Third Kiss:
-        // Clearly pulls apart 11.5 cm between pecks so the teasing rhythm is unmistakable in third-person.
+        // Two quick teasing lip pecks with a tight 3.5 cm smile breath between them, then a deep third lip kiss.
         const float peck1 = hold_env * quintic_smoothstep(0.06f, 0.14f, u) * (1.0f - quintic_smoothstep(0.20f, 0.26f, u));
         const float peck2 = hold_env * quintic_smoothstep(0.32f, 0.39f, u) * (1.0f - quintic_smoothstep(0.45f, 0.51f, u));
         const float deep3 = hold_env * quintic_smoothstep(0.58f, 0.66f, u) * (1.0f - quintic_smoothstep(0.84f, 0.95f, u));
         const float gap12 = hold_env * quintic_smoothstep(0.21f, 0.27f, u) * (1.0f - quintic_smoothstep(0.31f, 0.37f, u));
         const float gap23 = hold_env * quintic_smoothstep(0.46f, 0.52f, u) * (1.0f - quintic_smoothstep(0.57f, 0.63f, u));
         const float p_env = std::clamp(peck1 + peck2 + deep3, 0.0f, 1.0f);
-        out.tilt_scale = 1.05f * peck1 - 1.15f * peck2 + 1.40f * deep3 + (1.0f - p_env) * 0.15f;
-        out.lip_gap_m = -0.0028f * (peck1 + peck2) - 0.0040f * deep3 + 0.055f * (gap12 + gap23);
-        out.pelvis_pull_m = body_env * (-0.018f * p_env + 0.008f * (gap12 + gap23));
-        out.smile_w = std::clamp((gap12 + gap23) * 0.95f + release_linger * 0.90f, 0.0f, 1.0f);
-        out.head_nod_rad = (peck1 + peck2) * (5.0f * kDegToRad) * std::sin(elapsed_sec * 8.0f)
-                         + deep3 * (3.2f * kDegToRad) * std::sin(kiss_phase);
-        out.lip_pulse = p_env * std::sin(elapsed_sec * 6.8f);
-        out.eye_w = std::clamp(out.eye_w * (1.0f - 0.65f * (gap12 + gap23)), 0.0f, 1.0f);
+        out.tilt_scale = 1.00f * peck1 - 1.10f * peck2 + 1.38f * deep3 + (1.0f - p_env) * 0.15f;
+        out.lip_gap_m = -0.0030f * (peck1 + peck2) - 0.0042f * deep3 + 0.035f * (gap12 + gap23);
+        out.pelvis_pull_m = body_env * (-0.022f * p_env);
+        out.smile_w = std::clamp((gap12 + gap23) * 0.85f + release_linger * 0.88f, 0.0f, 1.0f);
+        out.head_nod_rad = (peck1 + peck2) * (4.2f * kDegToRad) * std::sin(elapsed_sec * 7.5f)
+                         + deep3 * (3.0f * kDegToRad) * std::sin(kiss_phase);
+        out.lip_pulse = p_env * std::sin(elapsed_sec * 6.5f);
+        out.eye_w = std::clamp(out.eye_w * (1.0f - 0.35f * (gap12 + gap23)), 0.0f, 1.0f);
     } else if (variant == KissVariant::PassionatePullIn) {
-        // Dramatic Romantic Dip Kiss: Kliff supports her lower back and dips her torso backward (+0.34 rad)
-        // while leaning forward over her (-0.26 rad) for an unmistakable cinematic dip kiss.
-        const float dip_env = hold_env * quintic_smoothstep(0.08f, 0.28f, u) * (1.0f - quintic_smoothstep(0.76f, 0.94f, u));
+        // Intense close waist-pull lip kiss: both hands draw her hips flush, deeper tilt & faster pulse (zero broken dip).
         const float fast_phase = (elapsed_sec - kiss_in_start) * 6.4f;
-        out.spouse_torso_lean_off_rad = 0.34f * dip_env;
-        out.player_torso_lean_off_rad = -0.26f * dip_env;
-        out.player_lip_y_off_m = -0.065f * dip_env;
-        out.spouse_lip_y_off_m = -0.065f * dip_env;
-        out.player_pitch_off_rad = -0.18f * dip_env;
-        out.spouse_pitch_off_rad = 0.16f * dip_env;
-        out.tilt_scale = std::clamp(out.tilt_scale * 1.15f, -1.62f, 1.62f);
-        out.pelvis_pull_m = body_env * (-0.026f * dip_env);
-        out.embrace_deepen = std::clamp(body_env * (0.55f + 0.45f * dip_env), 0.0f, 1.0f);
+        out.tilt_scale = std::clamp(out.tilt_scale * 1.15f, -1.55f, 1.55f);
+        out.pelvis_pull_m = body_env * (-0.030f * beat2_env - 0.038f * beat4_env + 0.002f * breath_pause);
+        out.torso_lean_rad = active_kiss_env * ((2.4f + 1.0f * beat4_env) * kDegToRad);
+        out.embrace_deepen = std::clamp(body_env * (0.60f + 0.40f * quintic_smoothstep(0.04f, 0.25f, u)), 0.0f, 1.0f);
         out.lip_pulse = active_kiss_env * std::sin(fast_phase);
-        out.lip_gap_m = active_kiss_env * (-0.0036f - 0.0012f * dip_env) + breath_pause * 0.012f;
-    } else if (variant == KissVariant::ForeheadToLips) {
-        // Devoted Forehead Kiss: Kliff kisses her forehead cleanly (+9.2 cm up, zero chin-kissing!)
-        // while she tucks her chin softly with eyes closed and hands over his heart.
-        const float fh_env = hold_env * quintic_smoothstep(0.06f, 0.22f, u) * (1.0f - quintic_smoothstep(0.80f, 0.95f, u));
-        out.player_lip_y_off_m = fh_env * 0.092f;
-        out.spouse_lip_y_off_m = fh_env * (-0.015f);
-        out.player_pitch_off_rad = fh_env * (-0.14f);
-        out.spouse_pitch_off_rad = fh_env * (-0.15f);
-        out.player_torso_lean_off_rad = fh_env * (-0.08f);
-        out.lip_gap_m = fh_env * 0.012f;
-        out.head_nod_rad = fh_env * (1.5f * kDegToRad) * std::sin(elapsed_sec * 1.6f);
-        out.tilt_scale = fh_env * 0.25f;
-        out.breath_m = fh_env * (0.008f * std::sin(elapsed_sec * 1.8f));
-        out.smile_w = std::clamp(fh_env * 0.78f + release_linger * 0.88f, 0.0f, 1.0f);
-        out.pelvis_pull_m = body_env * (-0.014f * fh_env);
-        out.embrace_deepen = std::clamp(body_env * (0.45f + 0.45f * fh_env), 0.0f, 1.0f);
-    } else if (variant == KissVariant::JawlineCaressSway) {
-        // Passionate Neck & Jawline Kiss -> Deep Lip Kiss:
-        // First half kisses her neck/jawline while she turns her head aside, then glides into a deep lip kiss.
-        const float neck_env = hold_env * quintic_smoothstep(0.06f, 0.18f, u) * (1.0f - quintic_smoothstep(0.46f, 0.56f, u));
-        const float lips_env = hold_env * quintic_smoothstep(0.54f, 0.64f, u) * (1.0f - quintic_smoothstep(0.84f, 0.96f, u));
-        const float sway2 = std::sin((elapsed_sec - body_in_start) * 1.15f);
-        out.contact_side_m = neck_env * (-0.062f);
-        out.player_lip_y_off_m = neck_env * (-0.042f);
-        out.player_yaw_rad = neck_env * 0.16f;
-        out.player_pitch_off_rad = neck_env * (-0.12f);
-        out.spouse_yaw_rad = neck_env * 0.34f;
-        out.spouse_pitch_off_rad = neck_env * 0.18f;
-        out.tilt_scale = neck_env * 0.50f + lips_env * (-1.35f);
-        out.lip_gap_m = neck_env * 0.006f + lips_env * (-0.0036f);
-        out.body_sway_m = hold_env * 0.032f * sway2;
-        out.torso_sway_rad = hold_env * (4.0f * kDegToRad) * sway2;
-        out.sway_rad = active_kiss_env * (4.6f * kDegToRad) * std::sin(elapsed_sec * 1.45f + 0.2f);
-        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.85f);
-        out.embrace_deepen = std::clamp(body_env * (0.45f + 0.50f * (neck_env + lips_env)), 0.0f, 1.0f);
+        out.lip_gap_m = active_kiss_env * (-0.0042f - 0.0010f * beat4_env) + breath_pause * 0.012f;
+    } else if (variant == KissVariant::ForeheadToLips || variant == KissVariant::JawlineCaressSway) {
+        // Remapped to slow swaying lip-to-lip kiss (no forehead/cheek/neck miss).
+        const float sway2 = std::sin((elapsed_sec - body_in_start) * 1.10f);
+        out.pelvis_pull_m = body_env * (-0.024f * beat2_env - 0.030f * beat4_env);
+        out.body_sway_m = hold_env * 0.028f * sway2;
+        out.torso_sway_rad = hold_env * (3.5f * kDegToRad) * sway2;
+        out.sway_rad = active_kiss_env * (4.4f * kDegToRad) * std::sin(elapsed_sec * 1.40f + 0.2f);
+        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.65f);
+        out.embrace_deepen = std::clamp(body_env * (0.50f + 0.45f * (0.5f + 0.5f * sway2)), 0.0f, 1.0f);
+        out.lip_gap_m = active_kiss_env * (-0.0038f) + breath_pause * 0.014f;
     } else if (variant == KissVariant::SensualEmbrace) {
-        // Deeply intimate, slow sensual married-couple kiss:
-        // Tight hip-to-hip pull-in, slight passionate arch into his hold, two slow opposite-tilt lip waves
-        // with a breath-close pause (1.4 cm) between them, and slow nape/hip caress motion.
+        // Deeply intimate, slow sensual married-couple lip-to-lip kiss:
+        // Tight hip-to-hip pull-in, two slow opposite-tilt lip waves with a brief 1.4 cm breath pause,
+        // Kliff's hands on her hip and behind her nape, her hands behind his neck and on his cheek.
         const float wave1 = hold_env * quintic_smoothstep(0.04f, 0.14f, u) * (1.0f - quintic_smoothstep(0.32f, 0.39f, u));
         const float catch_b = hold_env * quintic_smoothstep(0.34f, 0.40f, u) * (1.0f - quintic_smoothstep(0.43f, 0.49f, u));
         const float wave2 = hold_env * quintic_smoothstep(0.44f, 0.54f, u) * (1.0f - quintic_smoothstep(0.86f, 0.97f, u));
@@ -692,24 +652,20 @@ KissPhaseWeights evaluate_kiss_phase(
         const float slow_pulse_pos = 0.5f + 0.5f * slow_pulse;
         const float sens_sway = std::sin((elapsed_sec - body_in_start) * 0.95f);
 
-        out.pelvis_pull_m = body_env * (-0.042f * wave1 - 0.048f * wave2 - 0.032f * catch_b);
-        out.player_torso_lean_off_rad = -0.11f * active_s;
-        out.spouse_torso_lean_off_rad = 0.10f * active_s;
-        out.player_pitch_off_rad = -0.05f * active_s;
-        out.spouse_pitch_off_rad = 0.09f * active_s;
-        out.tilt_scale = 1.45f * wave1 - 1.55f * wave2 + 0.15f * catch_b;
-        out.lip_gap_m = active_s * (-0.0046f - 0.0008f * wave2 + 0.0018f * (1.0f - slow_pulse_pos))
+        out.pelvis_pull_m = body_env * (-0.036f * wave1 - 0.042f * wave2 - 0.026f * catch_b);
+        out.tilt_scale = 1.40f * wave1 - 1.50f * wave2 + 0.15f * catch_b;
+        out.lip_gap_m = active_s * (-0.0046f - 0.0008f * wave2 + 0.0016f * (1.0f - slow_pulse_pos))
                       + catch_b * 0.014f;
         out.lip_pulse = active_s * slow_pulse;
-        out.jaw_open = std::clamp(active_s * (0.28f + 0.50f * slow_pulse_pos) + catch_b * 0.30f, 0.0f, 0.85f);
-        out.breath_m = hold_env * (0.0085f * std::sin(elapsed_sec * 1.45f)) + catch_b * 0.014f;
-        out.body_sway_m = hold_env * 0.030f * sens_sway;
-        out.torso_sway_rad = hold_env * (4.2f * kDegToRad) * sens_sway;
-        out.sway_rad = active_s * (5.2f * kDegToRad) * std::sin(elapsed_sec * 1.25f);
-        out.head_nod_rad = active_s * (3.8f * kDegToRad) * slow_pulse + catch_b * (2.0f * kDegToRad);
-        out.smile_w = std::clamp(catch_b * 0.55f + release_linger * 0.85f, 0.0f, 1.0f);
+        out.jaw_open = std::clamp(active_s * (0.28f + 0.48f * slow_pulse_pos) + catch_b * 0.28f, 0.0f, 0.82f);
+        out.breath_m = hold_env * (0.0080f * std::sin(elapsed_sec * 1.45f)) + catch_b * 0.012f;
+        out.body_sway_m = hold_env * 0.026f * sens_sway;
+        out.torso_sway_rad = hold_env * (3.6f * kDegToRad) * sens_sway;
+        out.sway_rad = active_s * (4.8f * kDegToRad) * std::sin(elapsed_sec * 1.25f);
+        out.head_nod_rad = active_s * (3.4f * kDegToRad) * slow_pulse + catch_b * (1.8f * kDegToRad);
+        out.smile_w = std::clamp(catch_b * 0.50f + release_linger * 0.85f, 0.0f, 1.0f);
         out.eye_w = std::clamp(out.eye_w * (1.0f - 0.08f * catch_b), 0.0f, 1.0f);
-        out.embrace_deepen = std::clamp(body_env * (0.60f + 0.40f * quintic_smoothstep(0.05f, 0.45f, u)), 0.0f, 1.0f);
+        out.embrace_deepen = std::clamp(body_env * (0.65f + 0.35f * quintic_smoothstep(0.05f, 0.45f, u)), 0.0f, 1.0f);
         out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.05f);
         out.finger_curl = std::clamp(body_env * (0.82f + 0.18f * out.embrace_deepen), 0.0f, 1.0f);
     }

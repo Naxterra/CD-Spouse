@@ -26074,13 +26074,21 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         }
     }
 
-    static std::atomic<uint32_t> s_next_kiss_variant{static_cast<uint32_t>(KissVariant::SensualEmbrace)};
-    const uint32_t var_idx = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed)
-        % static_cast<uint32_t>(KissVariant::Count);
+    // Rotate strictly across real lip-to-lip kiss choreographies (never forehead or cheek kiss).
+    static constexpr KissVariant kRealLipKissOrder[4] = {
+        KissVariant::SensualEmbrace,
+        KissVariant::PassionatePullIn,
+        KissVariant::ClassicEmbrace,
+        KissVariant::PlayfulDoublePeck,
+    };
+    static std::atomic<uint32_t> s_next_kiss_variant{0u};
+    const uint32_t var_slot = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed) % 4u;
+    const KissVariant chosen_variant = kRealLipKissOrder[var_slot];
+    const uint32_t var_idx = static_cast<uint32_t>(chosen_variant);
 
     KissRuntimeStateSnapshot snap{};
     snap.mode = mode;
-    snap.variant = static_cast<KissVariant>(var_idx);
+    snap.variant = chosen_variant;
     snap.spouse_actor_key = spouse_actor_key;
     nax::Logger::instance().info(
         "RealLipKiss: starting variant %u/6 (%s) mode=%u dur=%.1fs.",
