@@ -24836,8 +24836,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0020f * lr;
-                            m.m[3][1] += 0.0026f * mo;
+                            m.m[3][0] += 0.0006f * lr;
+                            m.m[3][1] += 0.0009f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24845,8 +24845,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0016f * lr;
-                            m.m[3][1] += 0.0020f * mo;
+                            m.m[3][0] += 0.0005f * lr;
+                            m.m[3][1] += 0.0007f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24854,8 +24854,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0018f * lr - 0.0012f * mo;
-                            m.m[3][1] -= 0.0092f * mo;
+                            m.m[3][0] += 0.0005f * lr - 0.0004f * mo;
+                            m.m[3][1] -= 0.0038f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24863,8 +24863,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0014f * lr - 0.0010f * mo;
-                            m.m[3][1] -= 0.0080f * mo;
+                            m.m[3][0] += 0.0004f * lr - 0.0003f * mo;
+                            m.m[3][1] -= 0.0032f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24872,8 +24872,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] -= 0.0024f * mo;
-                            m.m[3][1] -= 0.0115f * mo;
+                            m.m[3][0] -= 0.0008f * mo;
+                            m.m[3][1] -= 0.0030f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24881,8 +24881,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0014f * speech_w;
-                            m.m[3][2] += -0.0022f * lr + 0.0012f * mo;
+                            m.m[3][1] += 0.0004f * speech_w;
+                            m.m[3][2] += -0.0005f * lr + 0.0004f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24890,8 +24890,8 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0014f * speech_w;
-                            m.m[3][2] += 0.0022f * lr - 0.0012f * mo;
+                            m.m[3][1] += 0.0004f * speech_w;
+                            m.m[3][2] += 0.0005f * lr - 0.0004f * mo;
                             bc.write_local(b, m);
                         }
                     }
@@ -24905,11 +24905,11 @@ void seh_publish_and_apply_kiss_pose(
             if (read_expression_snapshot(expr_snap) && expr_snap.active) {
                 const SpouseExpressionPose& ep = expr_snap.pose;
 
-                // 1. Eyebrows (raise, furrow, or worried inner-lift/outer-drop).
-                const float inner_brow_y = (ep.brow_raise * 0.0038f) + (ep.brow_worry * 0.0036f);
-                const float inner_brow_in = (ep.brow_raise < 0.0f ? (-ep.brow_raise * 0.0022f) : 0.0f) + (ep.brow_worry * 0.0016f);
-                const float mid_brow_y = (ep.brow_raise * 0.0040f) + (ep.brow_worry * 0.0008f);
-                const float outer_brow_y = (ep.brow_raise * 0.0030f) - (ep.brow_worry * 0.0022f);
+                // 1. Eyebrows (subtle natural lift/furrow; keep outer >= inner on positive raise to avoid crying-brow pinch).
+                const float inner_brow_y = (ep.brow_raise * 0.0012f) + (ep.brow_worry * 0.0014f);
+                const float inner_brow_in = (ep.brow_raise < 0.0f ? (-ep.brow_raise * 0.0009f) : 0.0f) + (ep.brow_worry * 0.0007f);
+                const float mid_brow_y = (ep.brow_raise * 0.0015f) + (ep.brow_worry * 0.0004f);
+                const float outer_brow_y = (ep.brow_raise * 0.0016f) - (ep.brow_worry * 0.0008f);
                 if (std::fabs(inner_brow_y) > 1e-4f || std::fabs(inner_brow_in) > 1e-4f) {
                     const int32_t b_il = bc.find_bone(bone_hash::kBrowInner[0]);
                     const int32_t b_ir = bc.find_bone(bone_hash::kBrowInner[1]);
@@ -24951,13 +24951,13 @@ void seh_publish_and_apply_kiss_pose(
                     }
                 }
 
-                // 2. Eyelids and upper cheeks (Duchenne smile lift, combat squint, or affectionate soft gaze).
+                // 2. Eyelids and upper cheeks (subtle Duchenne smile lift, combat squint, or affectionate soft gaze).
                 if (ep.eye_squint > 0.01f) {
                     for (uint32_t h : bone_hash::kLowerEyelid) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0020f * ep.eye_squint;
+                            m.m[3][1] += 0.0007f * ep.eye_squint;
                             bc.write_local(b, m);
                         }
                     }
@@ -24965,7 +24965,7 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0026f * ep.eye_squint;
+                            m.m[3][1] += 0.0009f * ep.eye_squint;
                             bc.write_local(b, m);
                         }
                     }
@@ -24975,16 +24975,16 @@ void seh_publish_and_apply_kiss_pose(
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] -= 0.0016f * ep.eye_soft;
+                            m.m[3][1] -= 0.0006f * ep.eye_soft;
                             bc.write_local(b, m);
                         }
                     }
                 }
 
-                // 3. Lip corners (smile or subtle grumpy/worried drop; skip if audio lip-sync is currently speaking).
+                // 3. Lip corners (subtle natural smile or mild frown; skip if audio lip-sync is currently speaking).
                 if (!speech_lip_sync_active && std::fabs(ep.smile) > 0.01f) {
-                    const float dy = (ep.smile > 0.0f) ? (0.0040f * ep.smile) : (0.0028f * ep.smile);
-                    const float dz = (ep.smile > 0.0f) ? (0.0020f * ep.smile) : (0.0008f * ep.smile);
+                    const float dy = (ep.smile > 0.0f) ? (0.0014f * ep.smile) : (0.0010f * ep.smile);
+                    const float dz = (ep.smile > 0.0f) ? (0.0007f * ep.smile) : (0.0003f * ep.smile);
                     for (uint32_t h : bone_hash::kLipCornerL) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
