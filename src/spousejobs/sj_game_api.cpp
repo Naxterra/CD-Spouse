@@ -24821,7 +24821,7 @@ void seh_publish_and_apply_kiss_pose(
         const bool kiss_inactive_or_releasing =
             (kiss_state.mode == KissSequenceMode::None || w.finished || w.kiss_w < 0.25f);
         bool speech_lip_sync_active = false;
-        if (!is_player && bc.lod_level == 0 && kiss_inactive_or_releasing) {
+        if (!is_player && bc.lod_level <= 1 && kiss_inactive_or_releasing) {
             float mouth_open = 0.0f;
             float lip_round = 0.0f;
             if (spouse_voice_player().sample_lip_sync(GetTickCount64(), mouth_open, lip_round)) {
@@ -24832,66 +24832,82 @@ void seh_publish_and_apply_kiss_pose(
                 const float mo = mouth_open * speech_w;
                 const float lr = lip_round * speech_w;
                 if (mo > 0.005f) {
+                    uint32_t lip_bones_written = 0u;
                     for (uint32_t h : bone_hash::kUpperLipCenter) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0008f * lr;
-                            m.m[3][1] += 0.0018f * mo;
+                            m.m[3][0] += 0.0014f * lr;
+                            m.m[3][1] += 0.0024f * mo;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kUpperInnerLip) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0006f * lr;
-                            m.m[3][1] += 0.0014f * mo;
+                            m.m[3][0] += 0.0010f * lr;
+                            m.m[3][1] += 0.0018f * mo;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kLowerLipCenter) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0008f * lr - 0.0006f * mo;
-                            m.m[3][1] -= 0.0068f * mo;
+                            m.m[3][0] += 0.0012f * lr - 0.0010f * mo;
+                            m.m[3][1] -= 0.0092f * mo;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kLowerInnerLip) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] += 0.0006f * lr - 0.0005f * mo;
-                            m.m[3][1] -= 0.0058f * mo;
+                            m.m[3][0] += 0.0010f * lr - 0.0008f * mo;
+                            m.m[3][1] -= 0.0080f * mo;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kLowerChinCenter) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][0] -= 0.0014f * mo;
-                            m.m[3][1] -= 0.0068f * mo;
+                            m.m[3][0] -= 0.0020f * mo;
+                            m.m[3][1] -= 0.0105f * mo;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kLipCornerL) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0006f * speech_w;
+                            m.m[3][1] += 0.0008f * speech_w;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
                     }
                     for (uint32_t h : bone_hash::kLipCornerR) {
                         const int32_t b = bc.find_bone(h);
                         Mat4 m{};
                         if (b >= 0 && bc.read_local(b, m)) {
-                            m.m[3][1] += 0.0006f * speech_w;
+                            m.m[3][1] += 0.0008f * speech_w;
                             bc.write_local(b, m);
+                            ++lip_bones_written;
                         }
+                    }
+                    static std::atomic<bool> s_logged_lipsync_diag{false};
+                    if (!s_logged_lipsync_diag.exchange(true, std::memory_order_relaxed)) {
+                        nax::Logger::instance().info(
+                            "LipSyncDiag: active lod=%d mo=%.3f written=%u bones.",
+                            static_cast<int>(bc.lod_level),
+                            static_cast<double>(mo),
+                            lip_bones_written);
                     }
                 }
             }
