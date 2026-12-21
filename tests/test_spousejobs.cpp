@@ -2771,12 +2771,14 @@ TEST_CASE(lip_kiss_all_six_variants_produce_distinct_bounded_choreography_and_ha
     const auto ck = nax::sj::evaluate_kiss_phase(3.2f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::CheekCuppedDeep);
     const auto pk = nax::sj::evaluate_kiss_phase(2.4f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::PlayfulDoublePeck);
     const auto nk = nax::sj::evaluate_kiss_phase(2.4f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::JawlineCaressSway);
+    const auto se = nax::sj::evaluate_kiss_phase(4.8f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::SensualEmbrace);
     REQUIRE(fh.player_lip_y_off_m > 0.06f);
     REQUIRE(pa.spouse_torso_lean_off_rad < -0.20f);
     REQUIRE(pa.lip_gap_m < 0.002f);
     REQUIRE(ck.contact_side_m > 0.04f);
     REQUIRE(pk.lip_gap_m > 0.06f);
     REQUIRE(nk.contact_side_m < -0.04f && nk.player_lip_y_off_m < -0.02f);
+    REQUIRE(se.pelvis_pull_m < -0.035f && se.tilt_scale < -1.2f && se.lip_gap_m < 0.0f);
 }
 
 TEST_CASE(companion_loadout_catalog_icons_unique_and_slot_matched) {

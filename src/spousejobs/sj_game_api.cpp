@@ -25280,7 +25280,7 @@ void seh_publish_and_apply_kiss_pose(
         const Vec3 coupled_sway_xz = vec_scale(anchor_left, w.body_sway_m);
 
         // 1. Smooth horizontal embrace glide + dynamic intimacy pull + coupled body sway on Bip01 root bone.
-        const float desired_pelvis_half_sep = std::clamp(0.232f + w.pelvis_pull_m, 0.195f, 0.255f);
+        const float desired_pelvis_half_sep = std::clamp(0.232f + w.pelvis_pull_m, 0.175f, 0.255f);
         Mat4 bip01_local{};
         if (bc.read_local(idx_bip01, bip01_local) && w.body_w > 1e-4f) {
             const Vec3 swayed_mid_xz = vec_add(anchor.mid_xz, coupled_sway_xz);
@@ -26074,7 +26074,7 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         }
     }
 
-    static std::atomic<uint32_t> s_next_kiss_variant{0u};
+    static std::atomic<uint32_t> s_next_kiss_variant{static_cast<uint32_t>(KissVariant::SensualEmbrace)};
     const uint32_t var_idx = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed)
         % static_cast<uint32_t>(KissVariant::Count);
 

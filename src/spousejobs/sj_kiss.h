@@ -217,9 +217,10 @@ enum class KissVariant : uint8_t {
     CheekCuppedDeep = 1,   // Both of her hands cup Kliff's cheeks/jawline with slow deep pull-in and warm linger
     PlayfulDoublePeck = 2, // Two teasing alternating-tilt pecks with a warm smile, then a deeper third lingering kiss
     PassionatePullIn = 3,  // Bold fast pull-in with her hand behind Kliff's nape, stronger tilt, and intense pulse
-    ForeheadToLips = 4,    // Intimate forehead-to-forehead shared breath first, then gliding down into a devoted kiss
-    JawlineCaressSway = 5, // Hypnotic slow lateral embrace sway with sweeping jawline/collar caress and gentle double tilt
-    Count = 6,
+    ForeheadToLips = 4,    // Devoted forehead kiss: Kliff kisses her forehead cleanly while she tucks softly into his chest
+    JawlineCaressSway = 5, // Passionate neck & jawline kiss gliding into a deep lip kiss
+    SensualEmbrace = 6,    // Slow, deeply intimate married-couple kiss: tight hip/nape embrace, opposite-tilt waves & lingering breath
+    Count = 7,
 };
 
 const char* kiss_variant_name(KissVariant variant) noexcept;

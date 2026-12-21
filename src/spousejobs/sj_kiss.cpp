@@ -457,6 +457,7 @@ const char* kiss_variant_name(KissVariant variant) noexcept {
     case KissVariant::PassionatePullIn:  return "PassionatePullIn";
     case KissVariant::ForeheadToLips:    return "ForeheadToLips";
     case KissVariant::JawlineCaressSway: return "JawlineCaressSway";
+    case KissVariant::SensualEmbrace:    return "SensualEmbrace";
     default:                             return "ClassicEmbrace";
     }
 }
@@ -679,6 +680,38 @@ KissPhaseWeights evaluate_kiss_phase(
         out.sway_rad = active_kiss_env * (4.6f * kDegToRad) * std::sin(elapsed_sec * 1.45f + 0.2f);
         out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.85f);
         out.embrace_deepen = std::clamp(body_env * (0.45f + 0.50f * (neck_env + lips_env)), 0.0f, 1.0f);
+    } else if (variant == KissVariant::SensualEmbrace) {
+        // Deeply intimate, slow sensual married-couple kiss:
+        // Tight hip-to-hip pull-in, slight passionate arch into his hold, two slow opposite-tilt lip waves
+        // with a breath-close pause (1.4 cm) between them, and slow nape/hip caress motion.
+        const float wave1 = hold_env * quintic_smoothstep(0.04f, 0.14f, u) * (1.0f - quintic_smoothstep(0.32f, 0.39f, u));
+        const float catch_b = hold_env * quintic_smoothstep(0.34f, 0.40f, u) * (1.0f - quintic_smoothstep(0.43f, 0.49f, u));
+        const float wave2 = hold_env * quintic_smoothstep(0.44f, 0.54f, u) * (1.0f - quintic_smoothstep(0.86f, 0.97f, u));
+        const float active_s = std::clamp(wave1 + wave2, 0.0f, 1.0f);
+        const float slow_pulse = std::sin((elapsed_sec - kiss_in_start) * 3.15f);
+        const float slow_pulse_pos = 0.5f + 0.5f * slow_pulse;
+        const float sens_sway = std::sin((elapsed_sec - body_in_start) * 0.95f);
+
+        out.pelvis_pull_m = body_env * (-0.042f * wave1 - 0.048f * wave2 - 0.032f * catch_b);
+        out.player_torso_lean_off_rad = 0.11f * active_s;
+        out.spouse_torso_lean_off_rad = -0.10f * active_s;
+        out.player_pitch_off_rad = -0.05f * active_s;
+        out.spouse_pitch_off_rad = 0.09f * active_s;
+        out.tilt_scale = 1.45f * wave1 - 1.55f * wave2 + 0.15f * catch_b;
+        out.lip_gap_m = active_s * (-0.0046f - 0.0008f * wave2 + 0.0018f * (1.0f - slow_pulse_pos))
+                      + catch_b * 0.014f;
+        out.lip_pulse = active_s * slow_pulse;
+        out.jaw_open = std::clamp(active_s * (0.28f + 0.50f * slow_pulse_pos) + catch_b * 0.30f, 0.0f, 0.85f);
+        out.breath_m = hold_env * (0.0085f * std::sin(elapsed_sec * 1.45f)) + catch_b * 0.014f;
+        out.body_sway_m = hold_env * 0.030f * sens_sway;
+        out.torso_sway_rad = hold_env * (4.2f * kDegToRad) * sens_sway;
+        out.sway_rad = active_s * (5.2f * kDegToRad) * std::sin(elapsed_sec * 1.25f);
+        out.head_nod_rad = active_s * (3.8f * kDegToRad) * slow_pulse + catch_b * (2.0f * kDegToRad);
+        out.smile_w = std::clamp(catch_b * 0.55f + release_linger * 0.85f, 0.0f, 1.0f);
+        out.eye_w = std::clamp(out.eye_w * (1.0f - 0.08f * catch_b), 0.0f, 1.0f);
+        out.embrace_deepen = std::clamp(body_env * (0.60f + 0.40f * quintic_smoothstep(0.05f, 0.45f, u)), 0.0f, 1.0f);
+        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.05f);
+        out.finger_curl = std::clamp(body_env * (0.82f + 0.18f * out.embrace_deepen), 0.0f, 1.0f);
     }
 
     if (cancel_elapsed_sec >= 0.0f) {
@@ -841,7 +874,20 @@ void compute_embrace_hand_targets(
     const float caress = std::clamp(caress_phase, -1.0f, 1.0f);
 
     if (is_player) {
-        if (variant == KissVariant::PassionatePullIn) {
+        if (variant == KissVariant::SensualEmbrace) {
+            // Intimate sensual hold: Kliff's left hand rests low on her hip/small of back pulling her flush,
+            // while his right hand slides behind her nape/neck guiding her face into his kiss.
+            const Vec3 l_hip = vec_add(partner.pelvis_world,
+                vec_add(vec_scale(own_left, 0.095f - 0.015f * deep),
+                    vec_add(vec_scale(own_fwd, 0.032f + 0.025f * deep), Vec3{0.0f, 0.065f + 0.020f * caress, 0.0f})));
+            const Vec3 r_nape = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, -0.055f),
+                    vec_add(vec_scale(own_fwd, 0.075f + 0.015f * deep), Vec3{0.0f, -0.068f + 0.018f * caress, 0.0f})));
+            out_left_hand_world = l_hip;
+            out_right_hand_world = r_nape;
+            out_left_elbow_pole_world = vec_add(l_hip, vec_add(vec_scale(own_left, 0.34f), vec_add(vec_scale(own_fwd, -0.26f), Vec3{0.0f, -0.32f, 0.0f})));
+            out_right_elbow_pole_world = vec_add(r_nape, vec_add(vec_scale(own_left, -0.30f), vec_add(vec_scale(own_fwd, -0.32f), Vec3{0.0f, -0.48f, 0.0f})));
+        } else if (variant == KissVariant::PassionatePullIn) {
             // Both of Kliff's hands draw her waist/lower back tightly against his chest.
             const Vec3 l_waist = vec_add(partner.pelvis_world,
                 vec_add(vec_scale(own_left, 0.115f - 0.018f * deep),
@@ -895,7 +941,15 @@ void compute_embrace_hand_targets(
     } else {
         // Spouse embrace hand placement tailored to each KissVariant.
         const Vec3 chest_base = partner.chest_world;
-        if (variant == KissVariant::CheekCuppedDeep) {
+        if (variant == KissVariant::SensualEmbrace) {
+            // Wife's left hand wraps behind Kliff's nape pulling him close; right hand caresses his cheek/jawline.
+            out_left_hand_world = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, 0.048f),
+                    vec_add(vec_scale(own_fwd, 0.090f + 0.020f * deep), Vec3{0.0f, -0.065f + 0.015f * caress, 0.0f})));
+            out_right_hand_world = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, -0.098f + 0.008f * deep),
+                    vec_add(vec_scale(own_fwd, 0.032f + 0.012f * caress), Vec3{0.0f, -0.088f + 0.016f * caress, 0.0f})));
+        } else if (variant == KissVariant::CheekCuppedDeep) {
             // Both of her hands gently cup Kliff's cheeks/jawline.
             out_left_hand_world = vec_add(partner.head_world,
                 vec_add(vec_scale(own_left, 0.105f - 0.006f * deep),
