@@ -622,22 +622,22 @@ KissPhaseWeights evaluate_kiss_phase(
         const float gap23 = hold_env * quintic_smoothstep(0.46f, 0.52f, u) * (1.0f - quintic_smoothstep(0.57f, 0.63f, u));
         const float p_env = std::clamp(peck1 + peck2 + deep3, 0.0f, 1.0f);
         out.tilt_scale = 1.05f * peck1 - 1.15f * peck2 + 1.40f * deep3 + (1.0f - p_env) * 0.15f;
-        out.lip_gap_m = -0.0028f * (peck1 + peck2) - 0.0040f * deep3 + 0.115f * (gap12 + gap23);
-        out.pelvis_pull_m = body_env * (-0.018f * p_env + 0.022f * (gap12 + gap23));
+        out.lip_gap_m = -0.0028f * (peck1 + peck2) - 0.0040f * deep3 + 0.055f * (gap12 + gap23);
+        out.pelvis_pull_m = body_env * (-0.018f * p_env + 0.008f * (gap12 + gap23));
         out.smile_w = std::clamp((gap12 + gap23) * 0.95f + release_linger * 0.90f, 0.0f, 1.0f);
         out.head_nod_rad = (peck1 + peck2) * (5.0f * kDegToRad) * std::sin(elapsed_sec * 8.0f)
                          + deep3 * (3.2f * kDegToRad) * std::sin(kiss_phase);
         out.lip_pulse = p_env * std::sin(elapsed_sec * 6.8f);
         out.eye_w = std::clamp(out.eye_w * (1.0f - 0.65f * (gap12 + gap23)), 0.0f, 1.0f);
     } else if (variant == KissVariant::PassionatePullIn) {
-        // Dramatic Romantic Dip Kiss: Kliff supports her lower back and dips her torso backward ~20 deg
-        // while leaning forward over her for an unmistakable cinematic dip kiss.
+        // Dramatic Romantic Dip Kiss: Kliff supports her lower back and dips her torso backward (+0.34 rad)
+        // while leaning forward over her (-0.26 rad) for an unmistakable cinematic dip kiss.
         const float dip_env = hold_env * quintic_smoothstep(0.08f, 0.28f, u) * (1.0f - quintic_smoothstep(0.76f, 0.94f, u));
         const float fast_phase = (elapsed_sec - kiss_in_start) * 6.4f;
-        out.spouse_torso_lean_off_rad = -0.35f * dip_env;
-        out.player_torso_lean_off_rad = 0.28f * dip_env;
-        out.player_lip_y_off_m = -0.075f * dip_env;
-        out.spouse_lip_y_off_m = -0.075f * dip_env;
+        out.spouse_torso_lean_off_rad = 0.34f * dip_env;
+        out.player_torso_lean_off_rad = -0.26f * dip_env;
+        out.player_lip_y_off_m = -0.065f * dip_env;
+        out.spouse_lip_y_off_m = -0.065f * dip_env;
         out.player_pitch_off_rad = -0.18f * dip_env;
         out.spouse_pitch_off_rad = 0.16f * dip_env;
         out.tilt_scale = std::clamp(out.tilt_scale * 1.15f, -1.62f, 1.62f);
@@ -653,7 +653,7 @@ KissPhaseWeights evaluate_kiss_phase(
         out.spouse_lip_y_off_m = fh_env * (-0.015f);
         out.player_pitch_off_rad = fh_env * (-0.14f);
         out.spouse_pitch_off_rad = fh_env * (-0.15f);
-        out.player_torso_lean_off_rad = fh_env * 0.08f;
+        out.player_torso_lean_off_rad = fh_env * (-0.08f);
         out.lip_gap_m = fh_env * 0.012f;
         out.head_nod_rad = fh_env * (1.5f * kDegToRad) * std::sin(elapsed_sec * 1.6f);
         out.tilt_scale = fh_env * 0.25f;
@@ -693,8 +693,8 @@ KissPhaseWeights evaluate_kiss_phase(
         const float sens_sway = std::sin((elapsed_sec - body_in_start) * 0.95f);
 
         out.pelvis_pull_m = body_env * (-0.042f * wave1 - 0.048f * wave2 - 0.032f * catch_b);
-        out.player_torso_lean_off_rad = 0.11f * active_s;
-        out.spouse_torso_lean_off_rad = -0.10f * active_s;
+        out.player_torso_lean_off_rad = -0.11f * active_s;
+        out.spouse_torso_lean_off_rad = 0.10f * active_s;
         out.player_pitch_off_rad = -0.05f * active_s;
         out.spouse_pitch_off_rad = 0.09f * active_s;
         out.tilt_scale = 1.45f * wave1 - 1.55f * wave2 + 0.15f * catch_b;
