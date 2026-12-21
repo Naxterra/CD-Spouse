@@ -908,6 +908,62 @@ void SpouseWardrobeOverlay::handle_keydown(unsigned int vk) {
     }
     std::string& q = (cur_tab == HubTab::Gear) ? gear_search_query_ : search_query_;
     int& sc = (cur_tab == HubTab::Gear) ? gear_scroll_offset_ : scroll_offset_;
+    const bool ctrl_held = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (ctrl_held && vk == 'V') {
+        HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+        if (OpenClipboard(h)) {
+            HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+            if (hdata) {
+                const wchar_t* wtxt = static_cast<const wchar_t*>(GlobalLock(hdata));
+                if (wtxt) {
+                    bool changed = false;
+                    for (const wchar_t* p = wtxt; *p != L'\0' && q.size() < 40u; ++p) {
+                        if (*p >= 0x20 && *p <= 0x7E) {
+                            q.push_back(static_cast<char>(*p));
+                            changed = true;
+                        }
+                    }
+                    GlobalUnlock(hdata);
+                    if (changed) {
+                        sc = 0;
+                        handle_paint();
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        return;
+    }
+    if (ctrl_held && (vk == 'C' || vk == 'X')) {
+        if (!q.empty()) {
+            HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+            if (OpenClipboard(h)) {
+                EmptyClipboard();
+                const std::wstring wq = utf8_to_wide(q);
+                const size_t bytes = (wq.size() + 1u) * sizeof(wchar_t);
+                HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (hmem) {
+                    void* dst = GlobalLock(hmem);
+                    if (dst) {
+                        std::memcpy(dst, wq.c_str(), bytes);
+                        GlobalUnlock(hmem);
+                        if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+                            GlobalFree(hmem);
+                        }
+                    } else {
+                        GlobalFree(hmem);
+                    }
+                }
+                CloseClipboard();
+            }
+            if (vk == 'X') {
+                q.clear();
+                sc = 0;
+                handle_paint();
+            }
+        }
+        return;
+    }
     if (vk == VK_BACK) {
         if (!q.empty()) {
             q.pop_back();
