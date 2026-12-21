@@ -412,6 +412,11 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         g_last_cutscene_poll_ms = now_ms;
         g_bridge.update_cutscene_suppression(now_ms);
     }
+    if (g_bridge.is_logout_ui_mode()) {
+        g_bridge.clear_banter_overlay();
+        g_bridge.hide_wardrobe_overlay();
+        return;
+    }
     if (menu_pressed) {
         g_bridge.toggle_hub_overlay(g_cfg);
         if (g_cfg.audio_feedback) {
@@ -496,6 +501,10 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
         if (nax::sj::save_config_file(g_ini_path, g_cfg)) {
             get_file_mtime(g_ini_path, g_ini_mtime);
         }
+        nax::sj::ReconcileSummary summary{};
+        if (g_bridge.reconcile_character_tables(g_cfg, false, summary)) {
+            g_bridge.sync_romance_settings(g_cfg);
+        }
         nax::Logger::instance().info("ToggleSpouseCombatMode: switched to %s.",
             g_cfg.spouse_combat_mode == nax::sj::SpouseCombatMode::Passive ? "Passive (Stay Out of Fights)" : "Fight (Fight Together)");
         g_bridge.request_sync_spouse_combat(g_cfg, now_ms);
@@ -548,6 +557,7 @@ void __fastcall nax_sj_simulation_tick_hook(void* self, uint8_t active) {
     if (!g_bridge.is_cutscene_suppressed_now()) {
         g_bridge.update_lip_kiss(g_cfg, now_ms);
     }
+    g_bridge.update_witch_spell_vfx_tick(g_cfg, now_ms);
     static uint64_t g_last_pronoun_ms = 0;
     if (g_last_pronoun_ms == 0 || (now_ms >= g_last_pronoun_ms && (now_ms - g_last_pronoun_ms) >= 200u)) {
         g_last_pronoun_ms = now_ms;
@@ -577,7 +587,7 @@ DWORD WINAPI bootstrap_thread(LPVOID param) {
     const std::wstring log_path = dir + L"\\NaxSpouseJobs.log";
 
     nax::Logger::instance().init(log_path, "Nax-SpouseJobs");
-    nax::Logger::instance().info("Nax-SpouseJobs v2.0.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
+    nax::Logger::instance().info("Nax-SpouseJobs v2.1.0 initializing inside CrimsonDesert.exe (PID=%lu)...",
         GetCurrentProcessId());
 
     const auto cfg_status = nax::sj::load_or_create_config_file(g_ini_path, g_cfg);
@@ -706,10 +716,13 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpv_reserved) {
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stop_requested.store(true, std::memory_order_release);
-        g_bridge.notify_shutdown();
         if (lpv_reserved != nullptr) {
+            // Process is terminating under Windows Loader Lock after other threads may have been halted mid-lock;
+            // perform only lock-free atomic disarms so ExitProcess can never hang on spinlocks or audio teardown.
+            g_bridge.notify_process_detach_lockfree();
             return TRUE;
         }
+        g_bridge.notify_shutdown();
     }
     return TRUE;
 }

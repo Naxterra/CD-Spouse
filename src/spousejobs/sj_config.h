@@ -44,6 +44,9 @@ struct SpouseJobsConfig {
     SpouseCombatMode spouse_combat_mode = SpouseCombatMode::Fight;
     bool auto_equip_weapon = true;
     uint32_t spouse_weapon_item_key = 0u;
+    uint32_t spouse_offhand_item_key = 0u;
+    uint32_t spouse_armor_item_key = 0u;
+    uint32_t spouse_accessory_item_key = 0u;
     bool sync_player_aggro_in_fight_mode = true;
 
     // v1.7.0 Witch Spouse Elemental Combat Magic

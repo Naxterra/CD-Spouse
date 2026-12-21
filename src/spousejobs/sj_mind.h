@@ -229,4 +229,81 @@ private:
     uint64_t last_save_ms_ = 0;
 };
 
+struct WitchSpellContext {
+    SpousePersonality personality = SpousePersonality::Balanced;
+    SpouseEmotion emotion = SpouseEmotion::Calm;
+    uint32_t enemy_count = 0;
+    float player_hp_ratio = -1.0f;
+    float spouse_hp_ratio = -1.0f;
+    bool has_single_target = false;
+    bool has_aoe = false;
+    bool has_heal = false;
+    bool has_buff = false;
+    bool allow_offense = true;
+    bool allow_player_blessing = true;
+    bool heal_ready = true;
+    bool buff_needed = false;
+    bool prefer_support = false;
+};
+
+struct WitchSpellChoice {
+    WitchSpellKind kind = WitchSpellKind::None;
+    bool also_heal_spouse = false;
+    const char* reason = "";
+};
+
+WitchSpellChoice select_witch_combat_spell(const WitchSpellContext& ctx) noexcept;
+
+inline bool should_suppress_civilian_combat_panic(bool is_civilian_job, bool has_custom_weapon) noexcept {
+    return is_civilian_job && !has_custom_weapon;
+}
+
+inline bool is_fear_or_runaway_detect_reaction(uint8_t reaction_enum) noexcept {
+    switch (reaction_enum) {
+        case 0x01u:
+        case 0x03u:
+        case 0x17u:
+        case 0x18u:
+        case 0x2Au:
+        case 0x2Bu:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_hostile_combat_detect_reaction(uint8_t reaction_enum) noexcept {
+    switch (reaction_enum) {
+        case 0x00u:
+        case 0x1Fu:
+        case 0x20u:
+        case 0x21u:
+        case 0x2Fu:
+        case 0x36u:
+        case 0x37u:
+        case 0x38u:
+        case 0x39u:
+        case 0x3Au:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool detect_reaction_entry_has_range(float r00, float r0c, float r10, float r20) noexcept {
+    return (r00 > 0.0f) || (r0c > 0.0f) || (r10 > 0.0f) || (r20 > 0.0f);
+}
+
+inline uint32_t score_calm_detect_reaction_candidate(uint16_t key, bool has_fear, uint32_t active_reactions) noexcept {
+    if (key == kInvalidIndex16 || has_fear) {
+        return 0u;
+    }
+    const uint32_t penalty = (active_reactions < 900u) ? active_reactions : 900u;
+    return 1000u - penalty;
+}
+
+inline bool is_valid_hostile_combat_actor_type(uint8_t actor_type) noexcept {
+    return (actor_type > 1u) && (actor_type != 7u);
+}
+
 } // namespace nax::sj

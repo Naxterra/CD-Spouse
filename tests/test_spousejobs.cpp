@@ -2,6 +2,7 @@
 #include "sj_config.h"
 #include "sj_icon_loader.h"
 #include "sj_kiss.h"
+#include "sj_loadout.h"
 #include "sj_model.h"
 #include "sj_voice_player.h"
 #include "sj_wardrobe.h"
@@ -1343,11 +1344,16 @@ TEST_CASE(companion_mind_utility_ai_prioritizes_protective_blessing_and_gates_af
     in.now_ms = 200000u;
     in.enemy_count = 0u;
     in.player_hp_ratio = 0.95f;
-    in.dist_to_player_m = 1.6f;
+    in.dist_to_player_m = 2.0f;
     st.warmth = 0.88f;
     st.mood = 0.82f;
     st.tension = 0.0f;
     st.social_need = 0.70f;
+    const auto r2_far = eng.tick(in);
+    REQUIRE(r2_far.decision.kind == nax::sj::AutonomousDecisionKind::None);
+
+    in.now_ms = 205000u;
+    in.dist_to_player_m = 1.1f;
     const auto r2 = eng.tick(in);
     REQUIRE(r2.decision.kind == nax::sj::AutonomousDecisionKind::InitiateAffection);
     eng.commit_decision(cidx, r2.decision.kind, in.now_ms);
@@ -1713,6 +1719,1155 @@ TEST_CASE(banter_pack_default_fallback_merge_preserves_custom_lines_and_fills_mi
     const auto witch_grumpy_sum = sched.pick_line(
         nax::sj::BanterEvent::Summon, 3096u, "Elowen", true, true, 0u, nax::sj::SpouseEmotion::Grumpy, true);
     REQUIRE(witch_grumpy_sum.valid && witch_grumpy_sum.used_mood_variant);
+}
+
+TEST_CASE(civilian_combat_panic_suppression_protects_unarmed_job_spouses_and_allows_armed_fighters) {
+    REQUIRE(nax::sj::should_suppress_civilian_combat_panic(true, false));
+    REQUIRE(!nax::sj::should_suppress_civilian_combat_panic(true, true));
+    REQUIRE(!nax::sj::should_suppress_civilian_combat_panic(false, false));
+    REQUIRE(!nax::sj::should_suppress_civilian_combat_panic(false, true));
+}
+
+TEST_CASE(fear_detect_reaction_classifier_matches_engine_fear_and_runaway_enums_only) {
+    // Verified from CrimsonDesert.exe 0x05F4F3F0 DetectReaction enum table.
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x01u)); // Fear
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x03u)); // ApproachFearTarget
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x17u)); // Runaway
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x18u)); // WarningFear
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x2Au)); // FearIndirect
+    REQUIRE(nax::sj::is_fear_or_runaway_detect_reaction(0x2Bu)); // WarningFearIndirect
+
+    // Non-fear reactions (Battle, Interaction, Ignore, Ally, Attack, MustBattle) must not be misclassified as Fear.
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x00u)); // Battle
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x12u)); // Interaction
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x15u)); // Ignore
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x1Cu)); // Ally
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x20u)); // Attack
+    REQUIRE(!nax::sj::is_fear_or_runaway_detect_reaction(0x2Fu)); // MustBattle
+
+    // Hostile combat detect reactions match Battle/Attack/Assassination/MustBattle only.
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x00u));  // Battle
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x1Fu));  // Assassination
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x20u));  // Attack
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x21u));  // AttackReaction
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x2Fu));  // MustBattle
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x01u)); // Fear
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x15u)); // Ignore
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x1Cu)); // Ally
+
+    // Calm DetectReactionInfo scorer rejects invalid keys or any Fear weight and prefers pure zero-reaction entries.
+    REQUIRE(nax::sj::score_calm_detect_reaction_candidate(0xFFFFu, false, 0u) == 0u);
+    REQUIRE(nax::sj::score_calm_detect_reaction_candidate(12u, true, 0u) == 0u);
+    REQUIRE(nax::sj::score_calm_detect_reaction_candidate(5u, false, 0u) >
+            nax::sj::score_calm_detect_reaction_candidate(6u, false, 3u));
+}
+
+TEST_CASE(hostile_combat_actor_type_filter_accepts_monsters_and_hostile_npcs_while_rejecting_players_and_gimmicks) {
+    REQUIRE(!nax::sj::is_valid_hostile_combat_actor_type(0u)); // Invalid
+    REQUIRE(!nax::sj::is_valid_hostile_combat_actor_type(1u)); // Player
+    REQUIRE(nax::sj::is_valid_hostile_combat_actor_type(2u));  // Monster / Combat NPC
+    REQUIRE(nax::sj::is_valid_hostile_combat_actor_type(3u));  // NPC
+    REQUIRE(nax::sj::is_valid_hostile_combat_actor_type(4u));  // Monster / Creature
+    REQUIRE(!nax::sj::is_valid_hostile_combat_actor_type(7u)); // Gimmick
+}
+
+TEST_CASE(witch_four_slot_spellbook_scoring_separates_single_aoe_heal_and_buff_and_excludes_unsafe) {
+    REQUIRE(std::strcmp(nax::sj::witch_spell_kind_name(nax::sj::WitchSpellKind::SingleTarget), "SingleTarget") == 0);
+    REQUIRE(std::strcmp(nax::sj::witch_spell_kind_name(nax::sj::WitchSpellKind::AoE), "AoE") == 0);
+    REQUIRE(std::strcmp(nax::sj::witch_spell_kind_name(nax::sj::WitchSpellKind::Heal), "Heal") == 0);
+    REQUIRE(std::strcmp(nax::sj::witch_spell_kind_name(nax::sj::WitchSpellKind::Buff), "Buff") == 0);
+
+    // AoE prefers wide/area elemental skills over single-target bolts.
+    REQUIRE(nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Wisdom, "Skill_IceTornado") >
+            nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Wisdom, "Skill_Damian_MpLightning"));
+    REQUIRE(nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Power, "Skill_FirePillar") >
+            nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Power, "Skill_FireArrow"));
+    REQUIRE(nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Goodness, "Skill_WindStorm") > 0);
+    REQUIRE(nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Modesty, "Skill_AbyssWave") > 0);
+
+    // Heal matches HP recovery skills, prefers non-groggy heals over groggy ones, and rejects unsafe skills.
+    REQUIRE(nax::sj::score_witch_heal_skill(nax::sj::WitchSchool::Wisdom, "Active_Groggy_RecoveryHp_10") > 0);
+    REQUIRE(nax::sj::score_witch_heal_skill(nax::sj::WitchSchool::Goodness, "Skill_Heal_Party") >
+            nax::sj::score_witch_heal_skill(nax::sj::WitchSchool::Goodness, "Active_Groggy_RecoveryHp_10"));
+    REQUIRE(nax::sj::score_witch_heal_skill(nax::sj::WitchSchool::Power, "Skill_AbyssHpDrain") == 0);
+    REQUIRE(nax::sj::score_witch_heal_skill(nax::sj::WitchSchool::Wisdom, "Skill_MpRecovery") == 0);
+
+    // Buff picks combat buffs/shields separately from healing and offensive shield-throw attacks.
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Power, "Skill_RushAttackBuff") >= 100);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Active_IceShield") >= 100);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Skill_Damian_ShieldThrow") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Skill_ShieldDash") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Skill_Damian_ShieldThrow") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Skill_ShieldDash") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Modesty, "Skill_Damian_ShieldThrow") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Modesty, "Skill_ShieldDash") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Active_Groggy_RecoveryHp_10") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Active_IceShield") > 0);
+    // Real AoE spells beat gimmick/visual-only variants of the same family.
+    REQUIRE(nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Power, "Skill_FireTornado") >
+            nax::sj::score_witch_aoe_skill(nax::sj::WitchSchool::Power, "Gimmick_Active_GoldenStar_FlameTornado"));
+}
+
+TEST_CASE(companion_mind_tactical_spell_selector_chooses_heal_buff_aoe_or_single_by_battle_state) {
+    nax::sj::WitchSpellContext base{};
+    base.has_single_target = true;
+    base.has_aoe = true;
+    base.has_heal = true;
+    base.has_buff = true;
+    base.allow_player_blessing = true;
+    base.heal_ready = true;
+    base.buff_needed = false;
+    base.player_hp_ratio = 0.95f;
+    base.spouse_hp_ratio = 0.95f;
+
+    // 1. Single enemy with buff already up -> SingleTarget.
+    auto ctx = base;
+    ctx.personality = nax::sj::SpousePersonality::Analytical;
+    ctx.enemy_count = 1u;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::SingleTarget);
+
+    // 2. Pack of 2+ enemies with buff already up -> AoE.
+    ctx = base;
+    ctx.personality = nax::sj::SpousePersonality::Analytical;
+    ctx.enemy_count = 3u;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::AoE);
+
+    // 3. Analytical/Guarded Witch opens combat with Buff when buff_needed == true,
+    //    whereas Fierce Witch blasts a lone enemy with SingleTarget first.
+    ctx = base;
+    ctx.personality = nax::sj::SpousePersonality::Analytical;
+    ctx.enemy_count = 1u;
+    ctx.buff_needed = true;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::Buff);
+
+    ctx.personality = nax::sj::SpousePersonality::Fierce;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::SingleTarget);
+
+    // 4. Personality-adapted Heal threshold: Nurturing heals at 70% HP; Fierce stays offensive at 60% and heals at 40%.
+    ctx = base;
+    ctx.personality = nax::sj::SpousePersonality::Nurturing;
+    ctx.enemy_count = 2u;
+    ctx.player_hp_ratio = 0.70f;
+    auto h1 = nax::sj::select_witch_combat_spell(ctx);
+    REQUIRE(h1.kind == nax::sj::WitchSpellKind::Heal && !h1.also_heal_spouse);
+
+    ctx.personality = nax::sj::SpousePersonality::Fierce;
+    ctx.player_hp_ratio = 0.60f;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::AoE);
+
+    ctx.player_hp_ratio = 0.40f;
+    ctx.spouse_hp_ratio = 0.45f;
+    auto h2 = nax::sj::select_witch_combat_spell(ctx);
+    REQUIRE(h2.kind == nax::sj::WitchSpellKind::Heal && h2.also_heal_spouse);
+
+    // 5. Out of combat: healthy -> None, injured -> post-battle Heal.
+    ctx = base;
+    ctx.personality = nax::sj::SpousePersonality::Analytical;
+    ctx.enemy_count = 0u;
+    ctx.player_hp_ratio = 0.95f;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::None);
+
+    ctx.player_hp_ratio = 0.50f;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::Heal);
+
+    // 6. Out of combat with Heal on cooldown must NOT waste Buff even when prefer_support and buff_needed are true.
+    ctx.heal_ready = false;
+    ctx.buff_needed = true;
+    ctx.prefer_support = true;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::None);
+
+    // 7. Passive / support-only mode (allow_offense == false) must NEVER fall through to AoE or SingleTarget.
+    ctx = base;
+    ctx.enemy_count = 3u;
+    ctx.allow_offense = false;
+    ctx.buff_needed = false;
+    ctx.heal_ready = false;
+    ctx.prefer_support = true;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::None);
+}
+
+TEST_CASE(detect_reaction_range_probe_catches_vision_mid_far_and_indirect_ranges) {
+    // Only all-zero or negative range tuples are inactive.
+    REQUIRE(!nax::sj::detect_reaction_entry_has_range(0.0f, 0.0f, 0.0f, 0.0f));
+    REQUIRE(!nax::sj::detect_reaction_entry_has_range(-1.0f, 0.0f, -0.5f, 0.0f));
+    // Any positive vision (+0x00), mid (+0x0C), far (+0x10), or indirect (+0x20) range must be detected,
+    // preventing civilian Fear profiles with indirect=0.0f from being misclassified as calm.
+    REQUIRE(nax::sj::detect_reaction_entry_has_range(15.0f, 0.0f, 0.0f, 0.0f));
+    REQUIRE(nax::sj::detect_reaction_entry_has_range(0.0f, 10.0f, 0.0f, 0.0f));
+    REQUIRE(nax::sj::detect_reaction_entry_has_range(0.0f, 0.0f, 8.0f, 0.0f));
+    REQUIRE(nax::sj::detect_reaction_entry_has_range(0.0f, 0.0f, 0.0f, 5.0f));
+    // Hostile combat DetectReaction enums include HatefulOverride1..5 while rejecting Fear/Ignore/Warning.
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x00u));
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x36u));
+    REQUIRE(nax::sj::is_hostile_combat_detect_reaction(0x3Au));
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x01u));
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x15u));
+    REQUIRE(!nax::sj::is_hostile_combat_detect_reaction(0x16u));
+}
+
+TEST_CASE(witch_buff_and_blessing_reject_melee_guard_and_wrestle_shield_skills) {
+    // Live-observed melee shield skill must be rejected completely so Active_IceShield always wins.
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Skill_Oongka_ShieldJustGuard_Wrestle") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Skill_Oongka_ShieldJustGuard_Wrestle") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Modesty, "Skill_Oongka_ShieldJustGuard_Wrestle") == 0);
+    REQUIRE(nax::sj::score_witch_blessing_skill(nax::sj::WitchSchool::Wisdom, "Skill_Oongka_ShieldJustGuard_Wrestle") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Skill_ShieldParry") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Skill_ShieldBlock") == 0);
+    REQUIRE(nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Goodness, "Active_GuardBuff") > 0);
+    // Active_IceShield must beat any generic shield skill by more than the +25 effect bonus.
+    const int ice_score = nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Active_IceShield");
+    const int generic_shield = nax::sj::score_witch_buff_skill(nax::sj::WitchSchool::Wisdom, "Active_MagicShield");
+    REQUIRE(ice_score >= generic_shield + 30);
+}
+
+TEST_CASE(custom_equip_item_list_packs_deduplicated_64_byte_entries_for_char_info_298) {
+    const uint16_t raw_ids[nax::sj::kMaxCustomEquipItems] = {412u, nax::sj::kInvalidIndex16, 412u, 905u};
+    nax::sj::CharacterEquipmentData out[nax::sj::kMaxCustomEquipItems]{};
+    const uint32_t count = nax::sj::build_custom_equip_item_list(raw_ids, out);
+    REQUIRE(count == 2u);
+    REQUIRE(out[0].equip_item_idx == 412u);
+    REQUIRE(out[0].equip_drop_set_idx == nax::sj::kInvalidIndex16);
+    REQUIRE(out[1].equip_item_idx == 905u);
+    REQUIRE(out[1].equip_drop_set_idx == nax::sj::kInvalidIndex16);
+    REQUIRE(out[2].equip_item_idx == nax::sj::kInvalidIndex16);
+    REQUIRE(out[3].equip_item_idx == nax::sj::kInvalidIndex16);
+
+    const uint16_t empty_ids[nax::sj::kMaxCustomEquipItems] = {
+        nax::sj::kInvalidIndex16, nax::sj::kInvalidIndex16, nax::sj::kInvalidIndex16, nax::sj::kInvalidIndex16
+    };
+    REQUIRE(nax::sj::build_custom_equip_item_list(empty_ids, out) == 0u);
+}
+
+TEST_CASE(select_witch_combat_equip_fields_unarmed_armed_and_restore_preserve_witch_ref_and_backup) {
+    nax::sj::WitchCombatEquipFields orig{};
+    orig.socket_84 = 0x0002u;
+    orig.equip_info_9e = 0x0010u;
+    orig.weapon_type_260 = 0xFFFFu;
+    orig.equip_list_298_ptr = 0ull;
+    orig.equip_list_2a0_cnt = 0ull;
+
+    nax::sj::WitchCombatEquipFields ref_witch{};
+    ref_witch.socket_84 = 0x001Au;
+    ref_witch.equip_info_9e = 0x0005u;
+    ref_witch.weapon_type_260 = 16u;
+    ref_witch.equip_list_298_ptr = 0x12340000ull;
+    ref_witch.equip_list_2a0_cnt = 2ull | (2ull << 32);
+
+    // 1. Unarmed Witch combat enabled -> clones Witch idx=9's 2 native items + +0x84/+0x9E/+0x260.
+    const auto unarmed = nax::sj::select_witch_combat_equip_fields(
+        true, orig, ref_witch, false, 0ull, 0ull);
+    REQUIRE(unarmed.socket_84 == 0x001Au);
+    REQUIRE(unarmed.equip_info_9e == 0x0005u);
+    REQUIRE(unarmed.weapon_type_260 == 16u);
+    REQUIRE(unarmed.equip_list_298_ptr == ref_witch.equip_list_298_ptr);
+    REQUIRE(unarmed.equip_list_2a0_cnt == ref_witch.equip_list_2a0_cnt);
+
+    // 2. Armed Witch with custom Gear (including custom weapon) -> uses merged +0x298 and ALWAYS keeps Witch idx=9's +0x84/+0x9E/+0x260.
+    const uint64_t custom_ptr = 0x56780000ull;
+    const uint64_t custom_cnt = 3ull | (4ull << 32);
+    const auto armed = nax::sj::select_witch_combat_equip_fields(
+        true, orig, ref_witch, true, custom_ptr, custom_cnt);
+    REQUIRE(armed.socket_84 == 0x001Au);
+    REQUIRE(armed.equip_info_9e == 0x0005u);
+    REQUIRE(armed.weapon_type_260 == 16u);
+    REQUIRE(armed.equip_list_298_ptr == custom_ptr);
+    REQUIRE(armed.equip_list_2a0_cnt == custom_cnt);
+
+    // 3. Partial ref_witch (invalid +0x84) -> falls back per-field to orig_backup without losing valid ref_witch fields.
+    nax::sj::WitchCombatEquipFields partial_ref = ref_witch;
+    partial_ref.socket_84 = nax::sj::kInvalidIndex16;
+    const auto armed_partial = nax::sj::select_witch_combat_equip_fields(
+        true, orig, partial_ref, true, custom_ptr, custom_cnt);
+    REQUIRE(armed_partial.socket_84 == 0x0002u);
+    REQUIRE(armed_partial.equip_info_9e == 0x0005u);
+    REQUIRE(armed_partial.weapon_type_260 == 16u);
+
+    // 4. Passive / disabled -> restores orig_backup verbatim regardless of custom gear.
+    const auto restored = nax::sj::select_witch_combat_equip_fields(
+        false, orig, ref_witch, true, custom_ptr, custom_cnt);
+    REQUIRE(restored == orig);
+}
+
+TEST_CASE(should_override_zero_weapon_index_sv_preserves_nonzero_and_waits_for_reinit) {
+    // Before vtable[+0x80] reinit: never override.
+    REQUIRE(!nax::sj::should_override_zero_weapon_index_sv(false, true, 0));
+    // After reinit, if _weaponIndex was not found: do not override.
+    REQUIRE(!nax::sj::should_override_zero_weapon_index_sv(true, false, 0));
+    // After reinit, if vtable[+0x80] populated a non-zero _weaponIndex: preserve it.
+    REQUIRE(!nax::sj::should_override_zero_weapon_index_sv(true, true, 1));
+    REQUIRE(!nax::sj::should_override_zero_weapon_index_sv(true, true, 3));
+    REQUIRE(!nax::sj::should_override_zero_weapon_index_sv(true, true, -1));
+    // After reinit, if _weaponIndex is still 0: override.
+    REQUIRE(nax::sj::should_override_zero_weapon_index_sv(true, true, 0));
+}
+
+TEST_CASE(merge_witch_native_and_custom_equip_items_preserves_native_weapons_with_nonweapon_gear) {
+    nax::sj::CharacterEquipmentData native_w9[2]{};
+    native_w9[0].equip_item_idx = 501u;
+    native_w9[1].equip_item_idx = 502u;
+
+    nax::sj::CharacterEquipmentData custom_gear[3]{};
+    custom_gear[0].equip_item_idx = 900u; // Armor
+    custom_gear[1].equip_item_idx = 502u; // Duplicate of native[1] -> deduplicated
+    custom_gear[2].equip_item_idx = 901u; // Accessory
+
+    nax::sj::CharacterEquipmentData merged[nax::sj::kMaxCustomEquipItems]{};
+    const uint32_t cnt = nax::sj::merge_witch_native_and_custom_equip_items(
+        native_w9, 2u, custom_gear, 3u, merged);
+    REQUIRE(cnt == 4u);
+    REQUIRE(merged[0].equip_item_idx == 501u);
+    REQUIRE(merged[1].equip_item_idx == 502u);
+    REQUIRE(merged[2].equip_item_idx == 900u);
+    REQUIRE(merged[3].equip_item_idx == 901u);
+
+    // Overflow beyond 4 items is safely capped without losing native weapons.
+    nax::sj::CharacterEquipmentData extra_custom[3]{};
+    extra_custom[0].equip_item_idx = 910u;
+    extra_custom[1].equip_item_idx = 911u;
+    extra_custom[2].equip_item_idx = 912u;
+    const uint32_t capped_cnt = nax::sj::merge_witch_native_and_custom_equip_items(
+        native_w9, 2u, extra_custom, 3u, merged);
+    REQUIRE(capped_cnt == 4u);
+    REQUIRE(merged[0].equip_item_idx == 501u);
+    REQUIRE(merged[1].equip_item_idx == 502u);
+    REQUIRE(merged[2].equip_item_idx == 910u);
+    REQUIRE(merged[3].equip_item_idx == 911u);
+
+    // Null native list falls back cleanly to custom items only.
+    const uint32_t custom_only = nax::sj::merge_witch_native_and_custom_equip_items(
+        nullptr, 0u, custom_gear, 1u, merged);
+    REQUIRE(custom_only == 1u);
+    REQUIRE(merged[0].equip_item_idx == 900u);
+    REQUIRE(merged[1].equip_item_idx == nax::sj::kInvalidIndex16);
+}
+
+TEST_CASE(witch_offense_spell_usable_suppresses_zero_dmg_unless_explicit_override_and_keeps_support_active) {
+    // Auto-discovered dmg==0 offense skills must never be dispatched via fn_apply_self_skill.
+    REQUIRE(!nax::sj::is_witch_offense_spell_usable(42u, 0, false));
+    REQUIRE(!nax::sj::is_witch_offense_spell_usable(42u, -10, false));
+    REQUIRE(!nax::sj::is_witch_offense_spell_usable(nax::sj::kInvalidIndex16, 250, true));
+    // Positive HP damage or explicit user INI override remain usable.
+    REQUIRE(nax::sj::is_witch_offense_spell_usable(42u, 250, false));
+    REQUIRE(nax::sj::is_witch_offense_spell_usable(42u, 0, true));
+
+    // When both SingleTarget and AoE are suppressed (dmg==0, non-override), Heal and Buff still work cleanly.
+    nax::sj::WitchSpellContext ctx{};
+    ctx.personality = nax::sj::SpousePersonality::Fierce;
+    ctx.emotion = nax::sj::SpouseEmotion::Calm;
+    ctx.enemy_count = 2u;
+    ctx.player_hp_ratio = 0.95f;
+    ctx.spouse_hp_ratio = 0.95f;
+    ctx.has_single_target = nax::sj::is_witch_offense_spell_usable(42u, 0, false);
+    ctx.has_aoe = nax::sj::is_witch_offense_spell_usable(43u, 0, false);
+    ctx.has_heal = true;
+    ctx.has_buff = true;
+    ctx.allow_offense = true;
+    ctx.allow_player_blessing = true;
+    ctx.heal_ready = true;
+    ctx.buff_needed = true;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::Buff);
+
+    ctx.buff_needed = false;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::None);
+
+    ctx.player_hp_ratio = 0.40f;
+    REQUIRE(nax::sj::select_witch_combat_spell(ctx).kind == nax::sj::WitchSpellKind::Heal);
+}
+
+TEST_CASE(buff_level_desc_layout_empty_and_active_clamps_zero_start_tick) {
+    static_assert(sizeof(nax::sj::BuffLevelDesc) == 0x28u, "BuffLevelDesc size must be 0x28");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, start_tick) == 0x00u, "start_tick offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, end_tick) == 0x08u, "end_tick offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, level) == 0x10u, "level offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, unique_id) == 0x14u, "unique_id offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, reserved_18) == 0x18u, "reserved_18 offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, skill_id) == 0x1Cu, "skill_id offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, flags) == 0x20u, "flags offset");
+    static_assert(offsetof(nax::sj::BuffLevelDesc, pad) == 0x21u, "pad offset");
+    REQUIRE(sizeof(nax::sj::BuffLevelDesc) == 0x28u);
+
+    const auto empty_d = nax::sj::make_empty_buff_level_desc();
+    REQUIRE(empty_d.start_tick == 0ull);
+    REQUIRE(empty_d.end_tick == 0ull);
+    REQUIRE(empty_d.level == 0u);
+    REQUIRE(empty_d.unique_id == 0xFFFFFFFFu);
+    REQUIRE(empty_d.reserved_18 == 0u);
+    REQUIRE(empty_d.skill_id == 0u);
+    REQUIRE(empty_d.flags == 2u);
+    for (uint8_t b : empty_d.pad) {
+        REQUIRE(b == 0u);
+    }
+
+    // Zero tick must be clamped to >= 1 so stacking mode 4 never skips the active descriptor.
+    const auto active_zero = nax::sj::make_active_buff_level_desc(
+        0ull,
+        nax::sj::kBuffLevelDetectReactionBattle,
+        nax::sj::kModBuffLevelUniqueIdDetectReaction);
+    REQUIRE(active_zero.start_tick == 1ull);
+    REQUIRE(active_zero.end_tick == 0ull);
+    REQUIRE(active_zero.level == 4u);
+    REQUIRE(active_zero.unique_id == 0x534A0001u);
+    REQUIRE(active_zero.reserved_18 == 0u);
+    REQUIRE(active_zero.skill_id == 0u);
+    REQUIRE(active_zero.flags == 0u);
+    for (uint8_t b : active_zero.pad) {
+        REQUIRE(b == 0u);
+    }
+
+    // Non-zero server ticks are preserved verbatim.
+    const auto active_tick = nax::sj::make_active_buff_level_desc(
+        987654321ull,
+        nax::sj::kBuffLevelBattleOrderMelee,
+        nax::sj::kModBuffLevelUniqueIdBattleOrder);
+    REQUIRE(active_tick.start_tick == 987654321ull);
+    REQUIRE(active_tick.end_tick == 0ull);
+    REQUIRE(active_tick.level == 1u);
+    REQUIRE(active_tick.unique_id == 0x534A0002u);
+    REQUIRE(active_tick.flags == 0u);
+}
+
+TEST_CASE(witch_combat_anim_evaluates_stance_fade_cast_phases_and_finger_splay) {
+    // 1. Out of combat with no active cast -> all weights stay zero.
+    const auto idle = nax::sj::evaluate_witch_combat_anim(false, 0ull, 0ull, false, 0ull, 1850u, 10000ull);
+    REQUIRE(idle.stance_env == 0.0f);
+    REQUIRE(idle.cast_env == 0.0f);
+    REQUIRE(idle.finger_angle == 0.0f);
+
+    // 2. Entering combat smoothly ramps stance_env from 0 to 1 over 450ms with softly curled fingers.
+    const auto st_mid = nax::sj::evaluate_witch_combat_anim(true, 10000ull, 0ull, false, 0ull, 1850u, 10225ull);
+    REQUIRE(st_mid.stance_env > 0.40f && st_mid.stance_env < 0.60f);
+    REQUIRE(st_mid.finger_angle < -0.05f);
+    const auto st_full = nax::sj::evaluate_witch_combat_anim(true, 10000ull, 0ull, false, 0ull, 1850u, 10600ull);
+    REQUIRE(st_full.stance_env > 0.99f);
+    REQUIRE(st_full.cast_env == 0.0f);
+
+    // 3. Active cast across all 5 styles produces distinct, bounded full-body kinematics and curl-to-splay fingers.
+    const auto nova_gather = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2000u, 11520ull, nax::sj::WitchCastStyle::TempestNova);
+    REQUIRE(nova_gather.cast_env > 0.95f);
+    REQUIRE(nova_gather.gather > 0.85f);
+    REQUIRE(nova_gather.r_finger_angle < -0.35f);
+
+    const auto nova_release = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2000u, 12200ull, nax::sj::WitchCastStyle::TempestNova);
+    REQUIRE(nova_release.cast_env > 0.95f);
+    REQUIRE(nova_release.release > 0.95f);
+    REQUIRE(nova_release.root_fwd_m > 0.08f);
+    REQUIRE(nova_release.r_hand_fwd >= 0.46f && nova_release.r_hand_fwd <= 0.56f);
+    REQUIRE(nova_release.r_finger_angle > 0.12f);
+
+    // ArcaneLance twists torso right on wind-up then whips left and forward on release without arm hyperextension.
+    const auto lance_coil = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 1850u, 11480ull, nax::sj::WitchCastStyle::ArcaneLance);
+    const auto lance_snap = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 1850u, 12050ull, nax::sj::WitchCastStyle::ArcaneLance);
+    REQUIRE(lance_coil.torso_yaw_rad < -0.35f);
+    REQUIRE(lance_snap.torso_yaw_rad > 0.18f);
+    REQUIRE(lance_snap.r_hand_fwd >= 0.45f && lance_snap.r_hand_fwd <= 0.56f);
+
+    // SkyCall lifts BOTH hands overhead and tilts head skyward during invocation, then sweeps both down-forward.
+    const auto sky_up = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2200u, 11650ull, nax::sj::WitchCastStyle::SkyCall);
+    const auto sky_slam = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2200u, 12450ull, nax::sj::WitchCastStyle::SkyCall);
+    REQUIRE(sky_up.l_hand_up > 0.42f && sky_up.r_hand_up > 0.42f);
+    REQUIRE(sky_up.head_pitch_rad > 0.16f);
+    REQUIRE(sky_slam.l_hand_fwd >= 0.45f && sky_slam.r_hand_fwd >= 0.45f &&
+            sky_slam.l_hand_fwd <= 0.56f && sky_slam.r_hand_fwd <= 0.56f &&
+            sky_slam.l_hand_up < 0.20f && sky_slam.r_hand_up < 0.20f);
+
+    // DualBarrage fires left hand on Beat 1 then right hand on Beat 2 with opposite torso twists.
+    const auto dual_b1 = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2100u, 11580ull, nax::sj::WitchCastStyle::DualBarrage);
+    const auto dual_b2 = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 2100u, 12420ull, nax::sj::WitchCastStyle::DualBarrage);
+    REQUIRE(dual_b1.l_hand_fwd >= 0.45f && dual_b1.torso_yaw_rad < -0.20f);
+    REQUIRE(dual_b2.r_hand_fwd >= 0.45f && dual_b2.torso_yaw_rad > 0.20f);
+
+    // RadiantBlessing opens both palms forward cleanly.
+    const auto bless = nax::sj::evaluate_witch_combat_anim(
+        true, 10000ull, 0ull, true, 11000ull, 1950u, 12150ull, nax::sj::WitchCastStyle::RadiantBlessing);
+    REQUIRE(bless.l_hand_fwd > 0.40f && bless.r_hand_fwd > 0.40f);
+    REQUIRE(bless.l_finger_angle > 0.08f && bless.r_finger_angle > 0.08f);
+
+    // 4. Cast expires cleanly at duration_ms while stance remains active; exiting combat fades stance back to zero.
+    const auto post_cast = nax::sj::evaluate_witch_combat_anim(true, 10000ull, 0ull, true, 11000ull, 2000u, 13050ull);
+    REQUIRE(post_cast.cast_env == 0.0f);
+    REQUIRE(post_cast.stance_env > 0.99f);
+
+    const auto fading_out = nax::sj::evaluate_witch_combat_anim(false, 10000ull, 14000ull, false, 0ull, 0u, 14275ull);
+    REQUIRE(fading_out.stance_env > 0.40f && fading_out.stance_env < 0.60f);
+    const auto done_out = nax::sj::evaluate_witch_combat_anim(false, 10000ull, 14000ull, false, 0ull, 0u, 14700ull);
+    REQUIRE(done_out.stance_env == 0.0f);
+
+    // 5. Rejects degenerate short durations (< 400ms).
+    const auto bad_dur = nax::sj::evaluate_witch_combat_anim(false, 0ull, 0ull, true, 15000ull, 200u, 15100ull);
+    REQUIRE(bad_dur.cast_env == 0.0f);
+}
+
+TEST_CASE(witch_spell_vfx_keys_and_four_stage_timing_cover_all_schools) {
+    // 1. Every Witch school + Heal/Buff resolves valid native EffectInfo keys and bounded scales.
+    for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
+                              nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {
+        const auto single = nax::sj::select_witch_vfx_keys_for_school(school, nax::sj::WitchSpellKind::SingleTarget, 0u);
+        const auto aoe = nax::sj::select_witch_vfx_keys_for_school(school, nax::sj::WitchSpellKind::AoE, 1u);
+        REQUIRE(single.conjure_key >= 1000000u && single.projectile_key >= 1000000u && single.impact_key >= 1000000u);
+        REQUIRE(aoe.conjure_key >= 1000000u && aoe.projectile_key >= 1000000u && aoe.impact_key >= 1000000u);
+        REQUIRE(aoe.impact_scale >= single.impact_scale);
+    }
+    // Wisdom alternates cleanly between Lightning (SingleTarget variant 0) and Frost (AoE / variant 1).
+    const auto wis_bolt = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSpellKind::SingleTarget, 0u);
+    const auto wis_ice = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSpellKind::AoE, 0u);
+    REQUIRE(wis_bolt.projectile_key != wis_ice.projectile_key);
+    REQUIRE(wis_bolt.impact_key != wis_ice.impact_key);
+
+    const auto heal = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSpellKind::Heal, 0u);
+    REQUIRE(heal.conjure_key == 1000578u);
+    REQUIRE(heal.impact_key == 1000523u);
+
+    // 2. Travel duration clamps cleanly for degenerate, close, mid, and far ranges.
+    REQUIRE(nax::sj::compute_witch_spell_travel_ms(-5.0f) == 320u);
+    REQUIRE(nax::sj::compute_witch_spell_travel_ms(2.0f) == 280u);
+    REQUIRE(nax::sj::compute_witch_spell_travel_ms(12.0f) >= 700u && nax::sj::compute_witch_spell_travel_ms(12.0f) <= 850u);
+    REQUIRE(nax::sj::compute_witch_spell_travel_ms(60.0f) == 950u);
+
+    // 3. Four-stage progression: Prepare -> Release -> Travel (parabolic peak at u=0.5) -> Impact -> Done.
+    const uint64_t t0 = 50000ull;
+    const auto s_prep0 = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 30ull, 0.40f);
+    REQUIRE(s_prep0.stage == nax::sj::WitchSpellStage::Prepare);
+    REQUIRE(!s_prep0.should_conjure && !s_prep0.should_launch && !s_prep0.should_impact);
+
+    const auto s_prep1 = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 400ull, 0.40f);
+    REQUIRE(s_prep1.stage == nax::sj::WitchSpellStage::Prepare);
+    REQUIRE(s_prep1.should_conjure && !s_prep1.should_launch && !s_prep1.should_impact);
+
+    const auto s_rel = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 770ull, 0.40f);
+    REQUIRE(s_rel.stage == nax::sj::WitchSpellStage::Release);
+    REQUIRE(s_rel.should_launch && !s_rel.should_impact);
+
+    const auto s_mid = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 1000ull, 0.40f);
+    REQUIRE(s_mid.stage == nax::sj::WitchSpellStage::Travel);
+    REQUIRE(s_mid.travel_u > 0.49f && s_mid.travel_u < 0.51f);
+    REQUIRE(s_mid.arc_offset_y_m > 0.39f && s_mid.arc_offset_y_m < 0.41f);
+    REQUIRE(s_mid.should_launch && !s_mid.should_impact);
+
+    const auto s_imp = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 1300ull, 0.40f);
+    REQUIRE(s_imp.stage == nax::sj::WitchSpellStage::Impact);
+    REQUIRE(s_imp.should_impact && s_imp.travel_u == 1.0f);
+
+    const auto s_done = nax::sj::evaluate_witch_spell_timing(t0, 750u, 500u, t0 + 2100ull, 0.40f);
+    REQUIRE(s_done.stage == nax::sj::WitchSpellStage::Done);
+    REQUIRE(s_done.total_anim_ms >= 1850u);
+
+    // 4. Long-range release_ms alignment ensures Hadouken palms finish snapping forward right at elapsed == prepare_ms.
+    const auto long_ev = nax::sj::evaluate_witch_spell_timing(t0, 750u, 950u, t0 + 750ull, 0.35f);
+    const auto long_pose = nax::sj::evaluate_witch_combat_anim(
+        true, t0 - 1000ull, 0ull, true, t0, long_ev.total_anim_ms, t0 + 750ull,
+        nax::sj::WitchCastStyle::ArcaneLance, 750u);
+    REQUIRE(long_pose.release > 0.99f);
+    REQUIRE(long_pose.l_hand_fwd >= 0.46f && long_pose.l_hand_fwd <= 0.56f &&
+            long_pose.r_hand_fwd >= 0.46f && long_pose.r_hand_fwd <= 0.56f);
+}
+
+TEST_CASE(spouse_catchup_warp_triggers_fast_in_combat_and_blocks_unsafe_states) {
+    nax::sj::SpouseCatchUpWarpInput base{};
+    base.spouse_following = true;
+    base.spouse_spawned = true;
+    base.spouse_client_loaded = true;
+    base.distance_m = 45.0f;
+    base.far_since_ms = 10000u;
+    base.now_ms = 12000u;
+
+    // 1. Safe exploring catch-up (>38m for >=1400ms) warps, then throttles for 4500ms.
+    auto ev = nax::sj::evaluate_spouse_catchup_warp(base);
+    REQUIRE(ev.is_far && ev.should_warp);
+
+    auto throttled = base;
+    throttled.last_warp_ms = 9000u;
+    throttled.now_ms = 12000u; // 3000ms < 4500ms exploring throttle
+    ev = nax::sj::evaluate_spouse_catchup_warp(throttled);
+    REQUIRE(ev.is_far && !ev.should_warp);
+
+    // 2. Combat catch-up triggers at >24m after only 500ms dwell, with faster 2200ms combat throttle.
+    auto combat = base;
+    combat.in_combat = true;
+    combat.distance_m = 28.0f;
+    combat.far_since_ms = 10000u;
+    combat.now_ms = 10400u; // 400ms < 500ms
+    ev = nax::sj::evaluate_spouse_catchup_warp(combat);
+    REQUIRE(ev.is_far && !ev.should_warp);
+
+    combat.now_ms = 10550u; // 550ms >= 500ms
+    ev = nax::sj::evaluate_spouse_catchup_warp(combat);
+    REQUIRE(ev.is_far && ev.should_warp);
+
+    combat.last_warp_ms = 8000u; // 2550ms >= 2200ms combat throttle
+    ev = nax::sj::evaluate_spouse_catchup_warp(combat);
+    REQUIRE(ev.is_far && ev.should_warp);
+
+    // 3. Unloaded spouse in combat warps after 400ms dwell.
+    auto unloaded = base;
+    unloaded.spouse_client_loaded = false;
+    unloaded.in_combat = true;
+    unloaded.distance_m = 0.0f;
+    unloaded.far_since_ms = 10000u;
+    unloaded.now_ms = 10450u;
+    ev = nax::sj::evaluate_spouse_catchup_warp(unloaded);
+    REQUIRE(ev.is_far && ev.should_warp);
+
+    // 4. Close spouse or blocked states (not following, mounted, cutscene, kiss, NaN distance) never warp.
+    auto close = base;
+    close.distance_m = 18.0f;
+    close.in_combat = true;
+    ev = nax::sj::evaluate_spouse_catchup_warp(close);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    auto mounted = base;
+    mounted.player_mounted = true;
+    ev = nax::sj::evaluate_spouse_catchup_warp(mounted);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    auto not_following = base;
+    not_following.spouse_following = false;
+    ev = nax::sj::evaluate_spouse_catchup_warp(not_following);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    auto cs = base;
+    cs.cutscene_suppressed = true;
+    ev = nax::sj::evaluate_spouse_catchup_warp(cs);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    auto kiss = base;
+    kiss.kiss_active = true;
+    ev = nax::sj::evaluate_spouse_catchup_warp(kiss);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    auto bad_dist = base;
+    bad_dist.distance_m = std::numeric_limits<float>::quiet_NaN();
+    ev = nax::sj::evaluate_spouse_catchup_warp(bad_dist);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+}
+
+TEST_CASE(normalize_sector_world_offset_wraps_1000m_sector_boundaries_cleanly) {
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    int16_t osx = 0, osz = 0;
+
+    // Same-sector small offset stays inside sector 5.
+    nax::sj::normalize_sector_world_offset(250.0f, 12.0f, -40.0f, 5, -3, 1.4f, 0.15f, -0.5f, ox, oy, oz, osx, osz);
+    REQUIRE(osx == 5 && osz == -3);
+    REQUIRE(std::fabs(ox - 251.4f) < 1e-3f && std::fabs(oy - 12.15f) < 1e-3f && std::fabs(oz - (-40.5f)) < 1e-3f);
+
+    // Crossing +1000m boundary increments sector_x cleanly and wraps local X.
+    nax::sj::normalize_sector_world_offset(999.2f, 10.0f, -999.4f, 4, -2, 1.4f, 0.0f, -1.2f, ox, oy, oz, osx, osz);
+    REQUIRE(osx == 5 && osz == -3);
+    REQUIRE(std::fabs(ox - 0.6f) < 1e-3f && std::fabs(oz - (-0.6f)) < 1e-3f);
+}
+
+TEST_CASE(live_spell_target_update_rejects_dead_actor_origin_reset_and_huge_jumps) {
+    // Normal enemy movement (3m) is accepted.
+    REQUIRE(nax::sj::should_accept_live_spell_target_update(5120.0f, 34.0f, -8120.0f, 5122.5f, 34.2f, -8121.0f));
+    // Dead-actor (0, 1.15, 0) origin reset from 9.6km away is rejected.
+    REQUIRE(!nax::sj::should_accept_live_spell_target_update(5120.0f, 34.0f, -8120.0f, 0.0f, 1.15f, 0.0f));
+    // Sudden 60m teleport jump mid-flight is rejected.
+    REQUIRE(!nax::sj::should_accept_live_spell_target_update(5120.0f, 34.0f, -8120.0f, 5185.0f, 34.0f, -8120.0f));
+    // Non-finite coordinates are rejected.
+    REQUIRE(!nax::sj::should_accept_live_spell_target_update(10.0f, 1.0f, 10.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f, 10.0f));
+}
+
+TEST_CASE(witch_cast_anim_all_styles_two_handed_in_front_of_chest) {
+    const nax::sj::WitchCastStyle styles[] = {
+        nax::sj::WitchCastStyle::ArcaneLance,
+        nax::sj::WitchCastStyle::TempestNova,
+        nax::sj::WitchCastStyle::SkyCall,
+        nax::sj::WitchCastStyle::DualBarrage,
+        nax::sj::WitchCastStyle::RadiantBlessing,
+    };
+    const uint64_t t0 = 50000ull;
+    const uint32_t dur_ms = 2000u;
+    for (const auto style : styles) {
+        // Sample across the full active Prepare + Release window (t = 0.16..0.78) without idle stance lock.
+        for (uint32_t elapsed = 320u; elapsed <= 1560u; elapsed += 80u) {
+            const auto w = nax::sj::evaluate_witch_combat_anim(
+                false, 0ull, 0ull, true, t0, dur_ms, t0 + elapsed, style, 800u);
+            REQUIRE(w.cast_env > 0.99f);
+            REQUIRE(w.l_arm_w >= 0.90f && w.r_arm_w >= 0.90f);
+            REQUIRE(w.l_hand_fwd >= 0.20f && w.r_hand_fwd >= 0.20f);
+        }
+    }
+    // Verify SkyCall levitates & raises BOTH palms overhead during Prepare and slams downward-forward on Release.
+    const auto sky_prep = nax::sj::evaluate_witch_combat_anim(
+        false, 0ull, 0ull, true, t0, dur_ms, t0 + 450u, nax::sj::WitchCastStyle::SkyCall, 800u);
+    REQUIRE(sky_prep.root_up_m >= 0.20f);
+    REQUIRE(sky_prep.l_hand_up >= 0.50f && sky_prep.r_hand_up >= 0.50f);
+    REQUIRE(sky_prep.l_hand_fwd >= 0.22f && sky_prep.r_hand_fwd >= 0.22f);
+    const auto sky_rel = nax::sj::evaluate_witch_combat_anim(
+        false, 0ull, 0ull, true, t0, dur_ms, t0 + 1100u, nax::sj::WitchCastStyle::SkyCall, 800u);
+    REQUIRE(sky_rel.l_hand_fwd >= 0.50f && sky_rel.r_hand_fwd >= 0.50f);
+    REQUIRE(sky_rel.root_up_m < 0.0f);
+
+    // Verify TempestNova levitates on radial burst Release.
+    const auto nova_rel = nax::sj::evaluate_witch_combat_anim(
+        false, 0ull, 0ull, true, t0, dur_ms, t0 + 1100u, nax::sj::WitchCastStyle::TempestNova, 800u);
+    REQUIRE(nova_rel.root_up_m >= 0.20f);
+    REQUIRE(nova_rel.l_hand_lat >= 0.35f && nova_rel.r_hand_lat <= -0.35f);
+
+    // Verify ArcaneLance coils in front of chest during Prepare and lunges forward on Release.
+    const auto lance_prep = nax::sj::evaluate_witch_combat_anim(
+        false, 0ull, 0ull, true, t0, dur_ms, t0 + 450u, nax::sj::WitchCastStyle::ArcaneLance, 800u);
+    REQUIRE(lance_prep.l_hand_fwd >= 0.22f && lance_prep.r_hand_fwd >= 0.22f);
+    const auto lance_rel = nax::sj::evaluate_witch_combat_anim(
+        false, 0ull, 0ull, true, t0, dur_ms, t0 + 1000u, nax::sj::WitchCastStyle::ArcaneLance, 800u);
+    REQUIRE(lance_rel.l_hand_fwd >= 0.50f && lance_rel.r_hand_fwd >= 0.50f);
+    REQUIRE(lance_rel.root_fwd_m >= 0.10f);
+}
+
+TEST_CASE(witch_combat_swap_full_lifecycle_across_ticks_and_5s_out_of_combat_restore) {
+    nax::sj::WitchCombatSwapState st{};
+    nax::sj::WitchCombatSwapInput in{};
+    in.feature_enabled = true;
+    in.is_married_witch = true;
+    in.combat_enabled = true;
+    in.fight_mode = true;
+    in.spouse_following = true;
+    in.lt_spouse_spawned = true;
+    in.enemies_engaged = false;
+    in.now_ms = 10000u;
+
+    // Out of combat -> stays Idle.
+    auto step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::Idle);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::None);
+
+    // Enemies engage -> tick 1 despawns LivingTogether and mirrors appearance.
+    in.enemies_engaged = true;
+    in.now_ms = 11000u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::DespawningSpouse);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::DespawnLivingTogether);
+    REQUIRE(step.should_mirror_appearance);
+
+    // Next tick once LivingTogether is despawned -> spawns SpawnType=1 combat Witch.
+    in.lt_spouse_spawned = false;
+    in.now_ms = 11200u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::SpawningAlly);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::SpawnCombatWitch);
+    REQUIRE(step.should_mirror_appearance);
+
+    // Server feedback supplies combat_ally_key -> transitions to CombatActive.
+    st.combat_ally_key = 0xB0200042u;
+    in.combat_ally_alive = true;
+    in.now_ms = 11400u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::CombatActive);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::None);
+
+    // Combat ends; stays active for < 5000ms.
+    in.enemies_engaged = false;
+    in.now_ms = 16399u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::CombatActive);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::None);
+
+    // At 5000ms out of combat -> despawns combat Witch (mode 2) and restores CharacterInfo +0x8E.
+    in.now_ms = 16400u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::DespawningAlly);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::DespawnCombatWitch);
+    REQUIRE(step.should_restore_appearance);
+
+    // Ally despawned -> next tick restores LivingTogether.
+    st.combat_ally_key = 0u;
+    in.combat_ally_alive = false;
+    in.now_ms = 16600u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::RestoringSpouse);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::RestoreLivingTogether);
+
+    // LivingTogether back -> returns to Idle.
+    in.lt_spouse_spawned = true;
+    in.now_ms = 16900u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::Idle);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::None);
+}
+
+TEST_CASE(witch_combat_swap_immediate_force_exit_and_logout_never_touch_server_actors) {
+    // Immediate force_exit (Passive, Kiss, Shop, Workshop, Mount, Cutscene) despawns combat Witch immediately.
+    nax::sj::WitchCombatSwapState st{};
+    st.phase = nax::sj::WitchCombatSwapPhase::CombatActive;
+    st.combat_ally_key = 0xB0200099u;
+    st.phase_entered_ms = 20000u;
+    st.last_combat_ms = 20500u;
+
+    nax::sj::WitchCombatSwapInput in{};
+    in.feature_enabled = true;
+    in.is_married_witch = true;
+    in.combat_enabled = true;
+    in.fight_mode = true;
+    in.enemies_engaged = true;
+    in.combat_ally_alive = true;
+    in.force_exit = true;
+    in.now_ms = 20600u;
+
+    auto step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::DespawningAlly);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::DespawnCombatWitch);
+    REQUIRE(step.should_restore_appearance);
+
+    // Logout / world exit / shutdown must never emit a server action (touch_server_actors = false) and must restore +0x8E.
+    st.phase = nax::sj::WitchCombatSwapPhase::CombatActive;
+    st.combat_ally_key = 0xB02000AAu;
+    in.force_exit = false;
+    in.logout_or_shutdown = true;
+    in.now_ms = 21000u;
+    step = nax::sj::step_witch_combat_swap(st, in);
+    REQUIRE(st.phase == nax::sj::WitchCombatSwapPhase::Idle);
+    REQUIRE(st.combat_ally_key == 0u);
+    REQUIRE(step.action == nax::sj::WitchCombatSwapAction::None);
+    REQUIRE(step.should_restore_appearance);
+}
+
+TEST_CASE(witch_ranged_ai_faces_casts_recovers_and_cancels_cleanly) {
+    nax::sj::WitchRangedAiState st{};
+    nax::sj::WitchRangedAiInput in{};
+    in.feature_enabled = true;
+    in.is_married_witch = true;
+    in.combat_enabled = true;
+    in.fight_mode = true;
+    in.spouse_spawned = true;
+    in.enemies_engaged = true;
+    in.cast_cd_ready = true;
+    in.abs_yaw_error_rad = 1.2f; // Facing away from enemy -> must FaceTarget before casting
+    in.now_ms = 1000u;
+
+    auto step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Facing);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::FaceTarget);
+    REQUIRE(step.in_combat_stance);
+
+    // Before settle window expires and still off-axis -> wait cleanly without double-facing.
+    in.now_ms = 1100u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Facing);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::None);
+
+    // Once aligned (or settle window elapsed) -> StartCast.
+    in.abs_yaw_error_rad = 0.05f;
+    in.now_ms = 1250u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Casting);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::StartCast);
+
+    // While cast_in_progress is true -> stay in Casting, never emit FaceTarget mid-cast.
+    in.cast_in_progress = true;
+    in.abs_yaw_error_rad = 1.5f;
+    in.now_ms = 1600u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Casting);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::None);
+
+    // Cast finishes -> Recovering -> Engaging after recovery delay.
+    in.cast_in_progress = false;
+    in.now_ms = 2200u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Recovering);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::None);
+
+    in.now_ms = 2700u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Engaging);
+
+    // Force cancel (Passive/Kiss/Shop/Mount/Logout) mid-cast -> immediate CancelCast and Idle.
+    in.cast_in_progress = true;
+    in.force_cancel = true;
+    in.now_ms = 3000u;
+    step = nax::sj::step_witch_ranged_ai(st, in);
+    REQUIRE(st.phase == nax::sj::WitchRangedAiPhase::Idle);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::CancelCast);
+    REQUIRE(!step.in_combat_stance);
+}
+
+TEST_CASE(witch_anim_workflow_holds_combat_stance_locomotion_and_exits_smoothly) {
+    nax::sj::WitchAnimWorkflowState st{};
+    nax::sj::WitchAnimWorkflowInput in{};
+    in.in_combat_stance = true;
+    in.now_ms = 1000u;
+
+    // Entering combat plays to0101nor transition clip first.
+    auto step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::EnteringCombat);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipEnterCombat && !step.loop);
+
+    // After enter transition finishes, blends into looping CombatIdle.
+    in.now_ms = 1500u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatIdle);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatIdle && step.loop);
+
+    // Moving at walk / run speed switches smoothly to CombatWalk / CombatRun.
+    in.move_speed_mps = 1.0f;
+    in.now_ms = 1700u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatWalk);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatWalk && step.loop);
+
+    in.move_speed_mps = 3.0f;
+    in.now_ms = 1900u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatRun);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatRun && step.loop);
+
+    // During active cast, yields channel 0 to spell choreography.
+    in.cast_in_progress = true;
+    in.move_speed_mps = 0.0f;
+    in.now_ms = 2100u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::Casting);
+    REQUIRE(!step.play_clip);
+
+    // Immediately after cast ends while still in combat, reclaims CombatIdle (zero cowering frames).
+    in.cast_in_progress = false;
+    in.now_ms = 2500u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatIdle);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatIdle && step.loop);
+
+    // Out of combat -> plays to0001nor exit transition and settles to Relaxed.
+    in.in_combat_stance = false;
+    in.now_ms = 7000u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::ExitingCombat);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipExitCombat && !step.loop);
+
+    in.now_ms = 7600u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::Relaxed);
+    REQUIRE(!step.play_clip);
+}
+
+TEST_CASE(witch_anim_workflow_hysteresis_prevents_locomotion_flicker_and_idle_twitch) {
+    nax::sj::WitchAnimWorkflowState st{};
+    nax::sj::WitchAnimWorkflowInput in{};
+    in.in_combat_stance = true;
+    in.now_ms = 1000u;
+
+    (void)nax::sj::step_witch_anim_workflow(st, in);
+    in.now_ms = 1400u;
+    auto step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatIdle);
+    REQUIRE(step.play_clip);
+
+    // Small speed jitter below 0.65 m/s must not flicker out of CombatIdle, and 1000 ms must not reassert idle.
+    in.move_speed_mps = 0.50f;
+    in.now_ms = 2400u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatIdle);
+    REQUIRE(!step.play_clip);
+
+    // Reassert occurs only after kWitchAnimReassertMs (2600 ms).
+    in.move_speed_mps = 0.0f;
+    in.now_ms = 4000u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatIdle);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatIdle);
+
+    // Once in CombatRun (>= 2.50 m/s), a dip to 2.00 m/s stays in CombatRun without flickering to CombatWalk.
+    in.move_speed_mps = 2.60f;
+    in.now_ms = 4200u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatRun);
+    REQUIRE(step.play_clip && step.clip_idx == nax::sj::kWitchClipCombatRun);
+
+    in.move_speed_mps = 2.00f;
+    in.now_ms = 4400u;
+    step = nax::sj::step_witch_anim_workflow(st, in);
+    REQUIRE(st.mode == nax::sj::WitchAnimMode::CombatRun);
+    REQUIRE(!step.play_clip);
+}
+
+TEST_CASE(witch_void_vortex_choreography_and_phase_step_kiting_behave_cleanly) {
+    // 1. VoidVortex produces bounded, finite, in-front-of-chest gather and release with torso/clavicle/wrist/finger motion.
+    const auto g = nax::sj::evaluate_witch_combat_anim(
+        true, 1000u, 0u, true, 2000u, 1800u, 2400u, nax::sj::WitchCastStyle::VoidVortex, 820u);
+    REQUIRE(g.cast_env > 0.8f);
+    REQUIRE(g.l_hand_fwd >= 0.20f && g.r_hand_fwd >= 0.20f);
+    REQUIRE(std::fabs(g.clav_l_lift_rad) > 0.05f && std::fabs(g.l_finger_angle) > 0.1f);
+
+    const auto r = nax::sj::evaluate_witch_combat_anim(
+        true, 1000u, 0u, true, 2000u, 1800u, 3050u, nax::sj::WitchCastStyle::VoidVortex, 820u);
+    REQUIRE(r.release > 0.8f);
+    REQUIRE(r.l_hand_fwd > g.l_hand_fwd && r.r_hand_fwd > g.r_hand_fwd);
+    REQUIRE(r.l_wrist_flare > 0.3f && r.r_wrist_flare > 0.3f);
+
+    // 2. PhaseStep triggers when an enemy closes under 5.5m and respects the 5.5s cooldown.
+    nax::sj::WitchRangedAiState ai{};
+    nax::sj::WitchRangedAiInput in{};
+    in.feature_enabled = true;
+    in.is_married_witch = true;
+    in.combat_enabled = true;
+    in.fight_mode = true;
+    in.spouse_spawned = true;
+    in.enemies_engaged = true;
+    in.cast_cd_ready = false;
+    in.nearest_enemy_dist_m = 3.2f;
+    in.now_ms = 10000u;
+
+    auto step = nax::sj::step_witch_ranged_ai(ai, in);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::PhaseStep);
+    REQUIRE(step.in_combat_stance);
+
+    // Immediately after PhaseStep, cooldown blocks repeat blink until 5500ms have elapsed.
+    in.now_ms = 12000u;
+    step = nax::sj::step_witch_ranged_ai(ai, in);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::None);
+
+    in.now_ms = 15600u;
+    step = nax::sj::step_witch_ranged_ai(ai, in);
+    REQUIRE(step.action == nax::sj::WitchRangedAiAction::PhaseStep);
+}
+
+TEST_CASE(lip_kiss_all_six_variants_produce_distinct_bounded_choreography_and_hand_targets) {
+    nax::sj::KissActorTelemetry p{};
+    p.valid = true;
+    p.pelvis_world = {0.0f, 1.00f, 0.0f};
+    p.chest_world = {0.0f, 1.45f, 0.0f};
+    p.head_world = {0.0f, 1.72f, 0.0f};
+    p.lip_world = {0.0f, 1.66f, -0.10f};
+    p.head_fwd_world = {0.0f, 0.0f, -1.0f};
+
+    nax::sj::KissActorTelemetry s{};
+    s.valid = true;
+    s.pelvis_world = {0.0f, 0.96f, -0.52f};
+    s.chest_world = {0.0f, 1.38f, -0.52f};
+    s.head_world = {0.0f, 1.63f, -0.52f};
+    s.lip_world = {0.0f, 1.57f, -0.42f};
+    s.head_fwd_world = {0.0f, 0.0f, 1.0f};
+
+    const auto anchor = nax::sj::compute_kiss_anchor(p, s, 13.0f);
+    REQUIRE(anchor.valid);
+
+    for (uint8_t vi = 0u; vi < static_cast<uint8_t>(nax::sj::KissVariant::Count); ++vi) {
+        const auto var = static_cast<nax::sj::KissVariant>(vi);
+        REQUIRE(nax::sj::kiss_variant_name(var) != nullptr);
+        for (float t : {0.5f, 1.8f, 3.4f, 5.2f, 6.4f}) {
+            const auto w = nax::sj::evaluate_kiss_phase(t, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, var);
+            REQUIRE(!w.finished);
+            REQUIRE(w.body_w >= 0.0f && w.body_w <= 1.0f);
+            REQUIRE(w.kiss_w >= 0.0f && w.kiss_w <= 1.0f);
+            REQUIRE(w.eye_w >= 0.0f && w.eye_w <= 1.0f);
+            REQUIRE(std::isfinite(w.lip_gap_m) && std::isfinite(w.tilt_scale) && std::isfinite(w.body_sway_m));
+        }
+        nax::sj::Vec3 lh{}, rh{}, lp{}, rp{};
+        nax::sj::compute_embrace_hand_targets(anchor, true, s, lh, rh, lp, rp, 0.8f, 0.4f, var);
+        REQUIRE(nax::sj::is_finite_vec3(lh) && nax::sj::is_finite_vec3(rh));
+        nax::sj::compute_embrace_hand_targets(anchor, false, p, lh, rh, lp, rp, 0.8f, 0.4f, var);
+        REQUIRE(nax::sj::is_finite_vec3(lh) && nax::sj::is_finite_vec3(rh));
+    }
+
+    // Verify ForeheadToLips opens with forehead touch gap while PassionatePullIn presses close.
+    const auto fh = nax::sj::evaluate_kiss_phase(1.6f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::ForeheadToLips);
+    const auto pa = nax::sj::evaluate_kiss_phase(1.6f, 7.0f, nax::sj::KissSequenceMode::DirectEmbrace, -1.0f, 0.35f, nax::sj::KissVariant::PassionatePullIn);
+    REQUIRE(fh.lip_gap_m > 0.015f);
+    REQUIRE(pa.lip_gap_m < 0.002f);
+}
+
+TEST_CASE(companion_loadout_catalog_icons_unique_and_slot_matched) {
+    size_t count = 0u;
+    const auto* items = nax::sj::all_loadout_items(count);
+    REQUIRE(items != nullptr && count == 80u);
+    std::array<size_t, nax::sj::kLoadoutSlotCount> per_slot{};
+    std::array<std::string, nax::sj::kLoadoutSlotCount> prev_name{};
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& it = items[i];
+        REQUIRE(it.item_id != 0u);
+        REQUIRE(it.name != nullptr && it.name[0] != '\0');
+        REQUIRE(it.short_stats != nullptr && it.short_stats[0] != '\0');
+        REQUIRE(it.icon_key != nullptr && std::strncmp(it.icon_key, "itemicon_", 9) == 0);
+        for (const char* p = it.icon_key; *p != '\0'; ++p) {
+            REQUIRE(*p < 'A' || *p > 'Z');
+        }
+        REQUIRE(nax::sj::find_loadout_item(it.item_id) == &it);
+        REQUIRE(nax::sj::find_loadout_item_for_slot(it.slot, it.item_id) == &it);
+        const size_t si = static_cast<size_t>(it.slot);
+        if (!prev_name[si].empty()) {
+            REQUIRE(prev_name[si] < std::string(it.name));
+        }
+        prev_name[si] = it.name;
+        ++per_slot[si];
+        for (size_t j = i + 1u; j < count; ++j) {
+            REQUIRE(it.item_id != items[j].item_id);
+        }
+    }
+    for (size_t s = 0u; s < nax::sj::kLoadoutSlotCount; ++s) {
+        REQUIRE(per_slot[s] == 20u);
+    }
+}
+
+TEST_CASE(companion_loadout_stats_scale_power_haste_wards_and_preserve_native_spellset) {
+    auto cfg = nax::sj::default_config();
+    cfg.witch_magic_cooldown_seconds = 8u;
+
+    const auto base = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Wisdom);
+    REQUIRE(base.native_school == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(base.spell_power_pct == 100u && base.cast_speed_pct == 100u);
+    REQUIRE(base.bonus_elemental_pulses == 0u && base.max_aoe_targets == 4u);
+    REQUIRE(base.effective_cooldown_ms == 8000u);
+    REQUIRE(base.active_ward == nax::sj::LoadoutWardKind::None);
+    REQUIRE(!base.has_party_rush_aura && !base.has_regen_aura);
+
+    // Equip high-power Emberbound Flameblade + Active Abyss Artifact + Abyssal Reaper Raiment + Hexe Marie's Signet:
+    // Elowen's native Wisdom (Frost/Lightning) spellset must remain unchanged.
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Focus, 102u);
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Relic, 202u);
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Vestment, 304u);
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Talisman, 404u);
+
+    const auto built = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Wisdom);
+    REQUIRE(built.native_school == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(built.spell_power_pct == 235u);
+    REQUIRE(built.bonus_elemental_pulses == 2u);
+    REQUIRE(built.cast_speed_pct == 140u);
+    REQUIRE(built.effective_cooldown_ms < 6000u && built.effective_cooldown_ms >= 2500u);
+    REQUIRE(built.max_aoe_targets == 5u);
+    REQUIRE(built.active_ward == nax::sj::LoadoutWardKind::VoidWard);
+    REQUIRE(built.has_party_rush_aura);
+    REQUIRE(built.vfx_impact_scale_mult > 1.15f && built.vfx_impact_scale_mult <= 1.25f);
+    REQUIRE(nax::sj::scale_witch_prepare_ms(820u, built.cast_speed_pct) < 820u);
+    REQUIRE(nax::sj::scale_witch_prepare_ms(820u, 220u) >= 520u);
+    REQUIRE(nax::sj::scale_witch_prepare_ms(400u, 150u) <= 400u);
+
+    // High defense without an explicit Vestment automatically grants FrostWard barrier.
+    auto def_cfg = nax::sj::default_config();
+    nax::sj::set_config_loadout_id(def_cfg, nax::sj::LoadoutSlot::Focus, 105u);
+    const auto def_st = nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Wisdom);
+    REQUIRE(def_st.defense_pct == 115u && def_st.active_ward == nax::sj::LoadoutWardKind::FrostWard);
+
+    // Switch to Legendary Hexe Earring and verify both Party Rush + Regen auras while preserving native school.
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Focus, 104u);
+    nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Talisman, 412u);
+    const auto sup = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Wisdom);
+    REQUIRE(sup.native_school == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(sup.has_party_rush_aura && sup.has_regen_aura);
+    REQUIRE(sup.heal_threshold_pct == 84u);
+}
+
+TEST_CASE(companion_loadout_ignores_legacy_raw_item_keys_and_cross_slot_ids) {
+    auto cfg = nax::sj::default_config();
+    cfg.spouse_weapon_item_key = 260013u;   // Legacy raw ItemInfo key
+    cfg.spouse_offhand_item_key = 102u;     // Wrong slot (Focus ID in Relic slot)
+    cfg.spouse_armor_item_key = 999999u;    // Unknown ID
+    cfg.spouse_accessory_item_key = 301u;   // Wrong slot (Vestment ID in Talisman slot)
+
+    const auto stats = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Power);
+    REQUIRE(stats.native_school == nax::sj::WitchSchool::Power);
+    REQUIRE(stats.spell_power_pct == 100u);
+    REQUIRE(stats.cast_speed_pct == 100u);
+    REQUIRE(stats.active_ward == nax::sj::LoadoutWardKind::None);
+    REQUIRE(!stats.has_party_rush_aura && !stats.has_regen_aura);
+    for (size_t s = 0u; s < nax::sj::kLoadoutSlotCount; ++s) {
+        REQUIRE(stats.equipped_ids[s] == 0u);
+    }
 }
 
 } // namespace

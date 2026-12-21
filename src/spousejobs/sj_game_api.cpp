@@ -50,7 +50,7 @@ constexpr uint64_t kPostLoadSettleMs = 2000;
 constexpr uint32_t kMaxLoadedActors = 8192;
 constexpr uint64_t kServerDynamicCooldownMs = 3000;
 constexpr uint64_t kServerCmdSlotTimeoutMs = 3000;
-constexpr uint64_t kSummonSpouseCooldownMs = 2000;
+constexpr uint64_t kSummonSpouseCooldownMs = 800;
 constexpr size_t kMaxTrackedAffectionKeys = 64;
 
 // ClientActorManager + 0x118 per-frame tick helper vtable slot (+0x188 / 8 = 49).
@@ -77,6 +77,8 @@ using FnFindActorByKey = void(__fastcall*)(void* server_actor_mgr, void* actor_r
 using FnActorRefRelease = void(__fastcall*)(void* actor_ref);
 using FnClearAggroStep = void(__fastcall*)(void* aggro_comp, uint8_t reason);
 using FnCopyAggro = void(__fastcall*)(void* dst_aggro_comp, void* src_actor, uint8_t reason);
+using FnClearDetectTarget = void(__fastcall*)(void* detect_target_comp, uint8_t reason);
+using FnGetDetectReactionInfo = const uint8_t*(__fastcall*)(void* detect_reaction_mgr, uint32_t idx);
 using FnRideOnInit = void(__fastcall*)(void* ctx_out, void* rider_actor, void* vehicle_actor,
     const uint16_t* vehicle_info_idx, uint32_t seat_idx, uint64_t arg5, uint32_t arg6);
 using FnRideOnExecute = uint32_t*(__fastcall*)(void* ctx, uint32_t* out_err);
@@ -587,7 +589,16 @@ bool seh_read_service_panel_audit(
                             out_audit.actor_key = *reinterpret_cast<const uint32_t*>(child_panel + 0x1CCu);
                         } else if (target_vt498 == syms.fn_item_socket_on_open) {
                             out_audit.char_idx = *reinterpret_cast<const uint16_t*>(child_panel + 0x418u);
-                            out_audit.socket_mode = *(child_panel + 0x270u);
+                            out_audit.socket_mode = static_cast<uint8_t>(
+                                *reinterpret_cast<const uint32_t*>(child_panel + 0x270u) & 0xFFu);
+                            if (syms.g_game_client && *syms.g_game_client) {
+                                const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+                                const auto* sub20 = *reinterpret_cast<const uint8_t* const*>(gc + 0x20u);
+                                const auto* dlg = sub20 ? *reinterpret_cast<const uint8_t* const*>(sub20 + 0x1228u) : nullptr;
+                                if (dlg) {
+                                    out_audit.actor_key = *reinterpret_cast<const uint32_t*>(dlg + 0xC8u);
+                                }
+                            }
                         }
                         out_audit.panel_vis = *(child_panel + 0xB9u);
                         out_audit.panel_hid = *(child_panel + 0xBDu);
@@ -829,6 +840,10 @@ enum class ServerCmdKind : uint8_t {
     DismountSpouseFromVehicle = 7,
     CastWitchMagic = 8,
     AlignSpouseForKiss = 9,
+    BridgeSpouseStoreStage = 10,
+    DespawnSpouseForGear = 11,
+    FaceSpouseYaw = 12,
+    ManageWitchCombatAlly = 13,
 };
 
 enum class FeedbackKind : uint8_t {
@@ -843,10 +858,14 @@ enum class FeedbackKind : uint8_t {
     SpouseSpeak = 8,
     AffectionBanterOnly = 9,
     CheekKissStarted = 10,
+    WitchCombatAlly = 11,
 };
+
+constexpr size_t kMaxNearbyCombatProbeKeys = 48;
 
 struct NaxServerSpouseCmd {
     uint32_t seq = 0;
+    uint32_t session_epoch = 0;
     uint8_t cmd_kind = 0;
     uint8_t seed_from_char_info = 0;
     uint8_t inject_count = 0;
@@ -861,10 +880,23 @@ struct NaxServerSpouseCmd {
     uint16_t vehicle_info_idx = kInvalidIndex16;
     uint16_t witch_offense_skill_idx = kInvalidIndex16;
     uint16_t witch_blessing_skill_idx = kInvalidIndex16;
+    uint32_t witch_offense_skill_key = 0; // SkillInfo + 0x00 key for ctx16 in addPassiveSkillBuff
+    uint16_t witch_damage_skill_idx = kInvalidIndex16; // Paired Damage_Lightning/Fire/Ice heavy HP follow-up
+    uint32_t witch_damage_skill_key = 0;
+    uint8_t witch_offense_exec_flags = 0; // bit0=b30(addPassiveSkillBuff), bit1=a0/c0(applySelfSkill)
     uint8_t combat_passive = 0;
     uint8_t sync_aggro = 0;
+    uint8_t clear_civilian_panic = 0;
+    uint8_t suppress_civilian_fear = 0;
+    uint16_t calm_detect_reaction_idx = kInvalidIndex16;
     uint8_t witch_school = 0;
+    uint8_t witch_spell_kind = 0; // WitchSpellKind: 1=SingleTarget, 2=AoE, 3=Heal, 4=Buff
     uint8_t witch_blessing_enabled = 0;
+    uint8_t witch_heal_spouse = 0;
+    uint8_t witch_bonus_pulses = 0;
+    uint8_t witch_max_aoe_targets = 4;
+    uint8_t witch_ward_kind = 0; // LoadoutWardKind: 1=Frost, 2=Storm, 3=Flame, 4=Void
+    uint8_t nearby_actor_count = 0;
     uint32_t vehicle_actor_key = 0;
     float kiss_offset_x = 0.0f;
     float kiss_offset_z = 0.48f;
@@ -872,7 +904,18 @@ struct NaxServerSpouseCmd {
     uint8_t kiss_teleport_needed = 0;
     uint8_t kiss_apply_buff = 0;
     uint16_t kiss_buff_skill_idx = kInvalidIndex16;
+    uint8_t want_live_witch_combat = 0; // 1 = keep live faction (+0x36C) + ally combat buff active on LivingTogether Witch
+    uint16_t combat_faction_id = kInvalidIndex16;
+    uint16_t ally_combat_buff_skill_idx = kInvalidIndex16; // Vanilla 'Passive_AllyGroup_NPCAlly' (0x2A + 0x26)
+    uint32_t ally_combat_buff_skill_key = 0;               // SkillInfo + 0x00 key for ctx16 in addPassiveSkillBuff
+    uint16_t player_ally_buff_skill_idx = kInvalidIndex16; // Vanilla 'Passive_PlayerAlly' (0x27 PlayerAlly)
+    uint32_t player_ally_buff_skill_key = 0;               // SkillInfo + 0x00 key for ctx16 in addPassiveSkillBuff
+    uint8_t combat_ally_op = 0;                            // ManageWitchCombatAlly: 1=DespawnLT, 2=SpawnCombatWitch, 3=DespawnCombatWitch
+    uint32_t combat_ally_char_key = 0;                     // CharacterInfo + 0x00 key for combat Witch (charIdx=9)
+    float combat_ally_pos[3] = {0.0f, 0.0f, 0.0f};         // Absolute world-meter XYZ for SpawnParam::setPosition
+    float combat_ally_yaw = 0.0f;                          // Yaw in radians for SpawnParam::setPosition
     uint16_t inject_keys[kMaxRomanceKeysPerCmd] = {};
+    uint32_t nearby_actor_keys[kMaxNearbyCombatProbeKeys] = {};
 };
 
 constexpr size_t kServerCmdSlotCount = 16; // power of 2
@@ -885,6 +928,8 @@ struct NaxServerSpouseCmdSlot {
 struct ServerSpouseFeedback {
     uint8_t kind = 0;
     uint8_t status = 0; // DynamicMirror: 0=ignored,1=appended,2=already-present,3=not-found,4=fault; Summon: 1=summoned,2=not-married,4=fault; Buff: 1=applied,4=fault
+    uint8_t extra_flags = 0; // SpouseCombat: bit0=inPlayerParty, bit1=clearedCivilianPanic, bit2=suppressedOrClearedFear, bit3=fearSuppressActive
+    uint8_t reserved = 0; // SpouseCombat: nearby candidate count probed
     uint16_t primary_key = kInvalidIndex16;
     uint32_t actor_key = 0;
     uint32_t new_count = 0;
@@ -904,8 +949,1323 @@ std::atomic<bool> g_server_syms_ready{false};
 std::atomic<bool> g_server_shutdown{false};
 std::atomic<uint32_t> g_server_cmd_seq{1};
 NaxServerSpouseCmdSlot g_server_cmd_slots[kServerCmdSlotCount]{};
+std::atomic<uint32_t> g_server_session_epoch{1};
+std::atomic<uint32_t> g_active_witch_combat_ally_key{0};
 std::atomic<uint32_t> g_observed_enemy_count{0};
 std::atomic<uint64_t> g_observed_enemy_count_ms{0};
+std::atomic<uint64_t> g_last_calm_follow_ai_ms{0};
+std::atomic<uint32_t> g_observed_combat_candidates{0};
+std::atomic<uint64_t> g_observed_actor_vec_counts{0}; // bits 0..15=v48, 16..31=v58, 32..47=prox, 48..63=v28
+std::atomic<uint64_t> g_observed_spouse_detect_diag{0}; // bits 0..15=c110, 16..31=c114, 32..39=cur_react, 40=has_focus, 48..55=spActFlag
+std::atomic<uint64_t> g_observed_combat_probe_diag{0}; // bits 0..7=found, 8..15=aliveValid, 16..23=anyAggro, 24..31=anyDet, 32..39=sampleType, 40..47=sampleDetReact, 48..55=sampleDead293
+std::atomic<uint64_t> g_observed_spouse_aggro_gate_diag{0}; // bits 0..7=able5, 8..15=s20_1a, 16..23=s58_34, 24..31=spAggroBefore, 32..39=spAggroAfter, 40..47=injectedCnt
+std::atomic<uint32_t> g_observed_live_witch_diag{0}; // bits 0..15=liveFaction36c
+// Step 2 read-only diagnostics:
+//   g_observed_live_witch_ai_diag: bits 0..7=spouseBo40, 8..15=spouseBo41, 16..23=kliffBo40, 24..31=kliffBo41, 32..63=aiState14c
+//   g_observed_spouse_buff_diag:   bits 0..7=cnt2A, 8..15=cnt46, 16..23=cnt47, 24..31=totalActiveBuffs
+std::atomic<uint64_t> g_observed_live_witch_ai_diag{0};
+std::atomic<uint32_t> g_observed_spouse_buff_diag{0};
+std::atomic<uint64_t> g_observed_live_witch_sv_diag{0}; // bits 0..15=svCnt, 16..23=st269, 24..31=allyApplyCnt, 32..63=lastAllyErr
+// Per-combat-tick Witch equip & ShareValue diagnostics:
+//   g_observed_live_witch_equip_diag:   bits 0..7=eqA8, 8..15=isWeaponOut, 16..23=aiCurStateType, 24..31=eq50Cnt, 32..47=eqB0, 48..63=eqB8
+//   g_observed_live_witch_sv_vals_diag: bits 0..31=aiCurStateHash, 32..47=weaponIdxVal(i16), 48..63=battleModeVal(i16)
+std::atomic<uint64_t> g_observed_live_witch_equip_diag{0};
+std::atomic<uint64_t> g_observed_live_witch_sv_vals_diag{0};
+std::atomic<uint32_t> g_observed_live_witch_act_hash{0};
+std::atomic<uint32_t> g_observed_live_witch_upper_act_hash{0};
+
+// v10: Per-school non-damaging caster VFX buff skills pulsed onto the Witch spouse during spells.
+std::atomic<uint16_t> g_witch_cast_vfx_primary_idx[5]{};
+std::atomic<uint32_t> g_witch_cast_vfx_primary_key[5]{};
+std::atomic<uint16_t> g_witch_cast_vfx_secondary_idx[5]{};
+std::atomic<uint32_t> g_witch_cast_vfx_secondary_key[5]{};
+std::atomic<uint32_t> g_active_witch_vfx_actor_key{0u};
+std::atomic<uint16_t> g_active_witch_vfx_idx1{kInvalidIndex16};
+std::atomic<uint32_t> g_active_witch_vfx_key1{0u};
+std::atomic<uint16_t> g_active_witch_vfx_idx2{kInvalidIndex16};
+std::atomic<uint32_t> g_active_witch_vfx_key2{0u};
+std::atomic<uint64_t> g_active_witch_vfx_expire_ms{0ull};
+std::atomic<uint32_t> g_last_witch_vfx_applied_flag{0u};
+std::atomic<uint16_t> g_immune_dmg_skill_idx{kInvalidIndex16};
+std::atomic<uint32_t> g_immune_dmg_skill_key{0u};
+
+void seh_remove_witch_cast_vfx_on_buff_comp(
+    const ResolvedSpouseSymbols& syms,
+    void* buff_comp) noexcept {
+    const uint16_t i1 = g_active_witch_vfx_idx1.exchange(kInvalidIndex16, std::memory_order_acq_rel);
+    const uint32_t k1 = g_active_witch_vfx_key1.exchange(0u, std::memory_order_acq_rel);
+    const uint16_t i2 = g_active_witch_vfx_idx2.exchange(kInvalidIndex16, std::memory_order_acq_rel);
+    const uint32_t k2 = g_active_witch_vfx_key2.exchange(0u, std::memory_order_acq_rel);
+    g_active_witch_vfx_expire_ms.store(0ull, std::memory_order_release);
+    g_active_witch_vfx_actor_key.store(0u, std::memory_order_release);
+    if (!buff_comp || reinterpret_cast<uintptr_t>(buff_comp) < 0x10000u || syms.fn_remove_passive_skill_buff == 0) {
+        return;
+    }
+    using FnRemovePassiveSkillBuff = void(__fastcall*)(void*, const uint16_t*, int32_t, const uint8_t*);
+    auto fn_rem = reinterpret_cast<FnRemovePassiveSkillBuff>(syms.fn_remove_passive_skill_buff);
+    if (i1 != kInvalidIndex16 && k1 != 0u) {
+        __try {
+            alignas(16) uint8_t ctx16[16]{};
+            *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = k1;
+            ctx16[0x08u] = 0x24u;
+            fn_rem(buff_comp, &i1, 1, ctx16);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (i2 != kInvalidIndex16 && k2 != 0u) {
+        __try {
+            alignas(16) uint8_t ctx16[16]{};
+            *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = k2;
+            ctx16[0x08u] = 0x24u;
+            fn_rem(buff_comp, &i2, 1, ctx16);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
+bool seh_buff_comp_has_buff_type(
+    const ResolvedSpouseSymbols& syms,
+    const void* buff_comp,
+    uint8_t want_buff_type) noexcept {
+    if (!buff_comp || reinterpret_cast<uintptr_t>(buff_comp) < 0x10000u ||
+        syms.fn_get_active_buff_entry == 0) {
+        return false;
+    }
+    __try {
+        const auto* bc_bytes = reinterpret_cast<const uint8_t*>(buff_comp);
+        const auto* barr = *reinterpret_cast<const uint8_t* const*>(bc_bytes + 0x58u);
+        const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(bc_bytes + 0x60u);
+        if (!barr || reinterpret_cast<uintptr_t>(barr) < 0x10000u || bcnt == 0u || bcnt > 256u) {
+            return false;
+        }
+        using FnGetBuffObj = const uint8_t*(__fastcall*)(const void*);
+        auto fn_get = reinterpret_cast<FnGetBuffObj>(syms.fn_get_active_buff_entry);
+        for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+            const uint8_t* elem = barr + static_cast<size_t>(bi) * 0x150u;
+            const uint8_t* bobj = fn_get(elem);
+            if (bobj && reinterpret_cast<uintptr_t>(bobj) >= 0x10000u && bobj[0x08u] == want_buff_type) {
+                return true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+bool seh_pulse_witch_cast_vfx_on_spouse(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor,
+    uint32_t spouse_actor_key,
+    uint8_t witch_school,
+    uint32_t default_tag) noexcept {
+    if (!spouse_actor || reinterpret_cast<uintptr_t>(spouse_actor) < 0x10000u ||
+        spouse_actor_key == 0u || witch_school < 1u || witch_school > 4u ||
+        syms.fn_add_passive_skill_buff == 0) {
+        return false;
+    }
+    void* sp_buff_comp = nullptr;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68u);
+        if (comps && reinterpret_cast<uintptr_t>(comps) >= 0x10000u) {
+            sp_buff_comp = *reinterpret_cast<void* const*>(comps + 0xF0u);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        sp_buff_comp = nullptr;
+    }
+    if (!sp_buff_comp || reinterpret_cast<uintptr_t>(sp_buff_comp) < 0x10000u) {
+        return false;
+    }
+    const uint16_t p_idx = g_witch_cast_vfx_primary_idx[witch_school].load(std::memory_order_acquire);
+    const uint32_t p_key = g_witch_cast_vfx_primary_key[witch_school].load(std::memory_order_acquire);
+    if (p_idx == kInvalidIndex16 || p_key == 0u) {
+        return false;
+    }
+
+    // Never stack duplicate VFX buffs on the spouse (passive buffs store 0xFFFF at elem+0xEA):
+    // if our tracked VFX pulse is still attached on this actor (not yet removed by the expiry tick),
+    // extend its timer in place when the school matches, or remove the old school's VFX first.
+    const uint64_t now_vfx_ms = GetTickCount64();
+    const uint32_t cur_vfx_actor = g_active_witch_vfx_actor_key.load(std::memory_order_acquire);
+    const uint16_t cur_vfx_idx = g_active_witch_vfx_idx1.load(std::memory_order_acquire);
+    if (cur_vfx_actor == spouse_actor_key && cur_vfx_idx != kInvalidIndex16) {
+        if (cur_vfx_idx == p_idx) {
+            g_active_witch_vfx_expire_ms.store(now_vfx_ms + 2400ull, std::memory_order_release);
+            return true;
+        }
+        seh_remove_witch_cast_vfx_on_buff_comp(syms, sp_buff_comp);
+    }
+
+    using FnAddPassiveSkillBuff = uint32_t*(__fastcall*)(
+        void*, uint32_t*, const uint16_t*, int32_t, void*, const uint8_t*, uint8_t, uint32_t, uint64_t, uint64_t, uint8_t, uint64_t);
+    auto fn_add = reinterpret_cast<FnAddPassiveSkillBuff>(syms.fn_add_passive_skill_buff);
+    bool applied_any = false;
+    __try {
+        uint32_t err1 = 0u;
+        alignas(16) uint8_t ctx16[16]{};
+        *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = p_key;
+        ctx16[0x08u] = 0x24u;
+        fn_add(sp_buff_comp, &err1, &p_idx, 1, const_cast<uint8_t*>(spouse_actor),
+               ctx16, 0u, default_tag, 0ull, 0ull, 0u, 0ull);
+        if (err1 == 0u) {
+            applied_any = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (applied_any) {
+        g_active_witch_vfx_actor_key.store(spouse_actor_key, std::memory_order_release);
+        g_active_witch_vfx_idx1.store(p_idx, std::memory_order_release);
+        g_active_witch_vfx_key1.store(p_key, std::memory_order_release);
+        g_active_witch_vfx_idx2.store(kInvalidIndex16, std::memory_order_release);
+        g_active_witch_vfx_key2.store(0u, std::memory_order_release);
+        g_active_witch_vfx_expire_ms.store(GetTickCount64() + 2400ull, std::memory_order_release);
+    }
+    return applied_any;
+}
+// Last WitchMagic offensive cast diagnostic:
+//   bits 0..15=hpBeforePermille (0..1000, 0xFFFF=unknown), bits 16..31=hpAfterPermille (0..1000, 0xFFFF=unknown),
+//   bits 32..39=bufBefore, bits 40..47=bufAfter, bits 48..55=method (1=applySelf, 2=b30Spouse, 3=b30Player), bits 56..63=execFlags
+std::atomic<uint64_t> g_observed_witch_cast_diag{0};
+std::atomic<uint32_t> g_live_witch_combat_active_key{0};
+std::atomic<uint32_t> g_observed_primary_enemy_key{0};
+
+struct WitchCastPoseSnapshot {
+    bool active = false;
+    bool native_anim_active = false;
+    WitchSpellKind kind = WitchSpellKind::None;
+    WitchCastStyle style = WitchCastStyle::TempestNova;
+    uint64_t start_ms = 0;
+    uint32_t duration_ms = 1850u;
+    uint32_t release_ms = 0u;
+    Vec3 target_dir{0.0f, 0.0f, -1.0f};
+    bool has_target_dir = false;
+};
+
+struct AtomicWitchCastPoseBox {
+    std::atomic<uint32_t> seq{0};
+    WitchCastPoseSnapshot data{};
+};
+
+AtomicWitchCastPoseBox g_witch_cast_pose_box{};
+std::atomic_flag g_witch_cast_pose_writer_lock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> g_witch_cast_pose_applied_frames{0};
+
+// Immortal static storage for Crimson Desert's native 2_phw Witch spellcasting .paa AnimationResourceHandles.
+// Kept immortal for process lifetime so async AnimationResourceManager loads can never write to freed memory.
+// Complete Pearl Abyss native 2_phw Witch spellcasting .paa clip library (all 14 verified in 0009/0.pamt).
+// Organized into full 4-phase chains: Start (stt) -> Looping Channel (ing) -> Release (att) -> Recovery (end),
+// plus signature finishers (summontornado, explosionshot, fire).
+constexpr size_t kWitchNativeAnimCount = 19u;
+constexpr const char* kWitchNativeAnimPaths[kWitchNativeAnimCount] = {
+    // Chain A: Two-handed Arcane / Elemental Cast (CastingB)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingb_stt_handlr_00.paa",        // 0: stt
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingb_ing_handlr_00.paa",        // 1: ing (loop)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingb_att_03_handlr_00.paa",     // 2: att
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingb_end_handlr_00.paa",        // 3: end
+    // Chain B: Heavy Two-handed Storm / Nova AoE (CastingC)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingc_stt_handlr_00.paa",        // 4: stt
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingc_ing_handlr_00.paa",        // 5: ing (loop)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingc_att_handlr_00.paa",        // 6: att
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingc_end_handlr_00.paa",        // 7: end
+    // Chain C: Directed Blessing / Heal / Bolt (CastingD)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingd_stt_handr_00.paa",         // 8: stt
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingd_ing_handr_00.paa",         // 9: ing (loop)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_skill_move_f_castingd_att_handr_00.paa",         // 10: att
+    // Signature Finishers
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_att_skill_summontornado_move_f_handlr_00.paa",   // 11: tornado
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_att_skill_explosionshot_move_f_handlr_00.paa",   // 12: explosion
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_att_skill_fire_move_f_handlr_00.paa",            // 13: fire wave
+    // Combat Stance, Transitions, and Locomotion (all verified in 0009/0.pamt)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_base_std_idle_00.paa",                           // 14: combat idle (loop)
+    "character/motion/1_pc/2_phw/cd_witch_basic_00_01_nor_base_std_idle_to0101nor_00.paa",                 // 15: enter combat stance
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_base_std_idle_to0001nor_00.paa",                 // 16: exit combat stance
+    "character/motion/1_pc/2_phw/cd_witch_basic_00_01_nor_base_move_run_f_ing_00.paa",                     // 17: combat run (loop)
+    "character/motion/1_pc/2_phw/cd_witch_basic_01_01_nor_base_move_walk_f_ing_00.paa",                    // 18: combat walk (loop)
+};
+struct alignas(8) ImmortalPaStringData {
+    const char* cstr = nullptr; // +0x00
+    uint64_t reserved = 0u;     // +0x08
+    int32_t refcount = -1;      // +0x10 (< 0 = immortal PA::StringData sentinel checked by 0x00424992 & 0x003F9011)
+    uint32_t pad = 0u;          // +0x14
+};
+static_assert(offsetof(ImmortalPaStringData, refcount) == 0x10, "PA::StringData refcount must be at +0x10");
+
+ImmortalPaStringData g_witch_native_anim_pa_str[kWitchNativeAnimCount] = {
+    {kWitchNativeAnimPaths[0], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[1], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[2], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[3], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[4], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[5], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[6], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[7], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[8], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[9], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[10], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[11], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[12], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[13], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[14], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[15], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[16], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[17], 0u, -1, 0u},
+    {kWitchNativeAnimPaths[18], 0u, -1, 0u},
+};
+uint8_t* g_witch_native_anim_res[kWitchNativeAnimCount]{};
+bool g_witch_native_anim_requested[kWitchNativeAnimCount]{};
+bool g_witch_native_anim_logged = false;
+bool g_witch_native_anim_first_play_logged = false;
+uint64_t g_witch_native_anim_diag_ms = 0u;
+
+bool seh_resolve_actor_char_scene(
+    const ResolvedSpouseSymbols& syms,
+    const void* client_actor,
+    uint8_t*& out_char_scene) noexcept {
+    out_char_scene = nullptr;
+    if (!client_actor) return false;
+    __try {
+        const auto* actor = reinterpret_cast<const uint8_t*>(client_actor);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return false;
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x40);
+        if (!scene_comp || reinterpret_cast<uintptr_t>(scene_comp) < 0x10000u) return false;
+        const auto* scene_wrap = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x130);
+        if (!scene_wrap || reinterpret_cast<uintptr_t>(scene_wrap) < 0x10000u) return false;
+        const auto* scene_ptr = *reinterpret_cast<const uint8_t* const*>(scene_wrap);
+        if (!scene_ptr || reinterpret_cast<uintptr_t>(scene_ptr) < 0x10000u) return false;
+        const auto* scene_obj = *reinterpret_cast<const uint8_t* const*>(scene_ptr + 0x08);
+        if (!scene_obj || reinterpret_cast<uintptr_t>(scene_obj) < 0x10000u) return false;
+        const auto* inner_scene_ptr = *reinterpret_cast<const uint8_t* const*>(scene_obj + 0x50);
+        if (!inner_scene_ptr || reinterpret_cast<uintptr_t>(inner_scene_ptr) < 0x10000u) return false;
+        const auto* inner_scene_obj = *reinterpret_cast<const uint8_t* const*>(inner_scene_ptr + 0x08);
+        if (!inner_scene_obj || reinterpret_cast<uintptr_t>(inner_scene_obj) < 0x10000u) return false;
+        if (inner_scene_obj[0x15] != 0u) return false;
+        auto* char_scene = const_cast<uint8_t*>(inner_scene_obj - 0x28u);
+        const uintptr_t cs_vt = *reinterpret_cast<const uintptr_t*>(char_scene);
+        if (cs_vt < syms.module_base || cs_vt >= syms.module_base + syms.image_size) return false;
+        out_char_scene = char_scene;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_char_scene = nullptr;
+        return false;
+    }
+}
+
+void seh_ensure_witch_native_anims_requested(const ResolvedSpouseSymbols& syms) noexcept {
+    if (!syms.can_play_native_witch_anims() || g_server_shutdown.load(std::memory_order_acquire)) {
+        return;
+    }
+    using FnMakePaPath = void(__fastcall*)(void*, const void*);
+    using FnAnimMgrLoad = void*(__fastcall*)(void*, void**, void*, uint8_t, uint8_t, uint8_t);
+    using FnPaPathDtor = void(__fastcall*)(void*);
+    auto fn_path = reinterpret_cast<FnMakePaPath>(syms.fn_make_pa_path);
+    auto fn_load = reinterpret_cast<FnAnimMgrLoad>(syms.fn_anim_mgr_load);
+    auto fn_pdtor = reinterpret_cast<FnPaPathDtor>(syms.fn_pa_path_dtor);
+
+    uint8_t* anim_mgr = nullptr;
+    __try {
+        const auto* res_root = reinterpret_cast<const uint8_t*>(*syms.g_resource_root);
+        if (!res_root || reinterpret_cast<uintptr_t>(res_root) < 0x10000u) return;
+        const auto* sub18 = *reinterpret_cast<const uint8_t* const*>(res_root + 0x18u);
+        if (!sub18 || reinterpret_cast<uintptr_t>(sub18) < 0x10000u) return;
+        anim_mgr = *reinterpret_cast<uint8_t* const*>(sub18 + 0x1018u);
+        if (!anim_mgr || reinterpret_cast<uintptr_t>(anim_mgr) < 0x10000u) return;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+
+    uint32_t loaded_now = 0u;
+    for (size_t i = 0; i < kWitchNativeAnimCount; ++i) {
+        if (g_witch_native_anim_requested[i]) {
+            if (g_witch_native_anim_res[i]) ++loaded_now;
+            continue;
+        }
+        void* pa_path = nullptr;
+        bool path_ready = false;
+        __try {
+            const ImmortalPaStringData* pstr_data = &g_witch_native_anim_pa_str[i];
+            fn_path(&pa_path, &pstr_data);
+            path_ready = true;
+            if (pa_path) {
+                void* out_res = nullptr;
+                fn_load(anim_mgr, &out_res, &pa_path, 0u, 0u, 1u);
+                if (out_res && reinterpret_cast<uintptr_t>(out_res) >= 0x10000u) {
+                    auto* res = reinterpret_cast<uint8_t*>(out_res);
+                    if (res[0x15u] == 0u) {
+                        g_witch_native_anim_res[i] = res;
+                        g_witch_native_anim_requested[i] = true;
+                        ++loaded_now;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (path_ready) {
+            __try {
+                fn_pdtor(&pa_path);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    if (!g_witch_native_anim_logged) {
+        g_witch_native_anim_logged = true;
+        nax::Logger::instance().info(
+            "WitchNativeAnim: AnimationResourceManager=0x%llX requested=%u/%zu clips.",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(anim_mgr)),
+            loaded_now,
+            kWitchNativeAnimCount);
+    }
+}
+
+void seh_release_witch_native_anims(const ResolvedSpouseSymbols& syms) noexcept {
+    using FnCountedPtrRel = void(__fastcall*)(void*);
+    for (size_t i = 0; i < kWitchNativeAnimCount; ++i) {
+        uint8_t* res = g_witch_native_anim_res[i];
+        g_witch_native_anim_res[i] = nullptr;
+        g_witch_native_anim_requested[i] = false;
+        if (!res || reinterpret_cast<uintptr_t>(res) < 0x10000u) {
+            continue;
+        }
+        if (syms.fn_counted_ptr_release != 0) {
+            __try {
+                void* slot = res;
+                reinterpret_cast<FnCountedPtrRel>(syms.fn_counted_ptr_release)(&slot);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    g_witch_native_anim_logged = false;
+    g_witch_native_anim_first_play_logged = false;
+}
+
+bool seh_play_native_witch_anim(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_client,
+    uint8_t clip_idx,
+    float blend_sec,
+    bool loop = false) noexcept {
+    if (!syms.can_play_native_witch_anims() || !spouse_client ||
+        clip_idx >= kWitchNativeAnimCount || g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    seh_ensure_witch_native_anims_requested(syms);
+
+    uint8_t* char_scene = nullptr;
+    if (!seh_resolve_actor_char_scene(syms, spouse_client, char_scene) || !char_scene) {
+        return false;
+    }
+
+    alignas(16) uint8_t desc[0xC0]{};
+    bool desc_ready = false;
+    bool played = false;
+    bool used_sub210 = false;
+    uint32_t dbg_sub210_cnt = 0u;
+    int dbg_ch = 0;
+    float dbg_dur = 0.0f;
+    int fail_reason = 0;
+    int dbg_st_idx = -1;
+    int dbg_st_val = -1;
+    using FnDescCtor = void(__fastcall*)(void*);
+    using FnAnimPlay = void(__fastcall*)(void*, void*, uint8_t);
+    using FnAnimSub210Play = uint32_t(__fastcall*)(void*, void*, uint32_t, uint8_t);
+    using FnCountedPtrRel = void(__fastcall*)(void*);
+
+    __try {
+        auto* anim_res = g_witch_native_anim_res[clip_idx];
+        if (!anim_res || reinterpret_cast<uintptr_t>(anim_res) < 0x10000u || anim_res[0x15u] != 0u) {
+            fail_reason = 1;
+            return false;
+        }
+        const int8_t st_idx = static_cast<int8_t>(anim_res[0xCCu]);
+        dbg_st_idx = static_cast<int>(st_idx);
+        if (st_idx != 0 && st_idx != 1) {
+            fail_reason = 2;
+            return false;
+        }
+        const uint8_t st_val = anim_res[0xA8u + static_cast<size_t>(st_idx)];
+        dbg_st_val = static_cast<int>(st_val);
+        if (st_val != 2u && st_val != 3u) {
+            fail_reason = 3;
+            return false;
+        }
+        dbg_dur = *reinterpret_cast<const float*>(anim_res + 0x8Cu);
+
+        auto* anim_ctrl = *reinterpret_cast<uint8_t* const*>(char_scene + 0x210u);
+        if (!anim_ctrl || reinterpret_cast<uintptr_t>(anim_ctrl) < 0x10000u || anim_ctrl[0x15u] == 1u) {
+            using FnEnsureAnimCtrl = void(__fastcall*)(void*);
+            reinterpret_cast<FnEnsureAnimCtrl>(syms.fn_char_scene_ensure_anim_ctrl)(char_scene);
+            anim_ctrl = *reinterpret_cast<uint8_t* const*>(char_scene + 0x210u);
+        }
+        if (!anim_ctrl || reinterpret_cast<uintptr_t>(anim_ctrl) < 0x10000u || anim_ctrl[0x15u] == 1u) {
+            fail_reason = 4;
+            return false;
+        }
+
+        reinterpret_cast<FnDescCtor>(syms.fn_play_anim_desc_ctor)(desc);
+        desc_ready = true;
+
+        // Populate desc +0x08 with the immortal PA::StringData* (refcount == -1) matching ActionChart callers.
+        *reinterpret_cast<const ImmortalPaStringData**>(desc + 0x08u) = &g_witch_native_anim_pa_str[clip_idx];
+        if (anim_res[0x14u] != 0u) {
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(anim_res + 0x10u));
+        } else {
+            ++(*reinterpret_cast<int32_t*>(anim_res + 0x10u));
+        }
+        anim_res[0x16u] = 1u;
+        *reinterpret_cast<void**>(desc + 0x18u) = anim_res;
+        *reinterpret_cast<float*>(desc + 0x28u) = 1.0f;
+        *reinterpret_cast<float*>(desc + 0x34u) = (blend_sec >= 0.0f && blend_sec <= 0.5f) ? blend_sec : 0.12f;
+        desc[0x41u] = loop ? 1u : 0u; // 1 = seamless channel loop (ing), 0 = one-shot (stt/att/end)
+        desc[0x5Fu] = 1u;
+
+        // Play through anim_ctrl+0x210 (ActionChart layer controller, 0x14331C3B0) using layer 0's actual
+        // channel byte so ActionChart does not ignore or immediately stomp our clip.
+        uint8_t* sub210 = *reinterpret_cast<uint8_t* const*>(anim_ctrl + 0x210u);
+        if (syms.fn_anim_sub210_play != 0 && sub210 && reinterpret_cast<uintptr_t>(sub210) >= 0x10000u) {
+            const uint32_t layer_cnt = *reinterpret_cast<const uint32_t*>(sub210 + 0x10u);
+            const auto* layers = *reinterpret_cast<const uint8_t* const*>(sub210 + 0x08u);
+            dbg_sub210_cnt = layer_cnt;
+            if (layer_cnt > 0u && layers && reinterpret_cast<uintptr_t>(layers) >= 0x10000u) {
+                const int8_t ch = static_cast<int8_t>(layers[0]);
+                dbg_ch = static_cast<int>(ch);
+                if (ch >= 0) {
+                    desc[0x00u] = static_cast<uint8_t>(ch);
+                    const uint32_t play_id =
+                        reinterpret_cast<FnAnimSub210Play>(syms.fn_anim_sub210_play)(sub210, desc, 0u, 0u);
+                    if (play_id != 0xFFFFFFFFu) {
+                        used_sub210 = true;
+                        played = true;
+                    }
+                }
+            }
+        }
+        if (!played) {
+            desc[0x00u] = 0u;
+            reinterpret_cast<FnAnimPlay>(syms.fn_anim_ctrl_play)(anim_ctrl, desc, 1u);
+            played = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fail_reason = 5;
+        played = false;
+    }
+
+    if (desc_ready) {
+        __try {
+            auto fn_rel = reinterpret_cast<FnCountedPtrRel>(syms.fn_counted_ptr_release);
+            fn_rel(desc + 0x18u);
+            fn_rel(desc + 0x88u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (played && !g_witch_native_anim_first_play_logged) {
+        g_witch_native_anim_first_play_logged = true;
+        nax::Logger::instance().info(
+            "WitchNativeAnim: first play clip=%u via=%s sub210Cnt=%u ch=%d dur=%.2fs.",
+            static_cast<unsigned>(clip_idx),
+            used_sub210 ? "sub210" : "raw_ch0",
+            dbg_sub210_cnt,
+            dbg_ch,
+            static_cast<double>(dbg_dur));
+    }
+    if (!played && fail_reason != 0) {
+        const uint64_t now = GetTickCount64();
+        if (now - g_witch_native_anim_diag_ms >= 3000u) {
+            g_witch_native_anim_diag_ms = now;
+            nax::Logger::instance().info(
+                "WitchNativeAnim: play skipped clip=%u reason=%d stIdx=%d stVal=%d",
+                static_cast<unsigned>(clip_idx),
+                fail_reason,
+                dbg_st_idx,
+                dbg_st_val);
+        }
+    }
+    return played;
+}
+
+void write_witch_cast_pose_snapshot(const WitchCastPoseSnapshot& src) noexcept {
+    int spins = 0;
+    while (g_witch_cast_pose_writer_lock.test_and_set(std::memory_order_acquire)) {
+        if (g_server_shutdown.load(std::memory_order_acquire) && ++spins >= 64) {
+            return;
+        }
+        YieldProcessor();
+    }
+    const uint32_t s = g_witch_cast_pose_box.seq.load(std::memory_order_relaxed);
+    g_witch_cast_pose_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_witch_cast_pose_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_witch_cast_pose_box.seq.store(s + 2u, std::memory_order_release);
+    g_witch_cast_pose_writer_lock.clear(std::memory_order_release);
+}
+
+bool read_witch_cast_pose_snapshot(WitchCastPoseSnapshot& out) noexcept {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint32_t s1 = g_witch_cast_pose_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const WitchCastPoseSnapshot tmp = g_witch_cast_pose_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_witch_cast_pose_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
+}
+
+struct WitchCombatStanceSnapshot {
+    bool active = false;
+    uint64_t enter_ms = 0;
+    uint64_t exit_ms = 0;
+    Vec3 threat_dir{0.0f, 0.0f, -1.0f};
+    bool has_threat_dir = false;
+};
+
+struct AtomicWitchCombatStanceBox {
+    std::atomic<uint32_t> seq{0};
+    WitchCombatStanceSnapshot data{};
+};
+
+AtomicWitchCombatStanceBox g_witch_combat_stance_box{};
+std::atomic_flag g_witch_combat_stance_writer_lock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> g_witch_stance_pose_applied_frames{0};
+
+struct WitchLiveHandsSnapshot {
+    bool valid = false;
+    uint64_t updated_ms = 0u;
+    Vec3 l_hand_rel{0.0f, 1.15f, 0.25f}; // World-axis meter offset from spouse feet (Bip01/world_mat)
+    Vec3 r_hand_rel{0.0f, 1.15f, 0.25f};
+    Vec3 mid_hand_rel{0.0f, 1.15f, 0.25f};
+};
+
+struct AtomicWitchLiveHandsBox {
+    std::atomic<uint32_t> seq{0};
+    WitchLiveHandsSnapshot data{};
+};
+
+AtomicWitchLiveHandsBox g_witch_live_hands_box{};
+std::atomic_flag g_witch_live_hands_writer_lock = ATOMIC_FLAG_INIT;
+
+void write_witch_live_hands_snapshot(const WitchLiveHandsSnapshot& src) noexcept {
+    int spins = 0;
+    while (g_witch_live_hands_writer_lock.test_and_set(std::memory_order_acquire)) {
+        if (g_server_shutdown.load(std::memory_order_acquire) && ++spins >= 64) {
+            return;
+        }
+        YieldProcessor();
+    }
+    const uint32_t s = g_witch_live_hands_box.seq.load(std::memory_order_relaxed);
+    g_witch_live_hands_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_witch_live_hands_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_witch_live_hands_box.seq.store(s + 2u, std::memory_order_release);
+    g_witch_live_hands_writer_lock.clear(std::memory_order_release);
+}
+
+bool read_witch_live_hands_snapshot(WitchLiveHandsSnapshot& out) noexcept {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint32_t s1 = g_witch_live_hands_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const WitchLiveHandsSnapshot tmp = g_witch_live_hands_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_witch_live_hands_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
+}
+
+using FnGetEffectInfoByIdx = const void*(__fastcall*)(void* effect_info_mgr, uint16_t effect_idx);
+using FnEffectDescCtor = void(__fastcall*)(void* desc_1e8);
+using FnEffectDescInitFromInfo = void(__fastcall*)(void* desc_1e8, uint64_t unused_rdx, const void* eff_data, const void* eff_info);
+using FnEffectDescSetTransform = void(__fastcall*)(void* desc_1e8, const float* world_pos3, const float* world_rot4, const float* scale3, const float* origin_pos3);
+using FnEffectDescDtor = void(__fastcall*)(void* desc_1e8);
+using FnClientAddEffectEntry = void(__fastcall*)(void* effect_ctrl, void* add_req_210);
+using FnClientRemoveEffect = void(__fastcall*)(void* effect_ctrl, const uint32_t* effect_key, uint32_t tag_id, uint8_t immediate);
+using FnEffectVecGrow50 = void(__fastcall*)(void* effect_ctrl_plus_50, uint32_t cur_cnt);
+using FnEffectDescMoveCtor = void(__fastcall*)(void* dst_1e8, void* src_1e8);
+
+// Native 0x210-byte ClientSceneEffectCtrl::AddEffectRequest (verified from 0x0075CFC2..0x0075D145).
+struct alignas(16) NativeClientAddEffectRequest {
+    uint32_t effect_key = 0u;      // +0x00
+    uint32_t tag_id = 0u;          // +0x04
+    uint16_t flags_08 = 0u;        // +0x08
+    uint16_t pad_0a = 0u;          // +0x0A
+    float    offset[3]{0.0f, 0.0f, 0.0f}; // +0x0C..+0x17
+    uint8_t  desc[0x1E8]{};        // +0x18..+0x1FF (EffectSpawnDesc)
+    uint16_t state_200 = 0x0509u;  // +0x200 (low byte cleared to 0 right before addEffectEntry)
+    uint16_t pad_202 = 0u;         // +0x202
+    uint32_t reserved_204 = 0u;    // +0x204
+    uint32_t reserved_208 = 0u;    // +0x208
+    uint8_t  flag_20c = 0u;        // +0x20C
+    uint8_t  pad_20d[3]{};         // +0x20D..+0x20F
+};
+static_assert(sizeof(NativeClientAddEffectRequest) == 0x210, "NativeClientAddEffectRequest must be 0x210 bytes");
+
+void make_spell_direction_quat(const Vec3& dir_in, float out_quat[4]) noexcept {
+    const Vec3 d = vec_normalize(dir_in, Vec3{0.0f, 0.0f, 1.0f});
+    const float yaw = std::atan2(d.x, d.z);
+    const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
+    const float pitch = -std::atan2(d.y, (horiz > 1e-4f) ? horiz : 1e-4f);
+    const float hy = yaw * 0.5f;
+    const float hp = pitch * 0.5f;
+    const float cy = std::cos(hy);
+    const float sy = std::sin(hy);
+    const float cp = std::cos(hp);
+    const float sp = std::sin(hp);
+    // q = q_yaw(Y) * q_pitch(X)
+    out_quat[0] = cy * sp;
+    out_quat[1] = sy * cp;
+    out_quat[2] = -sy * sp;
+    out_quat[3] = cy * cp;
+}
+
+bool is_valid_ptr(const void* p) noexcept {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    return v >= 0x10000ull && v < 0x00007FFFFFFFFFFFull;
+}
+
+bool seh_lookup_effect_info_idx_by_key(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t effect_key,
+    uint16_t& out_idx,
+    uint8_t* out_fail_stage = nullptr) noexcept {
+    out_idx = kInvalidIndex16;
+    if (!syms.g_effect_info_mgr || effect_key == 0u) {
+        if (out_fail_stage) *out_fail_stage = 1u;
+        return false;
+    }
+    __try {
+        const auto* mgr = reinterpret_cast<const uint8_t*>(*syms.g_effect_info_mgr);
+        if (!is_valid_ptr(mgr)) {
+            if (out_fail_stage) *out_fail_stage = 2u;
+            return false;
+        }
+        const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(mgr + 0x58);
+        if (bucket_cnt == 0u || bucket_cnt > 1048576u) {
+            if (out_fail_stage) *out_fail_stage = 2u;
+            return false;
+        }
+        const auto* buckets = *reinterpret_cast<const uint8_t* const*>(mgr + 0x68);
+        const auto* nodes = *reinterpret_cast<const uint8_t* const* const*>(mgr + 0x70);
+        if (!is_valid_ptr(buckets) || !is_valid_ptr(nodes)) {
+            if (out_fail_stage) *out_fail_stage = 2u;
+            return false;
+        }
+
+        const uint32_t bidx = effect_key % bucket_cnt;
+        const uint8_t* bucket = buckets + (static_cast<size_t>(bidx) << 8);
+        const uint32_t n = *reinterpret_cast<const uint32_t*>(bucket);
+        if (n == 0u || n > 30u) {
+            if (out_fail_stage) *out_fail_stage = 3u;
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t k = *reinterpret_cast<const uint32_t*>(bucket + 8u + static_cast<size_t>(i) * 8u);
+            if (k != effect_key) continue;
+            const uint32_t node_idx = *reinterpret_cast<const uint32_t*>(bucket + 12u + static_cast<size_t>(i) * 8u);
+            if (node_idx >= 1048576u) continue;
+            const uint8_t* node = nodes[node_idx];
+            if (!is_valid_ptr(node)) continue;
+            if (*reinterpret_cast<const uint32_t*>(node + 4u) == effect_key) {
+                const uint16_t idx = *reinterpret_cast<const uint16_t*>(node + 8u);
+                if (idx != kInvalidIndex16) {
+                    out_idx = idx;
+                    if (out_fail_stage) *out_fail_stage = 0u;
+                    return true;
+                }
+            }
+        }
+        if (out_fail_stage) *out_fail_stage = 3u;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_fail_stage) *out_fail_stage = 9u;
+        return false;
+    }
+}
+
+bool seh_push_effect_desc_to_ctrl_50_locked(
+    const ResolvedSpouseSymbols& syms,
+    void* effect_ctrl,
+    void* desc_1e8,
+    uint8_t* out_fail_stage) noexcept {
+    if (!effect_ctrl || !desc_1e8 || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock ||
+        !syms.fn_effect_vec_grow_50 || !syms.fn_effect_desc_move_ctor ||
+        syms.code_base == 0u || syms.code_size == 0u) {
+        if (out_fail_stage) *out_fail_stage = 7u;
+        return false;
+    }
+    struct LocalWriteLockGuard {
+        void* lock_ptr = nullptr;
+        uint8_t priority_flag = 0;
+        uint8_t pad[7] = {};
+    };
+    LocalWriteLockGuard wguard{};
+    bool locked = false;
+    bool pushed = false;
+    __try {
+        void* eff_actor = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(effect_ctrl) + 8u);
+        if (!is_valid_ptr(eff_actor)) {
+            if (out_fail_stage) *out_fail_stage = 7u;
+            return false;
+        }
+        void* actor_lock = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(eff_actor) + 8u);
+        if (!is_valid_ptr(actor_lock)) {
+            if (out_fail_stage) *out_fail_stage = 7u;
+            return false;
+        }
+        const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+        if (!is_valid_ptr(lock_vt) ||
+            lock_vt[3] < syms.code_base || lock_vt[3] >= syms.code_base + syms.code_size ||
+            lock_vt[4] < syms.code_base || lock_vt[4] >= syms.code_base + syms.code_size ||
+            lock_vt[6] < syms.code_base || lock_vt[6] >= syms.code_base + syms.code_size ||
+            lock_vt[8] < syms.code_base || lock_vt[8] >= syms.code_base + syms.code_size) {
+            if (out_fail_stage) *out_fail_stage = 7u;
+            return false;
+        }
+        reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, actor_lock, 1u);
+        locked = (wguard.lock_ptr != nullptr);
+        if (!locked) {
+            if (out_fail_stage) *out_fail_stage = 7u;
+            return false;
+        }
+        __try {
+            // Exact ActionChart one-shot world-space combat VFX push verified at 0x0080AA06..0x0080AA48
+            // and 0x005E2059..0x005E20A6: grow effect_ctrl+0x50 vector if full, move-construct 0x1E8 desc,
+            // increment count at +0x58, and set actor component dirty flag 5 via eff_actor->vt[+0x1B0].
+            auto* ctrl_b = reinterpret_cast<uint8_t*>(effect_ctrl);
+            uint32_t cur_cnt = *reinterpret_cast<uint32_t*>(ctrl_b + 0x58);
+            const uint32_t cur_cap = *reinterpret_cast<uint32_t*>(ctrl_b + 0x5C);
+            if (cur_cnt >= cur_cap) {
+                reinterpret_cast<FnEffectVecGrow50>(syms.fn_effect_vec_grow_50)(ctrl_b + 0x50, cur_cnt);
+                cur_cnt = *reinterpret_cast<uint32_t*>(ctrl_b + 0x58);
+            }
+            auto* buf = *reinterpret_cast<uint8_t**>(ctrl_b + 0x50);
+            const uint32_t post_cap = *reinterpret_cast<uint32_t*>(ctrl_b + 0x5C);
+            if (!is_valid_ptr(buf) || cur_cnt >= post_cap) {
+                if (out_fail_stage) *out_fail_stage = 8u;
+                return false;
+            }
+            void* dst_slot = buf + static_cast<size_t>(cur_cnt) * 0x1E8u;
+            reinterpret_cast<FnEffectDescMoveCtor>(syms.fn_effect_desc_move_ctor)(dst_slot, desc_1e8);
+            *reinterpret_cast<uint32_t*>(ctrl_b + 0x58) = cur_cnt + 1u;
+
+            const auto* avt = *reinterpret_cast<const uintptr_t* const*>(eff_actor);
+            if (is_valid_ptr(avt)) {
+                const uintptr_t fn_wake = avt[0x1B0 / 8];
+                if (fn_wake >= syms.code_base && fn_wake < syms.code_base + syms.code_size) {
+                    using FnSetCompUpdateFlag = void(__fastcall*)(void* actor, uint8_t flag_idx, uint8_t enable);
+                    reinterpret_cast<FnSetCompUpdateFlag>(fn_wake)(eff_actor, 5u, 1u);
+                }
+            }
+            pushed = true;
+        } __finally {
+            if (wguard.lock_ptr) {
+                reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&wguard);
+                wguard.lock_ptr = nullptr;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_fail_stage) *out_fail_stage = 9u;
+        pushed = false;
+    }
+    return pushed;
+}
+
+bool seh_spawn_client_world_effect(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* host_client_actor,
+    uint32_t effect_key,
+    uint32_t tag_id,
+    const float world_pos[3],
+    const float world_rot[4],
+    float uniform_scale,
+    bool free_world_space,
+    uint8_t* out_fail_stage = nullptr,
+    uint16_t* out_eff_idx = nullptr) noexcept {
+    (void)tag_id;
+    if (out_fail_stage) *out_fail_stage = 0u;
+    if (out_eff_idx) *out_eff_idx = kInvalidIndex16;
+    if (!syms.can_spawn_client_vfx() || !is_valid_ptr(host_client_actor) || effect_key == 0u ||
+        !world_pos || !world_rot) {
+        if (out_fail_stage) *out_fail_stage = 1u;
+        return false;
+    }
+    if (!std::isfinite(world_pos[0]) || !std::isfinite(world_pos[1]) || !std::isfinite(world_pos[2]) ||
+        !std::isfinite(world_rot[0]) || !std::isfinite(world_rot[1]) ||
+        !std::isfinite(world_rot[2]) || !std::isfinite(world_rot[3])) {
+        if (out_fail_stage) *out_fail_stage = 1u;
+        return false;
+    }
+    uint16_t effect_idx = kInvalidIndex16;
+    uint8_t lookup_fail = 0u;
+    if (!seh_lookup_effect_info_idx_by_key(syms, effect_key, effect_idx, &lookup_fail)) {
+        if (out_fail_stage) *out_fail_stage = lookup_fail;
+        return false;
+    }
+    if (out_eff_idx) *out_eff_idx = effect_idx;
+    __try {
+        void* eff_mgr = *syms.g_effect_info_mgr;
+        if (!is_valid_ptr(eff_mgr)) {
+            if (out_fail_stage) *out_fail_stage = 2u;
+            return false;
+        }
+
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(host_client_actor + 0x68);
+        if (!is_valid_ptr(scene_comp)) {
+            if (out_fail_stage) *out_fail_stage = 4u;
+            return false;
+        }
+        void* effect_ctrl = *reinterpret_cast<void* const*>(scene_comp + 0x60);
+        if (!is_valid_ptr(effect_ctrl)) {
+            if (out_fail_stage) *out_fail_stage = 4u;
+            return false;
+        }
+
+        const auto* eff_info = reinterpret_cast<const uint8_t*>(
+            reinterpret_cast<FnGetEffectInfoByIdx>(syms.fn_get_effect_info_by_idx)(eff_mgr, effect_idx));
+        if (!is_valid_ptr(eff_info)) {
+            if (out_fail_stage) *out_fail_stage = 5u;
+            return false;
+        }
+        const uint32_t data_cnt = *reinterpret_cast<const uint32_t*>(eff_info + 0x18);
+        const void* eff_data = *reinterpret_cast<const void* const*>(eff_info + 0x10);
+        if (data_cnt == 0u || !is_valid_ptr(eff_data)) {
+            if (out_fail_stage) *out_fail_stage = 6u;
+            return false;
+        }
+
+        alignas(16) uint8_t desc[0x1E8]{};
+        reinterpret_cast<FnEffectDescCtor>(syms.fn_effect_desc_ctor)(desc);
+        bool ok = false;
+        __try {
+            reinterpret_cast<FnEffectDescInitFromInfo>(syms.fn_effect_desc_init_from_info)(
+                desc, 0ull, eff_data, eff_info);
+            // Verified at 0x0080A72E..0x0080A7D5: free world-space mode flags (desc+0x43=1, desc+0x38=3)
+            // MUST be set BEFORE FnEffectDescSetTransform, and arg2 (rdx) is the local offset ({0,0,0})
+            // while arg5 ([rsp+0x20]) is the world-space position (sector*1000 + pos) so coords are not doubled.
+            if (free_world_space) {
+                desc[0x43] = 1u;
+                desc[0x38] = 3u;
+            }
+            const float sc = (std::isfinite(uniform_scale) && uniform_scale > 0.1f && uniform_scale < 5.0f)
+                ? uniform_scale
+                : 1.0f;
+            const float zero_offset[3] = {0.0f, 0.0f, 0.0f};
+            const float scale3[3] = {sc, sc, sc};
+            reinterpret_cast<FnEffectDescSetTransform>(syms.fn_effect_desc_set_transform)(
+                desc, free_world_space ? zero_offset : world_pos, world_rot, scale3, world_pos);
+            desc[0x198] |= 4u;
+            desc[0x1E4] = reinterpret_cast<const uint8_t*>(eff_data)[0x128];
+
+            ok = seh_push_effect_desc_to_ctrl_50_locked(syms, effect_ctrl, desc, out_fail_stage);
+        } __finally {
+            reinterpret_cast<FnEffectDescDtor>(syms.fn_effect_desc_dtor)(desc);
+        }
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_fail_stage) *out_fail_stage = 9u;
+        return false;
+    }
+}
+
+bool seh_remove_client_effect(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* host_client_actor,
+    uint32_t effect_key,
+    uint32_t tag_id) noexcept {
+    if (!syms.fn_client_remove_effect || !is_valid_ptr(host_client_actor) || effect_key == 0u) {
+        return false;
+    }
+    __try {
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(host_client_actor + 0x68);
+        if (!is_valid_ptr(scene_comp)) return false;
+        void* effect_ctrl = *reinterpret_cast<void* const*>(scene_comp + 0x60);
+        if (!is_valid_ptr(effect_ctrl)) return false;
+        uint32_t key_copy = effect_key;
+        reinterpret_cast<FnClientRemoveEffect>(syms.fn_client_remove_effect)(effect_ctrl, &key_copy, tag_id, 1u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const uint8_t* seh_find_any_client_actor_by_key(
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint32_t target_key) noexcept {
+    if (target_key == 0u) return nullptr;
+    if (self_player && target_key == self_actor_key) {
+        return self_player;
+    }
+    if (!is_valid_ptr(actor_mgr)) return nullptr;
+    const uint8_t* container = nullptr;
+    __try {
+        container = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(actor_mgr) + 0x08);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        container = nullptr;
+    }
+    if (!is_valid_ptr(container)) return nullptr;
+    static constexpr size_t kVecOffsets[3] = {0x58u, 0x48u, 0x28u};
+    for (const size_t voff : kVecOffsets) {
+        const uint8_t* found = nullptr;
+        __try {
+            auto* const* arr = *reinterpret_cast<uint8_t* const* const*>(container + voff);
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(container + voff + 0x08u);
+            if (is_valid_ptr(arr) && cnt > 0u && cnt <= 65536u) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint8_t* a = arr[i];
+                    if (is_valid_ptr(a) && *reinterpret_cast<const uint32_t*>(a + 0x60) == target_key) {
+                        found = a;
+                        break;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            found = nullptr;
+        }
+        if (found) return found;
+    }
+    return nullptr;
+}
+
+void write_witch_combat_stance_snapshot(const WitchCombatStanceSnapshot& src) noexcept {
+    int spins = 0;
+    while (g_witch_combat_stance_writer_lock.test_and_set(std::memory_order_acquire)) {
+        if (g_server_shutdown.load(std::memory_order_acquire) && ++spins >= 64) {
+            return;
+        }
+        YieldProcessor();
+    }
+    const uint32_t s = g_witch_combat_stance_box.seq.load(std::memory_order_relaxed);
+    g_witch_combat_stance_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_witch_combat_stance_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_witch_combat_stance_box.seq.store(s + 2u, std::memory_order_release);
+    g_witch_combat_stance_writer_lock.clear(std::memory_order_release);
+}
+
+bool read_witch_combat_stance_snapshot(WitchCombatStanceSnapshot& out) noexcept {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint32_t s1 = g_witch_combat_stance_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        const WitchCombatStanceSnapshot tmp = g_witch_combat_stance_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_witch_combat_stance_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return true;
+        }
+        YieldProcessor();
+    }
+    return false;
+}
+
+constexpr uint32_t kSvHashWeaponIndex = 0x270BA611u; // _weaponIndex
+constexpr uint32_t kSvHashBattleMode  = 0xBB86C5A3u; // _battleMode
+constexpr int32_t  kAiWeaponIndexMagicCaster = 28; // 0x1C: native humanoid AI magic-casting weapon mode
+constexpr uint32_t kWitchBuffLevelDetectReactionBattle = 4u; // DetectReaction = Battle
+constexpr uint32_t kWitchBuffLevelBattleOrderRanged = 2u;    // BattleOrder = Ranged
+constexpr uint16_t kWitchCharWeaponTypeMagic = 6995u;        // 0x1B53: Wizard/Magic weapon type
+constexpr uint32_t kWitchShareValueHashCombat = 0xBDD59AC5u; // Humanoid combat ShareValue profile
+constexpr uint32_t kWitchProjPrimaryKey = 1000018u;          // 0x000F4252: primary magic projectile key
+// v17: Grounded magic-casting ShareValue group hash (0x782AFECC) for CharacterInfo +0x228/+0x230,
+// deliberately omitting levitation group 0x51F2BB5D so Witch spouses stay grounded.
+alignas(16) uint32_t g_witch_magic_sv_groups[1] = { 0x782AFECCu };
+
+uint32_t witch_school_elemental_proj_key(WitchSchool school) noexcept {
+    switch (school) {
+        case WitchSchool::Power:    return 1000152u; // Fire projectile (0x000F42D8)
+        case WitchSchool::Wisdom:   return 1000399u; // Frost/Ice projectile (0x000F43CF)
+        case WitchSchool::Goodness: return 1001939u; // Snow/Wind projectile (0x000F49D3)
+        case WitchSchool::Modesty:  return 1000416u; // Dark/Abyss projectile (0x000F43E0)
+        default:                    return 1000399u;
+    }
+}
+
+struct WitchCasterExtraBackup {
+    uint16_t char_idx = kInvalidIndex16;
+    bool valid = false;
+    uint8_t orig_battle_order_23 = 3u;
+    uint16_t orig_detect_60 = 1u;
+    uint32_t orig_proj_178 = 0u;
+    uint32_t orig_proj_17c = 0u;
+};
+constexpr size_t kMaxWitchCasterExtraBackups = 8u;
+WitchCasterExtraBackup g_witch_caster_extra_backups[kMaxWitchCasterExtraBackups]{};
+
+WitchCasterExtraBackup* find_or_alloc_witch_extra_backup(uint16_t char_idx) noexcept {
+    if (char_idx == kInvalidIndex16) return nullptr;
+    for (size_t i = 0; i < kMaxWitchCasterExtraBackups; ++i) {
+        if (g_witch_caster_extra_backups[i].valid && g_witch_caster_extra_backups[i].char_idx == char_idx) {
+            return &g_witch_caster_extra_backups[i];
+        }
+    }
+    for (size_t i = 0; i < kMaxWitchCasterExtraBackups; ++i) {
+        if (!g_witch_caster_extra_backups[i].valid) {
+            g_witch_caster_extra_backups[i].char_idx = char_idx;
+            return &g_witch_caster_extra_backups[i];
+        }
+    }
+    return nullptr;
+}
+
+struct LiveWitchCombatBackup {
+    uint32_t actor_key = 0;
+    uint32_t session_epoch = 0;
+    uint16_t orig_status_faction_36c = kInvalidIndex16;
+    uint8_t orig_detect_b40 = 0;
+    uint16_t applied_ally_buff_skill_idx = kInvalidIndex16;
+    uint32_t applied_ally_buff_skill_key = 0;
+    uint16_t applied_player_ally_skill_idx = kInvalidIndex16;
+    uint32_t applied_player_ally_skill_key = 0;
+    bool has_buff_level_dr = false;
+    BuffLevelDesc active_buff_level_dr{};
+    bool has_buff_level_bo = false;
+    BuffLevelDesc active_buff_level_bo{};
+    uint64_t last_buff_level_apply_ms = 0;
+    bool logged_buff_level_dr = false;
+    bool logged_buff_level_bo = false;
+    uint32_t last_logged_dr_err = 0xFFFFFFFEu;
+    uint32_t last_logged_bo_err = 0xFFFFFFFEu;
+    uint32_t weapon_sv_key_hash = 0;     // _battleMode (0xBB86C5A3)
+    int32_t orig_weapon_sv_val = 0;
+    bool has_weapon_sv_backup = false;
+    uint32_t weapon_idx_sv_key_hash = 0; // _weaponIndex (0x270BA611)
+    int32_t orig_weapon_idx_sv_val = 0;
+    bool has_weapon_idx_sv_backup = false;
+    bool logged_weapon_idx_sv = false;
+    uint64_t last_ally_buff_apply_ms = 0;
+    uint8_t ally_buff_apply_cnt = 0;
+    bool has_faction_backup = false;
+    bool has_detect_backup = false;
+    bool ai_reinit_done = false;
+    uint8_t ai_reinit_attempts = 0;
+    bool equip_default_done = false;
+    uint8_t equip_default_attempts = 0;
+};
+
+std::atomic_flag g_live_witch_combat_lock = ATOMIC_FLAG_INIT;
+LiveWitchCombatBackup g_live_witch_combat_state{};
+
+inline void lock_live_witch_combat() noexcept {
+    while (g_live_witch_combat_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+inline void unlock_live_witch_combat() noexcept {
+    g_live_witch_combat_lock.clear(std::memory_order_release);
+}
+std::atomic<uint64_t> g_observed_spouse_vt_rvas{0};        // low32=vt_rva, high32=fn188_rva
+std::atomic<uint32_t> g_observed_spouse_fn2a0_rva{0};
+std::atomic<uint32_t> g_observed_spouse_vt_logged{0};
+std::atomic<uint64_t> g_observed_spouse_able5_fields{0};   // bits 0..7=has_c40, 8..15=b3dc, 16..47=a90, 48..55=able5_before, 56..63=able5_after
+std::atomic<uint32_t> g_observed_spouse_able5_logged{0};
+
+// v2.0.1+: Zero-code-patch cloned-vtable wrapper on the married Witch spouse's ServerNpc (vt=0x060D8978)
+// overriding slot 49 (+0x188 = 0x02D1A010) when dl==5 so all 160 ServerAI/Aggro engine checks pass (able5=1)
+// without mutating actor+0x90 (0x90100000). Self-restores in vt[0] destructor and on Passive/disable/shutdown.
+constexpr size_t kSpouseActorCopySlots = 256u;
+alignas(16) uintptr_t g_spouse_actor_vt_buf[kSpouseActorCopySlots + 1u]{};
+std::atomic<void*> g_spouse_actor_hook_obj{nullptr};
+std::atomic<uintptr_t> g_spouse_actor_orig_vt{0};
+std::atomic<uint8_t> g_spouse_able5_unlock_active{0};
+
+void* __fastcall nax_spouse_actor_dtor(void* self, uint32_t flags) noexcept {
+    const uintptr_t orig_vt = g_spouse_actor_orig_vt.load(std::memory_order_acquire);
+    if (self && orig_vt != 0) {
+        void* expected_obj = self;
+        if (g_spouse_actor_hook_obj.compare_exchange_strong(expected_obj, nullptr, std::memory_order_acq_rel)) {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID*>(self),
+                reinterpret_cast<PVOID>(orig_vt),
+                reinterpret_cast<PVOID>(&g_spouse_actor_vt_buf[1]));
+        }
+    }
+    if (orig_vt != 0) {
+        using FnDtor = void*(__fastcall*)(void*, uint32_t);
+        const uintptr_t orig_dtor = *reinterpret_cast<const uintptr_t*>(orig_vt);
+        if (orig_dtor != 0) {
+            return reinterpret_cast<FnDtor>(orig_dtor)(self, flags);
+        }
+    }
+    return self;
+}
+
+uint8_t __fastcall nax_spouse_actor_check_able(void* self, uint8_t mode) noexcept {
+    if ((mode == 5u || mode == 1u || mode == 0u) && self &&
+        g_spouse_able5_unlock_active.load(std::memory_order_acquire) != 0u &&
+        g_spouse_actor_hook_obj.load(std::memory_order_acquire) == self) {
+        __try {
+            const auto* a = reinterpret_cast<const uint8_t*>(self);
+            const auto* info = *reinterpret_cast<const uint8_t* const*>(a + 0x88u);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(a + 0x68u);
+            if (info && reinterpret_cast<uintptr_t>(info) >= 0x10000u && info[1] != 7u &&
+                comps && reinterpret_cast<uintptr_t>(comps) >= 0x10000u) {
+                const auto* c20 = *reinterpret_cast<const uint8_t* const*>(comps + 0x20u);
+                const auto* c40 = *reinterpret_cast<const uint8_t* const*>(comps + 0x40u);
+                const auto* c1a0 = *reinterpret_cast<const uint8_t* const*>(comps + 0x1A0u);
+                const bool alive_ok = (!c20 || reinterpret_cast<uintptr_t>(c20) < 0x10000u || c20[0x293u] == 0u);
+                const bool c40_ok = (c40 && reinterpret_cast<uintptr_t>(c40) >= 0x10000u);
+                const bool c1a0_ok = (!c1a0 || reinterpret_cast<uintptr_t>(c1a0) < 0x10000u || c1a0[0x3DCu] == 0u);
+                if (alive_ok && c40_ok && c1a0_ok) {
+                    // Match normal combat ServerNpc (a90 == 0): mode 5/1 -> 1, mode 0 -> 0 (verified at 0x02D1A085).
+                    return (mode == 0u) ? 0u : 1u;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    const uintptr_t orig_vt = g_spouse_actor_orig_vt.load(std::memory_order_acquire);
+    if (orig_vt != 0) {
+        using FnAble = uint8_t(__fastcall*)(void*, uint8_t);
+        const uintptr_t orig_fn = reinterpret_cast<const uintptr_t*>(orig_vt)[0x188u / 8u];
+        if (orig_fn != 0) {
+            return reinterpret_cast<FnAble>(orig_fn)(self, mode);
+        }
+    }
+    return 0u;
+}
+
+void seh_restore_spouse_able5_hook_global() noexcept {
+    g_spouse_able5_unlock_active.store(0u, std::memory_order_release);
+    void* hooked = g_spouse_actor_hook_obj.exchange(nullptr, std::memory_order_acq_rel);
+    const uintptr_t orig_vt = g_spouse_actor_orig_vt.load(std::memory_order_acquire);
+    if (!hooked || orig_vt == 0) {
+        return;
+    }
+    __try {
+        InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID*>(hooked),
+            reinterpret_cast<PVOID>(orig_vt),
+            reinterpret_cast<PVOID>(&g_spouse_actor_vt_buf[1]));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+std::atomic<uint64_t> g_observed_stage_diag_player{0}; // bit63=has80, bit62=has88, bit61=hasA0D8, low32=stageId30
+std::atomic<uint64_t> g_observed_stage_diag_spouse{0}; // bit63=has80, bit62=has88, low32=stageId30
+
+struct SpouseFearDiagSnap {
+    uint32_t actor_key = 0;
+    uint32_t ai_s0_hash = 0;
+    uint32_t ai_sub0_hash = 0;
+    uint32_t ai_s1_hash = 0;
+    uint32_t ai_sub1_hash = 0;
+    uint32_t ai_state_14c = 0;
+    uint32_t act_dw0 = 0;
+    uint32_t act_dw4 = 0;
+    uint32_t act_dw8 = 0;
+    uint32_t act_dwc = 0;
+    uint8_t act_f0 = 0xFFu;
+    uint8_t sp_bo40 = 0xFFu;
+    uint8_t sp_bo41 = 0xFFu;
+    uint8_t st_269 = 0xFFu;
+    uint8_t buff_cnt = 0;
+    uint8_t buff_list_cnt = 0;
+    uint8_t buff_types[24]{};
+    uint16_t buff_sidx[24]{};
+    uint16_t c110 = 0xFFFFu;
+    uint16_t c112 = 0xFFFFu;
+    uint16_t c114 = 0xFFFFu;
+    char act_name[64]{};
+    bool valid = false;
+};
+
+struct AtomicSpouseFearDiagBox {
+    std::atomic<uint32_t> seq{0};
+    SpouseFearDiagSnap data{};
+};
+AtomicSpouseFearDiagBox g_spouse_fear_diag_box{};
+std::atomic_flag g_spouse_fear_diag_lock = ATOMIC_FLAG_INIT;
+
+void write_spouse_fear_diag(const SpouseFearDiagSnap& src) noexcept {
+    while (g_spouse_fear_diag_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    const uint32_t s = g_spouse_fear_diag_box.seq.load(std::memory_order_relaxed);
+    g_spouse_fear_diag_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_spouse_fear_diag_box.data = src;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_spouse_fear_diag_box.seq.store(s + 2u, std::memory_order_release);
+    g_spouse_fear_diag_lock.clear(std::memory_order_release);
+}
+
+bool read_spouse_fear_diag(SpouseFearDiagSnap& out) noexcept {
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t s1 = g_spouse_fear_diag_box.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            _mm_pause();
+            continue;
+        }
+        const SpouseFearDiagSnap tmp = g_spouse_fear_diag_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_spouse_fear_diag_box.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = tmp;
+            return tmp.valid;
+        }
+    }
+    return false;
+}
+
+struct SuppressedDetectBackup {
+    uint32_t actor_key = 0;
+    uint16_t orig_110 = kInvalidIndex16;
+    uint16_t orig_112 = kInvalidIndex16;
+    uint16_t orig_114 = kInvalidIndex16;
+    uint16_t applied_110 = kInvalidIndex16;
+    uint16_t applied_112 = kInvalidIndex16;
+    uint16_t applied_114 = kInvalidIndex16;
+    uint8_t orig_b40 = 0xFFu;
+    bool cleared_110_112 = false;
+    bool overrode_110_112 = false;
+    bool overrode_114 = false;
+    bool overrode_b40 = false;
+    bool applied_bo_buff = false;
+    BuffLevelDesc active_bo_buff{};
+    uint64_t last_bo_apply_ms = 0;
+    uint32_t last_bo_err = 0xFFFFFFFEu;
+    bool logged_bo = false;
+    bool applied_immune_buff = false;
+    uint16_t applied_immune_sidx = kInvalidIndex16;
+    uint32_t applied_immune_skey = 0u;
+    uint64_t last_immune_apply_ms = 0;
+    bool logged_immune = false;
+};
+
+uint64_t seh_read_server_tick_for_buff_level(const ResolvedSpouseSymbols& syms) noexcept;
+std::atomic_flag g_suppressed_detect_lock = ATOMIC_FLAG_INIT;
+SuppressedDetectBackup g_suppressed_detect_state{};
+std::atomic<uint32_t> g_suppressed_detect_actor_key{0};
+
+void lock_suppressed_detect() noexcept {
+    while (g_suppressed_detect_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_suppressed_detect() noexcept {
+    g_suppressed_detect_lock.clear(std::memory_order_release);
+}
 
 alignas(16) uint8_t g_spouse_handler_storage[kMaxServerHandlerSize] = {};
 uintptr_t g_spouse_handler_vtable_storage[kServerHandlerVtableSlots + 1] = {};
@@ -1022,6 +2382,379 @@ bool is_in_module(uintptr_t va, uintptr_t module_base, uint32_t image_size) noex
 bool is_in_range(uintptr_t va, uintptr_t base, size_t size) noexcept {
     if (!va || !base || size == 0) return false;
     return va >= base && (va - base) < size;
+}
+
+bool is_in_engine_code(const ResolvedSpouseSymbols& syms, uintptr_t va) noexcept {
+    return is_in_range(va, syms.code_base, syms.code_size) ||
+           is_in_range(va, syms.ecode_base, syms.ecode_size);
+}
+
+void seh_release_actor_read_lock(void* lock_holder) noexcept;
+
+// Reads MSVC x64 RTTI class name from an object's vtable[-1] CompleteObjectLocator (zero heap alloc, SEH-protected).
+bool seh_read_msvc_rtti_name_from_vt(
+    const ResolvedSpouseSymbols& syms,
+    const uintptr_t* vt,
+    char* out_buf,
+    size_t out_cap) noexcept {
+    if (!out_buf || out_cap < 2u) return false;
+    out_buf[0] = '\0';
+    if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u || syms.module_base == 0 || syms.image_size == 0) {
+        return false;
+    }
+    __try {
+        const uintptr_t col_va = vt[-1];
+        if (!is_in_module(col_va, syms.module_base, syms.image_size)) {
+            return false;
+        }
+        const auto* col = reinterpret_cast<const uint8_t*>(col_va);
+        const uint32_t sig = *reinterpret_cast<const uint32_t*>(col + 0x00u);
+        if (sig != 1u) return false; // MSVC x64 RVA-based COL
+        const uint32_t td_rva = *reinterpret_cast<const uint32_t*>(col + 0x0Cu);
+        if (td_rva == 0u || td_rva + 0x20u >= syms.image_size) {
+            return false;
+        }
+        const char* raw = reinterpret_cast<const char*>(syms.module_base + td_rva + 0x10u);
+        size_t start = 0u;
+        if (raw[0] == '.' && raw[1] == '?' && raw[2] == 'A' && (raw[3] == 'V' || raw[3] == 'U')) {
+            start = 4u;
+        }
+        size_t out_len = 0u;
+        for (size_t i = start; out_len + 1u < out_cap && i < start + 120u; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(raw[i]);
+            if (ch == 0u) break;
+            if (ch < 0x20u || ch >= 0x7Fu) {
+                out_buf[0] = '\0';
+                return false;
+            }
+            if (ch == '@' && raw[i + 1u] == '@') break;
+            out_buf[out_len++] = static_cast<char>(ch);
+        }
+        out_buf[out_len] = '\0';
+        return out_len > 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_buf[0] = '\0';
+        return false;
+    }
+}
+
+void seh_dump_actor_comps_rtti_once(
+    const ResolvedSpouseSymbols& syms,
+    const char* side_tag,
+    const uint8_t* actor,
+    uint32_t actor_key) noexcept {
+    if (!actor || reinterpret_cast<uintptr_t>(actor) < 0x10000u) return;
+    const uint8_t* comps = nullptr;
+    uintptr_t actor_vt_rva = 0u;
+    char actor_rtti[96]{};
+    __try {
+        const auto* avt = *reinterpret_cast<const uintptr_t* const*>(actor);
+        if (avt && is_in_module(reinterpret_cast<uintptr_t>(avt), syms.module_base, syms.image_size)) {
+            actor_vt_rva = reinterpret_cast<uintptr_t>(avt) - syms.module_base;
+            seh_read_msvc_rtti_name_from_vt(syms, avt, actor_rtti, sizeof(actor_rtti));
+        }
+        comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        comps = nullptr;
+    }
+    nax::Logger::instance().info(
+        "PathACompRtti [%s] actor=0x%X vt=0x%X rtti='%s' comps=0x%llX:",
+        side_tag, actor_key, static_cast<unsigned>(actor_vt_rva), actor_rtti,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(comps)));
+    if (!comps || reinterpret_cast<uintptr_t>(comps) < 0x10000u) return;
+
+    char line[768]{};
+    size_t pos = 0u;
+    for (uint32_t off = 0x00u; off <= 0x1F8u; off += 8u) {
+        void* comp = nullptr;
+        uintptr_t vt_rva = 0u;
+        char rtti[80]{};
+        bool ok = false;
+        __try {
+            comp = *reinterpret_cast<void* const*>(comps + off);
+            if (comp && reinterpret_cast<uintptr_t>(comp) >= 0x10000u) {
+                const auto* vt = *reinterpret_cast<const uintptr_t* const*>(comp);
+                const uintptr_t vt_va = reinterpret_cast<uintptr_t>(vt);
+                if (vt && vt_va >= 0x10000u) {
+                    if (is_in_module(vt_va, syms.module_base, syms.image_size)) {
+                        vt_rva = vt_va - syms.module_base;
+                    }
+                    seh_read_msvc_rtti_name_from_vt(syms, vt, rtti, sizeof(rtti));
+                    ok = true;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        if (!ok) continue;
+        if (pos + 128u >= sizeof(line)) {
+            nax::Logger::instance().info("  PathAComp [%s]: %s", side_tag, line);
+            pos = 0u;
+            line[0] = '\0';
+        }
+        const int n = std::snprintf(line + pos, sizeof(line) - pos, "%s+0x%X(vt=0x%X,'%s')",
+            pos ? " " : "", off, static_cast<unsigned>(vt_rva), rtti);
+        if (n > 0) pos += static_cast<size_t>(n);
+    }
+    if (pos > 0u) {
+        nax::Logger::instance().info("  PathAComp [%s]: %s", side_tag, line);
+    }
+}
+
+bool seh_read_u64_safe(const void* addr, uint64_t& out) noexcept {
+    out = 0ull;
+    if (!addr || reinterpret_cast<uintptr_t>(addr) < 0x10000u) return false;
+    __try {
+        out = *reinterpret_cast<const uint64_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = 0ull;
+        return false;
+    }
+}
+
+bool seh_read_u32_safe(const void* addr, uint32_t& out) noexcept {
+    out = 0u;
+    if (!addr || reinterpret_cast<uintptr_t>(addr) < 0x10000u) return false;
+    __try {
+        out = *reinterpret_cast<const uint32_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = 0u;
+        return false;
+    }
+}
+
+void seh_probe_vt_rva_and_slots(
+    const ResolvedSpouseSymbols& syms,
+    const uintptr_t* vt,
+    uintptr_t& out_rva,
+    uint32_t& out_slots) noexcept {
+    out_rva = 0u;
+    out_slots = 0u;
+    const uintptr_t vt_va = reinterpret_cast<uintptr_t>(vt);
+    if (!vt || !is_in_module(vt_va, syms.module_base, syms.image_size)) return;
+    out_rva = vt_va - syms.module_base;
+    __try {
+        while (out_slots < 300u && is_in_engine_code(syms, vt[out_slots])) {
+            ++out_slots;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool seh_probe_subobj_vt_rva(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* obj,
+    uint32_t off,
+    uintptr_t& out_vt_rva) noexcept {
+    out_vt_rva = 0u;
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) return false;
+    __try {
+        const uintptr_t sub = *reinterpret_cast<const uintptr_t*>(obj + off);
+        if (sub < 0x10000u || sub >= 0x00007FFFFFFFFFFFull || (sub & 7u) != 0u) return false;
+        const uintptr_t svt = *reinterpret_cast<const uintptr_t*>(sub);
+        if (!is_in_module(svt, syms.module_base, syms.image_size)) return false;
+        const uintptr_t fn0 = *reinterpret_cast<const uintptr_t*>(svt);
+        if (!is_in_engine_code(syms, fn0)) return false;
+        out_vt_rva = svt - syms.module_base;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_vt_rva = 0u;
+        return false;
+    }
+}
+
+void* seh_acquire_actor_read_lock_safe(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* actor) noexcept {
+    if (!actor || reinterpret_cast<uintptr_t>(actor) < 0x10000u || syms.fn_actor_read_lock == 0) return nullptr;
+    void* rlock = nullptr;
+    __try {
+        void* alock = *reinterpret_cast<void* const*>(actor + 0x08u);
+        if (alock && reinterpret_cast<uintptr_t>(alock) >= 0x10000u) {
+            const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(alock);
+            if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, alock);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        rlock = nullptr;
+    }
+    return rlock;
+}
+
+void seh_dump_server_ac_and_ai_detail(
+    const ResolvedSpouseSymbols& syms,
+    const char* phase_tag,
+    const uint8_t* spouse_actor,
+    uint32_t actor_key,
+    const uintptr_t* known_orig_ac_vt = nullptr,
+    const uintptr_t* known_orig_ai_vt = nullptr) noexcept {
+    if (!spouse_actor || reinterpret_cast<uintptr_t>(spouse_actor) < 0x10000u || syms.fn_actor_read_lock == 0) return;
+
+    void* rlock = seh_acquire_actor_read_lock_safe(syms, spouse_actor);
+    if (!rlock) {
+        nax::Logger::instance().info(
+            "PathAActionChart [%s] actor=0x%X failed to acquire read lock.", phase_tag, actor_key);
+        return;
+    }
+
+    uint64_t comps_va = 0ull;
+    uint64_t act_comp_va = 0ull;
+    uint64_t ai_comp_va = 0ull;
+    const uint8_t* act_comp = nullptr;
+    const uint8_t* act_info = nullptr;
+    const uint8_t* ai_comp = nullptr;
+    const uint8_t* ai48 = nullptr;
+    const uint8_t* st_b0 = nullptr;
+
+    uintptr_t ac_cur_vt_rva = 0u;
+    uintptr_t ac_orig_vt_rva = 0u;
+    uint32_t ac_vt_slots = 0u;
+    uint32_t ac_cur_slots = 0u;
+
+    uintptr_t ai_cur_vt_rva = 0u;
+    uintptr_t ai_orig_vt_rva = 0u;
+    uint32_t ai_vt_slots = 0u;
+    uint32_t ai_cur_slots = 0u;
+
+    uint32_t info_dwords[24]{};
+    uint32_t s1_dwords[8]{};
+    char ac_subvts[512]{};
+    char info_strs[512]{};
+    char ai_subvts[512]{};
+    char s1_name[64]{};
+    uint64_t ac_q88 = 0ull;
+    uint64_t ac_q90 = 0ull;
+    uint64_t ah_q00 = 0ull;
+    uint64_t ah_q08 = 0ull;
+
+    if (seh_read_u64_safe(spouse_actor + 0x68u, comps_va) && comps_va >= 0x10000ull) {
+        const auto* comps = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(comps_va));
+        if (seh_read_u64_safe(comps + 0x40u, act_comp_va) && act_comp_va >= 0x10000ull) {
+            act_comp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(act_comp_va));
+        }
+        if (seh_read_u64_safe(comps + 0x58u, ai_comp_va) && ai_comp_va >= 0x10000ull) {
+            ai_comp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ai_comp_va));
+        }
+    }
+
+    if (act_comp) {
+        uint64_t vt_va = 0ull;
+        if (seh_read_u64_safe(act_comp, vt_va) && vt_va >= 0x10000ull) {
+            seh_probe_vt_rva_and_slots(syms, reinterpret_cast<const uintptr_t*>(static_cast<uintptr_t>(vt_va)), ac_cur_vt_rva, ac_cur_slots);
+        }
+        if (known_orig_ac_vt) {
+            seh_probe_vt_rva_and_slots(syms, known_orig_ac_vt, ac_orig_vt_rva, ac_vt_slots);
+        } else {
+            ac_orig_vt_rva = ac_cur_vt_rva;
+            ac_vt_slots = ac_cur_slots;
+        }
+        size_t apos = 0u;
+        for (uint32_t off = 0x08u; off <= 0x180u && apos + 36u < sizeof(ac_subvts); off += 8u) {
+            uintptr_t sub_rva = 0u;
+            if (seh_probe_subobj_vt_rva(syms, act_comp, off, sub_rva)) {
+                const int n = std::snprintf(ac_subvts + apos, sizeof(ac_subvts) - apos, "%s+0x%X:0x%X",
+                    apos ? " " : "", off, static_cast<unsigned>(sub_rva));
+                if (n > 0) apos += static_cast<size_t>(n);
+            }
+        }
+        seh_read_u64_safe(act_comp + 0x88u, ac_q88);
+        seh_read_u64_safe(act_comp + 0x90u, ac_q90);
+        if (ac_q88 >= 0x10000ull) {
+            const auto* act_holder = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ac_q88));
+            seh_read_u64_safe(act_holder + 0x00u, ah_q00);
+            seh_read_u64_safe(act_holder + 0x08u, ah_q08);
+            uint64_t info_va = 0ull;
+            if (ah_q00 != 0ull && ah_q08 != 0ull && seh_read_u64_safe(act_holder + 0x10u, info_va) && info_va >= 0x10000ull) {
+                act_info = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(info_va));
+            }
+        }
+        if (act_info) {
+            for (uint32_t i = 0; i < 24u; ++i) {
+                seh_read_u32_safe(act_info + static_cast<size_t>(i) * 4u, info_dwords[i]);
+            }
+            size_t ipos = 0u;
+            for (uint32_t off = 0x00u; off <= 0x180u && ipos + 64u < sizeof(info_strs); off += 8u) {
+                char sbuf[48]{};
+                if (seh_read_pa_or_cstr(act_info + off, sbuf, sizeof(sbuf)) && sbuf[0] != '\0') {
+                    const int n = std::snprintf(info_strs + ipos, sizeof(info_strs) - ipos, "%s+0x%X:'%s'",
+                        ipos ? " " : "", off, sbuf);
+                    if (n > 0) ipos += static_cast<size_t>(n);
+                }
+            }
+        }
+    }
+
+    if (ai_comp) {
+        uint64_t vt_va = 0ull;
+        if (seh_read_u64_safe(ai_comp, vt_va) && vt_va >= 0x10000ull) {
+            seh_probe_vt_rva_and_slots(syms, reinterpret_cast<const uintptr_t*>(static_cast<uintptr_t>(vt_va)), ai_cur_vt_rva, ai_cur_slots);
+        }
+        if (known_orig_ai_vt) {
+            seh_probe_vt_rva_and_slots(syms, known_orig_ai_vt, ai_orig_vt_rva, ai_vt_slots);
+        } else {
+            ai_orig_vt_rva = ai_cur_vt_rva;
+            ai_vt_slots = ai_cur_slots;
+        }
+        size_t ipos = 0u;
+        for (uint32_t off = 0x08u; off <= 0xB8u && ipos + 36u < sizeof(ai_subvts); off += 8u) {
+            uintptr_t sub_rva = 0u;
+            if (seh_probe_subobj_vt_rva(syms, ai_comp, off, sub_rva)) {
+                const int n = std::snprintf(ai_subvts + ipos, sizeof(ai_subvts) - ipos, "%s+0x%X:0x%X",
+                    ipos ? " " : "", off, static_cast<unsigned>(sub_rva));
+                if (n > 0) ipos += static_cast<size_t>(n);
+            }
+        }
+        uint64_t ai48_va = 0ull;
+        if (seh_read_u64_safe(ai_comp + 0x48u, ai48_va) && ai48_va >= 0x10000ull) {
+            ai48 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ai48_va));
+            uint64_t stb0_va = 0ull;
+            if (seh_read_u64_safe(ai48 + 0xB0u, stb0_va) && stb0_va >= 0x10000ull) {
+                st_b0 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(stb0_va));
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    seh_read_u32_safe(st_b0 + static_cast<size_t>(i) * 4u, s1_dwords[i]);
+                }
+                static constexpr size_t kNameOffs[6] = {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u};
+                for (size_t ni = 0u; ni < 6u; ++ni) {
+                    if (seh_read_pa_or_cstr(st_b0 + kNameOffs[ni], s1_name, sizeof(s1_name)) && s1_name[0] != '\0') {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    seh_release_actor_read_lock(rlock);
+
+    nax::Logger::instance().info(
+        "PathAActionChart [%s] actor=0x%X acComp=0x%llX curVt=0x%X origVt=0x%X(slots=%u) q88=0x%llX q90=0x%llX subVts=[%s]",
+        phase_tag, actor_key,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(act_comp)),
+        static_cast<unsigned>(ac_cur_vt_rva), static_cast<unsigned>(ac_orig_vt_rva), ac_vt_slots,
+        static_cast<unsigned long long>(ac_q88), static_cast<unsigned long long>(ac_q90), ac_subvts);
+    nax::Logger::instance().info(
+        "PathAActionInfo [%s] actInfo=0x%llX dw0..7=[%X %X %X %X %X %X %X %X] dw8..15=[%X %X %X %X %X %X %X %X] dw16..23=[%X %X %X %X %X %X %X %X] strs=[%s]",
+        phase_tag, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(act_info)),
+        info_dwords[0], info_dwords[1], info_dwords[2], info_dwords[3],
+        info_dwords[4], info_dwords[5], info_dwords[6], info_dwords[7],
+        info_dwords[8], info_dwords[9], info_dwords[10], info_dwords[11],
+        info_dwords[12], info_dwords[13], info_dwords[14], info_dwords[15],
+        info_dwords[16], info_dwords[17], info_dwords[18], info_dwords[19],
+        info_dwords[20], info_dwords[21], info_dwords[22], info_dwords[23],
+        info_strs);
+    nax::Logger::instance().info(
+        "PathAAiComp [%s] aiComp=0x%llX curVt=0x%X origVt=0x%X(slots=%u) ai48=0x%llX s1=0x%llX s1dw=[%X %X %X %X %X %X %X %X] s1nm='%s' subVts=[%s]",
+        phase_tag,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ai_comp)),
+        static_cast<unsigned>(ai_cur_vt_rva), static_cast<unsigned>(ai_orig_vt_rva), ai_vt_slots,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ai48)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(st_b0)),
+        s1_dwords[0], s1_dwords[1], s1_dwords[2], s1_dwords[3],
+        s1_dwords[4], s1_dwords[5], s1_dwords[6], s1_dwords[7],
+        s1_name, ai_subvts);
 }
 
 bool is_executable_code_ptr(uintptr_t va) noexcept {
@@ -1254,6 +2987,244 @@ bool seh_read_char_job_fields(const uint8_t* char_info, bool& out_is_marriageabl
     __try {
         out_is_marriageable = (char_info[0x20] != 0);
         out_npc_idx = *reinterpret_cast<const uint16_t*>(char_info + kCharInfoNpcIdxOffset);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct CharAiProfileSnapshot {
+    uint8_t ctype = 0;
+    uint8_t b23 = 0;
+    uint16_t tri74 = 0;
+    uint16_t flg78 = 0;
+    uint16_t det1b0 = 0;
+    uint16_t det1b2 = 0;
+    uint32_t ai_cc = 0;
+    uint32_t ai_d8 = 0;
+    uint32_t act_e0 = 0;
+};
+
+namespace {
+void seh_read_witch_diag_fields(
+    const uint8_t* ptr,
+    uint32_t& out_cc,
+    uint16_t& out_sock84,
+    uint16_t& out_eq9e,
+    uint16_t& out_w260,
+    uint16_t& out_det60,
+    uint32_t& out_eq2a0_cnt) noexcept {
+    __try {
+        out_cc = *reinterpret_cast<const uint32_t*>(ptr + 0xCCu);
+        out_sock84 = *reinterpret_cast<const uint16_t*>(ptr + 0x84u);
+        out_eq9e = *reinterpret_cast<const uint16_t*>(ptr + 0x9Eu);
+        out_w260 = *reinterpret_cast<const uint16_t*>(ptr + 0x260u);
+        out_det60 = *reinterpret_cast<const uint16_t*>(ptr + 0x60u);
+        out_eq2a0_cnt = *reinterpret_cast<const uint32_t*>(ptr + 0x2A0u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+uint8_t seh_probe_skill_combat_buff_types(
+    const uint8_t* sk_ptr,
+    uint32_t& out_cnt,
+    uint8_t out_types[8],
+    uint32_t out_p90[8],
+    uint32_t out_p94[8]) noexcept {
+    out_cnt = 0;
+    uint8_t hit_mask = 0;
+    __try {
+        const uint32_t lvl_cnt = *reinterpret_cast<const uint32_t*>(sk_ptr + 0x20u);
+        const auto* lvls = *reinterpret_cast<const uint8_t* const*>(sk_ptr + 0x30u);
+        if (lvl_cnt >= 1u && lvl_cnt <= 64u && lvls && reinterpret_cast<uintptr_t>(lvls) >= 0x10000u) {
+            const auto* const* barr = *reinterpret_cast<const uint8_t* const* const*>(lvls + 0x00u);
+            const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(lvls + 0x08u);
+            if (barr && reinterpret_cast<uintptr_t>(barr) >= 0x10000u && bcnt >= 1u && bcnt <= 32u) {
+                for (uint32_t bj = 0; bj < bcnt; ++bj) {
+                    const uint8_t* bo = barr[bj];
+                    if (!bo || reinterpret_cast<uintptr_t>(bo) < 0x10000u) continue;
+                    const uint8_t bt = bo[0x08u];
+                    if (bt == 0x2Au) hit_mask |= 1u;
+                    else if (bt == 0x46u) hit_mask |= 2u;
+                    else if (bt == 0x47u) hit_mask |= 4u;
+                    else if (bt == 0x27u) hit_mask |= 8u;
+                    if (out_cnt < 8u) {
+                        out_types[out_cnt] = bt;
+                        out_p90[out_cnt] = *reinterpret_cast<const uint32_t*>(bo + 0x90u);
+                        out_p94[out_cnt] = *reinterpret_cast<const uint32_t*>(bo + 0x94u);
+                        ++out_cnt;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hit_mask = 0;
+        out_cnt = 0;
+    }
+    return hit_mask;
+}
+} // namespace
+
+bool seh_read_u16_at_offset(const uint8_t* ptr, size_t off, uint16_t& out_val) noexcept {
+    out_val = kInvalidIndex16;
+    if (!ptr) return false;
+    __try {
+        out_val = *reinterpret_cast<const uint16_t*>(ptr + off);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_val = kInvalidIndex16;
+        return false;
+    }
+}
+
+bool seh_read_ptr_at_offset(const uint8_t* ptr, size_t off, void*& out_val) noexcept {
+    out_val = nullptr;
+    if (!ptr) return false;
+    __try {
+        out_val = *reinterpret_cast<void* const*>(ptr + off);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_val = nullptr;
+        return false;
+    }
+}
+
+bool seh_read_witch_combat_source_fields(
+    const uint8_t* char_info,
+    WitchCombatRuntimePatch& io_patch) noexcept {
+    if (!char_info) return false;
+    __try {
+        // Read only from combat Witch (idx=9, same skeleton family and identical +0xCC=0xA17A8F3E):
+        // +0x60 (_detectReactionInfo), +0x78/+0x7A/+0x8C/+0x98 (combat ActionCharts),
+        // +0x80 (_factionInfo), +0x84 (_socketFileName), +0x9E (_equipInfo),
+        // +0xD8 (_aiScriptPathFocusHash), +0xE0 (_defaultActionActionIndex),
+        // +0xFC (_shareValueNameHash), +0x228/+0x230 (_defaultShareValueIndex),
+        // +0x260 (_characterWeaponType), +0x298/+0x2A0 (_equipItemInfoList).
+        io_patch.ref_witch_char_info = char_info;
+        const uint16_t det60 = *reinterpret_cast<const uint16_t*>(char_info + 0x60u);
+        const uint16_t ac78 = *reinterpret_cast<const uint16_t*>(char_info + 0x78u);
+        const uint16_t ac7a = *reinterpret_cast<const uint16_t*>(char_info + 0x7Au);
+        const uint16_t faction = *reinterpret_cast<const uint16_t*>(char_info + 0x80u);
+        const uint16_t sock84 = *reinterpret_cast<const uint16_t*>(char_info + 0x84u);
+        const uint16_t ac8c = *reinterpret_cast<const uint16_t*>(char_info + 0x8Cu);
+        const uint16_t ac98 = *reinterpret_cast<const uint16_t*>(char_info + 0x98u);
+        const uint16_t eq9e = *reinterpret_cast<const uint16_t*>(char_info + 0x9Eu);
+        const uint32_t focus_d8 = *reinterpret_cast<const uint32_t*>(char_info + 0xD8u);
+        const uint32_t def_act_e0 = *reinterpret_cast<const uint32_t*>(char_info + 0xE0u);
+        const uint32_t sv_fc = *reinterpret_cast<const uint32_t*>(char_info + 0xFCu);
+        const uint64_t sv_ptr_228 = *reinterpret_cast<const uint64_t*>(char_info + 0x228u);
+        const uint64_t sv_cnt_230 = *reinterpret_cast<const uint64_t*>(char_info + 0x230u);
+        const uint64_t eq_ptr_298 = *reinterpret_cast<const uint64_t*>(char_info + 0x298u);
+        const uint64_t eq_cnt_2a0 = *reinterpret_cast<const uint64_t*>(char_info + 0x2A0u);
+        io_patch.ref_witch_ai_cc = *reinterpret_cast<const uint32_t*>(char_info + 0xCCu);
+        io_patch.action_chart_78 = ac78;
+        io_patch.action_chart_7a = ac7a;
+        io_patch.action_chart_8c = ac8c;
+        io_patch.action_chart_98 = ac98;
+        io_patch.ai_focus_hash_d8 = focus_d8;
+        io_patch.default_action_e0 = def_act_e0;
+        io_patch.has_witch_action_charts =
+            (ac78 != kInvalidIndex16 && ac7a != kInvalidIndex16 && ac8c != kInvalidIndex16);
+        io_patch.ref_witch_socket_84 = sock84;
+        io_patch.ref_witch_equip_info_9e = eq9e;
+        io_patch.ref_witch_weapon_260 = *reinterpret_cast<const uint16_t*>(char_info + 0x260u);
+        io_patch.ref_witch_equip_list_298_ptr = eq_ptr_298;
+        io_patch.ref_witch_equip_list_2a0_cnt = eq_cnt_2a0;
+        io_patch.has_witch_equip_profile = (eq9e != kInvalidIndex16);
+        if (det60 != kInvalidIndex16 && sv_fc != 0u) {
+            io_patch.detect_reaction_60 = det60;
+            io_patch.share_value_hash_fc = sv_fc;
+            io_patch.default_sv_ptr_228 = sv_ptr_228;
+            io_patch.default_sv_cnt_230 = sv_cnt_230;
+            io_patch.has_witch_ai_preset = true;
+        }
+        if (faction != kInvalidIndex16) {
+            io_patch.faction_80 = faction;
+            io_patch.has_faction = true;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint32_t seh_read_char_equip_list(
+    uint64_t list_ptr,
+    uint64_t list_cnt_cap,
+    CharacterEquipmentData* out_items,
+    uint32_t max_items) noexcept {
+    if (list_ptr < 0x10000ull || !out_items || max_items == 0u) {
+        return 0u;
+    }
+    const uint32_t cnt = static_cast<uint32_t>(list_cnt_cap & 0xFFFFFFFFull);
+    if (cnt == 0u || cnt > 32u) {
+        return 0u;
+    }
+    const uint32_t n = std::min<uint32_t>(cnt, max_items);
+    __try {
+        const auto* src = reinterpret_cast<const CharacterEquipmentData*>(static_cast<uintptr_t>(list_ptr));
+        for (uint32_t i = 0; i < n; ++i) {
+            out_items[i] = src[i];
+        }
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+bool seh_apply_witch_brave_combat_fields(
+    PatchedCharTableEntry& entry,
+    bool enable,
+    const WitchCombatRuntimePatch* /*patch*/,
+    WitchSchool /*school*/ = WitchSchool::None) noexcept {
+    if (!entry.char_info_ptr) return false;
+    __try {
+        // Patch only +0x1B0 (_characterInfoOverridableFlags_Origin=0) with direct per-entry backup/restore.
+        // Keep +0x23 (_battleOrderType) at vanilla 3 (NonBattle): any battle order < 3 (Melee=0, Range=1,
+        // NoOrderBattle=2) causes LivingTogether ServerNpc AI to enter spAct=2 (0x2FAC22EC/0xCFFF126B/0x4EA7F942)
+        // and loop reaching behind her back to draw a weapon that fn2A0=ret0 can never unsheathe.
+        auto* p23 = reinterpret_cast<uint8_t*>(entry.char_info_ptr + 0x23u);
+        auto* p1b0 = reinterpret_cast<uint16_t*>(entry.char_info_ptr + 0x1B0u);
+
+        if (!entry.has_combat_ai_backup) {
+            entry.orig_battle_order_23 = *p23;
+            entry.orig_det1b0 = *p1b0;
+            entry.has_combat_ai_backup = true;
+        }
+
+        if (enable) {
+            if (*p1b0 != 0u || !entry.combat_ai_patched) {
+                *p1b0 = 0u;
+                entry.combat_ai_patched = true;
+                return true;
+            }
+            return false;
+        } else if (entry.combat_ai_patched) {
+            *p23 = entry.orig_battle_order_23;
+            *p1b0 = entry.orig_det1b0;
+            entry.combat_ai_patched = false;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_read_char_ai_profile(const uint8_t* char_info, CharAiProfileSnapshot& out) noexcept {
+    out = {};
+    if (!char_info) return false;
+    __try {
+        out.ctype = char_info[0x01];
+        out.b23 = char_info[0x23];
+        out.tri74 = *reinterpret_cast<const uint16_t*>(char_info + 0x74);
+        out.flg78 = *reinterpret_cast<const uint16_t*>(char_info + 0x78);
+        out.ai_cc = *reinterpret_cast<const uint32_t*>(char_info + 0xCC);
+        out.ai_d8 = *reinterpret_cast<const uint32_t*>(char_info + 0xD8);
+        out.act_e0 = *reinterpret_cast<const uint32_t*>(char_info + 0xE0);
+        out.det1b0 = *reinterpret_cast<const uint16_t*>(char_info + 0x1B0);
+        out.det1b2 = *reinterpret_cast<const uint16_t*>(char_info + 0x1B2);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1820,13 +3791,18 @@ struct ActorWriteLockGuard {
 };
 
 void seh_release_actor_write_lock(const ResolvedSpouseSymbols& syms, ActorWriteLockGuard& guard) noexcept {
+    void* lp = guard.lock_ptr;
+    if (!lp) {
+        return;
+    }
     __try {
-        if (!guard.lock_ptr || !syms.fn_actor_write_unlock) {
-            return;
+        if (syms.fn_actor_write_unlock) {
+            reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&guard);
         }
-        reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&guard);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    guard.lock_ptr = nullptr;
+    guard.priority_flag = 0;
 }
 
 // Acquires the target actor's exclusive write lock before mutating comp_98 + 0x80 and always releases it even on SEH fault.
@@ -2109,11 +4085,21 @@ struct EngineWorldPosition {
 };
 static_assert(sizeof(EngineWorldPosition) == 0x10, "EngineWorldPosition must be 16 bytes");
 
-using FnTeleportWithYaw = void(__fastcall*)(void* srv_move_comp, const EngineWorldPosition* target_pos, float yaw);
+// Verified 6-argument ABI at 0x019AF455..0x019AF479 (ServerMovementActorComponent::vt[+0x198]):
+// rcx=sp_move, rdx=target_pos, xmm2=yaw, r9b=flag4(4), [rsp+0x20]=mode5(5), [rsp+0x28]=arg6(0).
+using FnTeleportWithYaw = void(__fastcall*)(
+    void* srv_move_comp,
+    const EngineWorldPosition* target_pos,
+    float yaw,
+    uint8_t flag4,
+    uint8_t mode5,
+    uint8_t arg6);
+
+bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor, EngineWorldPosition& out) noexcept;
 
 // Reads player's 16-byte WorldPosition directly from ServerMovementActorComponent + 0xB4 (verified at getPosition 0x00623850)
-// under the player's read lock, then teleports the spouse server actor to ~1.5m beside the player via
-// ServerMovementActorComponent::teleportWithYaw (vtable[+0x198], verified at 0x0303E4B0; self-locking, never hold spouse lock).
+// under the player's read lock, normalizes sector bounds (matching 0x019AF3E5..0x019AF44A), then teleports the spouse
+// server actor to ~1.4m beside the player via ServerMovementActorComponent::vt[+0x198] (6-arg ABI, self-locking).
 bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint8_t* server_self_player,
     uint32_t spouse_actor_key) noexcept {
     if (!server_self_player || spouse_actor_key == 0 || !syms.g_server_actor_mgr ||
@@ -2149,8 +4135,20 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
     if (!got_pos) {
         return false;
     }
-    // Offset slightly beside the player (world units are meters) so the spouse does not clip into the player's capsule.
-    target_pos.x += 1.4f;
+    EngineWorldPosition exact_pos = target_pos;
+    exact_pos.y += 0.05f;
+    // Offset beside the player with full sector-boundary normalization so crossing 1000m boundaries stays exact.
+    normalize_sector_world_offset(
+        target_pos.x, target_pos.y, target_pos.z, target_pos.sector_x, target_pos.sector_z,
+        1.4f, 0.15f, 0.0f,
+        target_pos.x, target_pos.y, target_pos.z, target_pos.sector_x, target_pos.sector_z);
+
+    auto world_dist = [](const EngineWorldPosition& a, const EngineWorldPosition& b) noexcept -> float {
+        const float dx = (static_cast<float>(a.sector_x) - static_cast<float>(b.sector_x)) * 1000.0f + (a.x - b.x);
+        const float dy = a.y - b.y;
+        const float dz = (static_cast<float>(a.sector_z) - static_cast<float>(b.sector_z)) * 1000.0f + (a.z - b.z);
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
 
     alignas(16) uint8_t spouse_ref[0x28] = {};
     bool ref_acquired = false;
@@ -2168,8 +4166,32 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
                     if (sp_move) {
                         const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(sp_move);
                         if (mvt && is_in_range(mvt[0x198 / 8], syms.code_base, syms.code_size)) {
-                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(sp_move, &target_pos, 0.0f);
-                            teleported = true;
+                            const float face_player_yaw = -1.5707963f; // faces -X toward player from +1.4m X offset
+                            EngineWorldPosition before_pos{};
+                            const bool have_before = seh_read_actor_world_pos_locked(syms, sp_actor, before_pos);
+                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
+                                sp_move, &target_pos, face_player_yaw, 4u, 5u, 0u);
+                            EngineWorldPosition after_pos{};
+                            const bool have_after = seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
+                            const float d1 = have_after ? world_dist(after_pos, exact_pos) : -1.0f;
+                            float d2 = d1;
+                            if (have_after && d1 > 6.0f) {
+                                // Offset tile may be off-navmesh or rejected under mode (4,5); retry directly on player's tile with force flag.
+                                reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
+                                    sp_move, &exact_pos, face_player_yaw, 4u, 5u, 1u);
+                                seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
+                                d2 = world_dist(after_pos, exact_pos);
+                                nax::Logger::instance().info(
+                                    "SpouseWarp diag: before=(%d,%d %.1f,%.1f,%.1f) tgt=(%d,%d %.1f,%.1f,%.1f) after=(%d,%d %.1f,%.1f,%.1f) d1=%.1fm d2=%.1fm",
+                                    have_before ? before_pos.sector_x : 0, have_before ? before_pos.sector_z : 0,
+                                    static_cast<double>(before_pos.x), static_cast<double>(before_pos.y), static_cast<double>(before_pos.z),
+                                    exact_pos.sector_x, exact_pos.sector_z,
+                                    static_cast<double>(exact_pos.x), static_cast<double>(exact_pos.y), static_cast<double>(exact_pos.z),
+                                    after_pos.sector_x, after_pos.sector_z,
+                                    static_cast<double>(after_pos.x), static_cast<double>(after_pos.y), static_cast<double>(after_pos.z),
+                                    static_cast<double>(d1), static_cast<double>(d2));
+                            }
+                            teleported = !have_after || (d2 <= 10.0f);
                         }
                     }
                 }
@@ -2242,8 +4264,10 @@ void seh_execute_server_align_kiss_cmd(const ResolvedSpouseSymbols& syms, const 
         if (got_pos) {
             const float dx = std::clamp(cmd.kiss_offset_x, -1.2f, 1.2f);
             const float dz = std::clamp(cmd.kiss_offset_z, -1.2f, 1.2f);
-            target_pos.x += dx;
-            target_pos.z += dz;
+            normalize_sector_world_offset(
+                target_pos.x, target_pos.y, target_pos.z, target_pos.sector_x, target_pos.sector_z,
+                dx, 0.0f, dz,
+                target_pos.x, target_pos.y, target_pos.z, target_pos.sector_x, target_pos.sector_z);
 
             alignas(16) uint8_t spouse_ref[0x28] = {};
             bool ref_acquired = false;
@@ -2260,7 +4284,8 @@ void seh_execute_server_align_kiss_cmd(const ResolvedSpouseSymbols& syms, const 
                             if (sp_move) {
                                 const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(sp_move);
                                 if (mvt && is_in_range(mvt[0x198 / 8], syms.code_base, syms.code_size)) {
-                                    reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(sp_move, &target_pos, cmd.kiss_spouse_yaw);
+                                    reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
+                                        sp_move, &target_pos, cmd.kiss_spouse_yaw, 4u, 5u, 0u);
                                 }
                             }
                         }
@@ -2300,10 +4325,65 @@ void seh_execute_server_align_kiss_cmd(const ResolvedSpouseSymbols& syms, const 
     }
 }
 
+// Lock-free game-thread lazy loader for IconInfoManager entries (kept lightweight; no WH_GETMESSAGE hook).
+constexpr size_t kMaxPendingGearIcons = 4096;
+uint16_t g_gear_icon_pending_idxs[kMaxPendingGearIcons]{};
+std::atomic<uint32_t> g_gear_icon_pending_count{0};
+std::atomic<uint32_t> g_gear_icon_pending_cursor{0};
+std::atomic<bool> g_gear_icons_ready_refresh{false};
+std::atomic<bool> g_gear_icon_tid_logged{false};
+
+void seh_pump_gear_icon_loads_on_owner_thread() noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint32_t total = g_gear_icon_pending_count.load(std::memory_order_acquire);
+    uint32_t cur = g_gear_icon_pending_cursor.load(std::memory_order_relaxed);
+    if (total == 0u || cur >= total || !g_server_syms.g_icon_info_mgr || !g_server_syms.fn_get_icon_info) {
+        return;
+    }
+    __try {
+        auto* icon_mgr = reinterpret_cast<uint8_t*>(*g_server_syms.g_icon_info_mgr);
+        if (!icon_mgr || reinterpret_cast<uintptr_t>(icon_mgr) < 0x10000u) {
+            return;
+        }
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(icon_mgr + 0x08u);
+        if (!owner || reinterpret_cast<uintptr_t>(owner) < 0x10000u) {
+            return;
+        }
+        const uint32_t my_tid = GetCurrentThreadId();
+        const uint32_t owner_tid = *reinterpret_cast<const uint32_t*>(owner + 0x1Cu);
+        const bool any_thread_ok = (owner[0x19u] != 0u);
+        if (!any_thread_ok && owner_tid != my_tid) {
+            return;
+        }
+        using FnGetStaticInfoByIdx = uint8_t*(__fastcall*)(void* mgr, uint32_t idx);
+        auto fn_get = reinterpret_cast<FnGetStaticInfoByIdx>(g_server_syms.fn_get_icon_info);
+        const uint32_t batch_end = std::min<uint32_t>(total, cur + 128u);
+        for (uint32_t i = cur; i < batch_end; ++i) {
+            const uint16_t icon_idx = g_gear_icon_pending_idxs[i];
+            if (icon_idx != kInvalidIndex16) {
+                (void)fn_get(icon_mgr, static_cast<uint32_t>(icon_idx));
+            }
+        }
+        g_gear_icon_pending_cursor.store(batch_end, std::memory_order_release);
+        if (batch_end >= total) {
+            g_gear_icons_ready_refresh.store(true, std::memory_order_release);
+            if (!g_gear_icon_tid_logged.exchange(true, std::memory_order_relaxed)) {
+                nax::Logger::instance().info(
+                    "SpouseGear: pumped %u lazy IconInfo loads on owner thread (tid=%u ownerTid=%u any=%u).",
+                    total, my_tid, owner_tid, any_thread_ok ? 1u : 0u);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::SummonSpouse);
+    fb.extra_flags = ((cmd.auto_follow & 2u) != 0u) ? 1u : 0u;
     fb.status = 4;
 
     __try {
@@ -2339,7 +4419,10 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                                 new_key = sk2;
                                 // Warp the spawned spouse across the map directly to the player's current position.
                                 warped = seh_teleport_spouse_to_player(syms, sp, sk2);
-                                if (cmd.auto_follow != 0) {
+                                const bool is_auto_warp = ((cmd.auto_follow & 2u) != 0u);
+                                // On AutoCatchUp warp, the spouse is already in Kliff's party; never re-call
+                                // FnOpenParty / FnJoinParty on an existing party member.
+                                if (!is_auto_warp && (cmd.auto_follow & 1u) != 0u) {
                                     uint32_t perr = 0;
                                     seh_join_or_leave_spouse_party(syms, sp, sk2, true, perr);
                                 }
@@ -2387,7 +4470,7 @@ void seh_execute_server_equip_weapon_cmd(const ResolvedSpouseSymbols& syms, cons
                 if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key)) {
                     if (!married) {
                         fb.status = 2;
-                    } else if (spawned_key == 0) {
+                    } else if (spawned_key == 0u) {
                         fb.status = 3;
                     } else {
                         fb.actor_key = spawned_key;
@@ -2434,11 +4517,4994 @@ bool seh_snapshot_actor_aggro_keys(const ResolvedSpouseSymbols& syms, const uint
     uint32_t self_actor_key, uint32_t spouse_actor_key,
     uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept;
 
-// v1.5.0: Applies Fight Together (optional CopyAggro) or Stay Out of Fights (ClearAggro) on the spawned married spouse
-// via ServerAggroActorComponent at comps + 0x90 (verified from AIFunction_ClearAggro 0x2651C30 and AIFunction_CopyAggro 0x2651CF0).
+void seh_append_nearby_hostiles_targeting_pair(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
+    const uint32_t* candidate_keys, uint8_t candidate_count,
+    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt,
+    bool record_diag = false) noexcept;
+
+void seh_append_recent_hostile_attackers_verified(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
+    uint64_t now_ms, uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept;
+
+bool seh_read_actor_party_leader_key_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint32_t& out_leader_key) noexcept {
+    out_leader_key = 0;
+    if (!actor || !syms.fn_actor_read_lock) {
+        return false;
+    }
+    void* lock_holder = nullptr;
+    bool ok = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        const auto* status_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
+        if (actor_lock && status_comp) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_holder, actor_lock);
+                if (lock_holder) {
+                    out_leader_key = *reinterpret_cast<const uint32_t*>(status_comp + 0x364);
+                    ok = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (lock_holder) {
+        seh_release_actor_read_lock(lock_holder);
+    }
+    return ok;
+}
+
+void seh_clear_actor_aggro_now(const ResolvedSpouseSymbols& syms, uint8_t* aggro_comp) noexcept {
+    if (!aggro_comp) {
+        return;
+    }
+    const auto* aggro_vt = *reinterpret_cast<const uintptr_t* const*>(aggro_comp);
+    const uintptr_t fn_clear_vt = aggro_vt ? aggro_vt[0x140 / sizeof(uintptr_t)] : 0;
+    if (is_in_range(fn_clear_vt, syms.code_base, syms.code_size)) {
+        uint64_t zero_ctx = 0;
+        uint8_t reason_byte = 0x22u;
+        uint32_t out_dummy = 0;
+        using FnAggroClearVt = void(__fastcall*)(void*, uint32_t*, uint32_t, uint64_t*, uint8_t, uint8_t, uint8_t*, uint8_t);
+        reinterpret_cast<FnAggroClearVt>(fn_clear_vt)(
+            aggro_comp, &out_dummy, 0u, &zero_ctx, 1u, 1u, &reason_byte, 0u);
+    }
+    reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_a)(aggro_comp, 0x22u);
+    reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_b)(aggro_comp, 0x22u);
+}
+
+struct FakeStageData {
+    uint8_t pad[0x30] = {};
+    uint64_t stage_id_30 = 0;
+};
+static_assert(offsetof(FakeStageData, stage_id_30) == 0x30, "FakeStageData::stage_id_30 must be at +0x30");
+
+using FnGetStageTypeInfo = const void*(__fastcall*)();
+
+uint32_t seh_read_u32_global(uintptr_t addr) noexcept {
+    if (addr < 0x10000u) return 0xFFFFFFFFu;
+    __try {
+        return *reinterpret_cast<const uint32_t*>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0xFFFFFFFFu;
+    }
+}
+using FnNpcStoreBuySellExec = void(__fastcall*)(void* self, void* arg2, uint8_t arg3, void* arg4);
+using FnNpcStorePanelDtor = void*(__fastcall*)(void* self, unsigned int flags);
+using FnDetectTargetDtor = void*(__fastcall*)(void* self, unsigned int flags);
+using FnDetectTargetSetValue = void(__fastcall*)(void* self, uint8_t a2, float gauge, uint8_t reaction_enum, uint8_t a5, float f6);
+
+constexpr size_t kStoreBuySellVtableSlots = 176;     // NpcStoreBuyView (0x05C412D8): 176 slots
+constexpr size_t kStoreBuySellSellViewSlots = 172;   // NpcStoreSellView (0x05C419A8): 172 slots
+constexpr size_t kStoreBuySellExecSlot = 118;        // +0x3B0 (BuyView 0x00F46EE0, SellView 0x00F51120)
+constexpr size_t kMaxStoreBuySellHooks = 2;
+
+struct StoreBuySellHookSlot {
+    alignas(16) uintptr_t cloned_vt[kStoreBuySellVtableSlots + 1] = {};
+    void* obj = nullptr;
+    uintptr_t* orig_vt = nullptr;
+    FnNpcStorePanelDtor orig_dtor = nullptr;
+    uintptr_t orig_exec = 0;
+};
+
+std::atomic<uintptr_t> g_store_hook_get_stage_type_info{0};
+std::atomic<uintptr_t> g_store_hook_orig_exec{0};
+std::atomic<uint32_t> g_store_hook_self_actor_key{0};
+std::atomic<uint32_t> g_store_hook_spouse_actor_key{0};
+std::atomic<uint32_t> g_store_hook_bridged_tx_count{0};
+// Per-call outcome histogram for hook_npc_store_buy_sell_exec so a single live test shows exactly where bridging stops.
+enum StoreHookOutcome : uint32_t {
+    kStoreOutNoSyms = 0,
+    kStoreOutActorMissing = 1,
+    kStoreOutPlayerStageZero = 2,
+    kStoreOutSpouseB0Bad = 3,
+    kStoreOutWriteLockFail = 4,
+    kStoreOutStageMatched = 5,
+    kStoreOutPatched = 6,
+    kStoreOutException = 7,
+    kStoreOutCount = 8,
+};
+std::atomic<uint32_t> g_store_hook_outcomes[kStoreOutCount]{};
+std::atomic<uint64_t> g_store_hook_last_cur_sid{0};
+std::atomic<uint64_t> g_store_hook_last_player_stage{0};
+std::atomic<uint32_t> g_store_hook_last_pre_err{0xFFFFFFFFu};
+std::atomic<uint32_t> g_store_hook_last_post_err{0xFFFFFFFFu};
+std::atomic<uint64_t> g_store_hook_last_stage_id{0};
+StoreBuySellHookSlot g_store_buy_sell_hooks[kMaxStoreBuySellHooks]{};
+std::atomic_flag g_store_hook_lock = ATOMIC_FLAG_INIT;
+
+const void* __fastcall fake_stage_rtti_get_type(void*) noexcept {
+    const uintptr_t fn = g_store_hook_get_stage_type_info.load(std::memory_order_acquire);
+    if (!fn) return nullptr;
+    return reinterpret_cast<FnGetStageTypeInfo>(fn)();
+}
+
+uintptr_t g_fake_stage_rtti_vt[2] = {
+    0,
+    reinterpret_cast<uintptr_t>(&fake_stage_rtti_get_type),
+};
+struct FakeStageRttiObj {
+    uintptr_t* vt = g_fake_stage_rtti_vt;
+};
+FakeStageRttiObj g_fake_stage_rtti_obj{};
+FakeStageData g_fake_client_stage_data{};
+FakeStageData g_fake_server_stage_data{};
+
+// Non-zero low-29-bit synthetic stage ID used ONLY when the player's open-world StageHolder (+0xA0 / +0x90) is 0
+// so fn_store_validate (0x02532650) passes both the non-zero player stage check (@ 0x025327CC) and 64-bit NPC stage
+// equality (@ 0x02532A9A) during remote Buy/Sell shop transactions, then restores StageHolder + 0xA0 cleanly.
+constexpr uint64_t kNaxSyntheticShopStageId = 0x0E4E4158ull;
+
+struct SuppressedServerStageBackup {
+    uint32_t actor_key = 0;
+    void* orig_80 = nullptr;
+    void* orig_88 = nullptr;
+    bool patched_spouse_b0 = false;
+    uint32_t player_actor_key = 0;
+    uint64_t orig_player_holder_a0 = 0;
+    bool patched_player_holder = false;
+    bool active = false;
+};
+std::atomic_flag g_suppressed_server_stage_lock = ATOMIC_FLAG_INIT;
+SuppressedServerStageBackup g_suppressed_server_stage_state{};
+std::atomic<uint32_t> g_suppressed_server_stage_actor_key{0};
+std::atomic<bool> g_spouse_shop_server_bridge_wanted{false};
+std::atomic<uint32_t> g_spouse_shop_server_bridge_target_key{0};
+std::atomic<uint32_t> g_server_store_stage_bridged_count{0};
+std::atomic<uint64_t> g_server_store_stage_last_pstage{0};
+
+void lock_suppressed_server_stage() noexcept {
+    while (g_suppressed_server_stage_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_suppressed_server_stage() noexcept {
+    g_suppressed_server_stage_lock.clear(std::memory_order_release);
+}
+
+// Per-actor ServerDetectTargetComponent (comps[+0x170]) vtable hook to drop civilian Fear/Runaway at vt[+0x150] (slot 42).
+constexpr size_t kDetectTargetMaxVtableSlots = 96;
+constexpr size_t kDetectTargetSetValueSlot = 42; // +0x150
+alignas(16) uintptr_t g_detect_target_vt_storage[kDetectTargetMaxVtableSlots + 1] = {};
+std::atomic_flag g_detect_target_hook_lock = ATOMIC_FLAG_INIT;
+std::atomic<void*> g_detect_target_hook_obj{nullptr};
+std::atomic<uintptr_t*> g_detect_target_orig_vt{nullptr};
+std::atomic<FnDetectTargetDtor> g_detect_target_orig_dtor{nullptr};
+std::atomic<FnDetectTargetSetValue> g_detect_target_orig_set_value{nullptr};
+std::atomic<uint32_t> g_detect_target_hook_actor_key{0};
+std::atomic<uint32_t> g_fear_hook_blocked_count{0};
+std::atomic<uint8_t> g_fear_hook_last_react{0xFFu};
+
+void lock_detect_target_hook() noexcept {
+    while (g_detect_target_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_detect_target_hook() noexcept {
+    g_detect_target_hook_lock.clear(std::memory_order_release);
+}
+
+void* __fastcall hook_detect_target_dtor(void* self, unsigned int flags) noexcept {
+    auto* orig_dtor = g_detect_target_orig_dtor.load(std::memory_order_acquire);
+    auto* orig_vt = g_detect_target_orig_vt.load(std::memory_order_acquire);
+    if (self && orig_vt) {
+        lock_detect_target_hook();
+        if (*reinterpret_cast<void* volatile*>(self) == reinterpret_cast<void*>(&g_detect_target_vt_storage[1])) {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(self),
+                reinterpret_cast<void*>(orig_vt),
+                reinterpret_cast<void*>(&g_detect_target_vt_storage[1]));
+        }
+        if (g_detect_target_hook_obj.load(std::memory_order_acquire) == self) {
+            g_detect_target_hook_obj.store(nullptr, std::memory_order_release);
+            g_detect_target_hook_actor_key.store(0u, std::memory_order_release);
+        }
+        unlock_detect_target_hook();
+    }
+    return orig_dtor ? orig_dtor(self, flags) : self;
+}
+
+bool is_civilian_panic_detect_reaction(uint8_t reaction_enum) noexcept {
+    if (is_fear_or_runaway_detect_reaction(reaction_enum)) {
+        return true;
+    }
+    switch (reaction_enum) {
+        case 0x16u: // Warning
+        case 0x1Du: // ProjectileReact
+        case 0x1Eu: // ProjectileReactStrong
+        case 0x21u: // AttackReaction
+        case 0x25u: // HelpWitness
+        case 0x2Du: // Spectator
+            return true;
+        default:
+            return false;
+    }
+}
+
+void __fastcall hook_detect_target_set_value(
+    void* self, uint8_t a2, float gauge, uint8_t reaction_enum, uint8_t a5, float f6) noexcept {
+    if (self &&
+        self == g_detect_target_hook_obj.load(std::memory_order_acquire) &&
+        gauge > 0.0f &&
+        is_civilian_panic_detect_reaction(reaction_enum)) {
+        g_fear_hook_blocked_count.fetch_add(1u, std::memory_order_relaxed);
+        g_fear_hook_last_react.store(reaction_enum, std::memory_order_relaxed);
+        return;
+    }
+    auto* orig_fn = g_detect_target_orig_set_value.load(std::memory_order_acquire);
+    if (orig_fn) {
+        orig_fn(self, a2, gauge, reaction_enum, a5, f6);
+    }
+}
+
+void seh_restore_detect_target_vtable_hook() noexcept {
+    lock_detect_target_hook();
+    void* obj = g_detect_target_hook_obj.exchange(nullptr, std::memory_order_acq_rel);
+    g_detect_target_hook_actor_key.store(0u, std::memory_order_release);
+    auto* orig_vt = g_detect_target_orig_vt.load(std::memory_order_acquire);
+    if (obj && orig_vt) {
+        __try {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(obj),
+                reinterpret_cast<void*>(orig_vt),
+                reinterpret_cast<void*>(&g_detect_target_vt_storage[1]));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    unlock_detect_target_hook();
+}
+
+// Returns true ONLY when newly installed onto detect_target_comp (returns false when already installed or failed).
+bool seh_install_detect_target_vtable_hook(
+    const ResolvedSpouseSymbols& syms,
+    void* detect_target_comp,
+    uint32_t spouse_actor_key) noexcept {
+    if (!detect_target_comp || spouse_actor_key == 0 || syms.code_base == 0 || syms.code_size == 0 ||
+        g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    lock_detect_target_hook();
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        unlock_detect_target_hook();
+        return false;
+    }
+    if (g_detect_target_hook_obj.load(std::memory_order_acquire) == detect_target_comp) {
+        g_detect_target_hook_actor_key.store(spouse_actor_key, std::memory_order_release);
+        unlock_detect_target_hook();
+        return false; // Already installed; do not re-trigger one-shot log spam.
+    }
+    // Restore any previous actor's hooked component before reusing the static vtable buffer.
+    if (void* prev_obj = g_detect_target_hook_obj.exchange(nullptr, std::memory_order_acq_rel)) {
+        g_detect_target_hook_actor_key.store(0u, std::memory_order_release);
+        if (auto* prev_vt = g_detect_target_orig_vt.load(std::memory_order_acquire)) {
+            __try {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(prev_obj),
+                    reinterpret_cast<void*>(prev_vt),
+                    reinterpret_cast<void*>(&g_detect_target_vt_storage[1]));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    bool installed = false;
+    __try {
+        auto* orig_vt = *reinterpret_cast<uintptr_t* const*>(detect_target_comp);
+        if (orig_vt && reinterpret_cast<uintptr_t>(orig_vt) >= 0x10000u &&
+            orig_vt != &g_detect_target_vt_storage[1] &&
+            is_in_engine_code(syms, orig_vt[0]) &&
+            is_in_engine_code(syms, orig_vt[kDetectTargetSetValueSlot])) {
+            g_detect_target_vt_storage[0] = orig_vt[-1]; // preserve RTTI CompleteObjectLocator
+            for (size_t i = 0; i < kDetectTargetMaxVtableSlots; ++i) {
+                g_detect_target_vt_storage[i + 1] = orig_vt[i];
+            }
+            g_detect_target_orig_vt.store(orig_vt, std::memory_order_release);
+            g_detect_target_orig_dtor.store(reinterpret_cast<FnDetectTargetDtor>(orig_vt[0]), std::memory_order_release);
+            g_detect_target_orig_set_value.store(
+                reinterpret_cast<FnDetectTargetSetValue>(orig_vt[kDetectTargetSetValueSlot]),
+                std::memory_order_release);
+            g_detect_target_vt_storage[1] = reinterpret_cast<uintptr_t>(&hook_detect_target_dtor);
+            g_detect_target_vt_storage[1 + kDetectTargetSetValueSlot] = reinterpret_cast<uintptr_t>(&hook_detect_target_set_value);
+            void* prev = InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(detect_target_comp),
+                reinterpret_cast<void*>(&g_detect_target_vt_storage[1]),
+                reinterpret_cast<void*>(orig_vt));
+            if (prev == reinterpret_cast<void*>(orig_vt)) {
+                g_detect_target_hook_obj.store(detect_target_comp, std::memory_order_release);
+                g_detect_target_hook_actor_key.store(spouse_actor_key, std::memory_order_release);
+                installed = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        installed = false;
+    }
+    unlock_detect_target_hook();
+    return installed;
+}
+
+// Per-actor ServerAIActorComponent (comps[+0x58]) vtable hook to block Fear/Runaway/Danger/Alarm AI events
+// delivered to vt[50] (+0x190, sendEventImmediate) and vt[51] (+0x198, sendEventDelayed).
+using FnAiActorDtor = void*(__fastcall*)(void* self, unsigned int flags);
+using FnAiActorSendEventImm = uint32_t*(__fastcall*)(void* self, uint32_t* out_err, const void* payload, uint8_t flag);
+using FnAiActorSendEventDel = uint32_t*(__fastcall*)(void* self, uint32_t* out_err, uint64_t delay, const void* payload, uint8_t flag);
+
+constexpr size_t kAiActorVtableSlots = 132;     // ServerAIActorComponent (0x05BA15A0..0x05BA19C0): 132 slots
+constexpr size_t kAiActorSendEventImmSlot = 50; // +0x190 (0x00A93780)
+constexpr size_t kAiActorSendEventDelSlot = 51; // +0x198 (0x00A9C2B0)
+constexpr size_t kMaxAiUnblockedSeenPairs = 8;
+
+alignas(16) uintptr_t g_ai_actor_vt_storage[kAiActorVtableSlots + 1] = {};
+std::atomic_flag g_ai_actor_hook_lock = ATOMIC_FLAG_INIT;
+std::atomic<void*> g_ai_actor_hook_obj{nullptr};
+std::atomic<uintptr_t*> g_ai_actor_orig_vt{nullptr};
+std::atomic<FnAiActorDtor> g_ai_actor_orig_dtor{nullptr};
+std::atomic<FnAiActorSendEventImm> g_ai_actor_orig_send_imm{nullptr};
+std::atomic<FnAiActorSendEventDel> g_ai_actor_orig_send_del{nullptr};
+std::atomic<uint32_t> g_ai_actor_hook_actor_key{0};
+std::atomic<uint64_t> g_ai_fear_event_ids[ResolvedSpouseSymbols::kMaxFearAiEventDescs]{};
+std::atomic<uint32_t> g_ai_fear_event_id_count{0};
+std::atomic<uint32_t> g_ai_fear_blocked_count{0};
+std::atomic<uint64_t> g_ai_fear_last_blocked_pair{0};
+std::atomic<uint64_t> g_ai_unblocked_seen_pairs[kMaxAiUnblockedSeenPairs]{};
+std::atomic<uint32_t> g_ai_unblocked_seen_count{0};
+
+void lock_ai_actor_hook() noexcept {
+    while (g_ai_actor_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_ai_actor_hook() noexcept {
+    g_ai_actor_hook_lock.clear(std::memory_order_release);
+}
+
+bool seh_read_ai_event_payload_pair(const void* payload, uint64_t& out_pair) noexcept {
+    out_pair = 0ull;
+    if (!payload || reinterpret_cast<uintptr_t>(payload) < 0x10000u) return false;
+    __try {
+        const auto* p = reinterpret_cast<const uint8_t*>(payload);
+        const uint32_t ev_a = *reinterpret_cast<const uint32_t*>(p + 0x04);
+        const uint32_t ev_b = *reinterpret_cast<const uint32_t*>(p + 0x08);
+        out_pair = (static_cast<uint64_t>(ev_b) << 32) | static_cast<uint64_t>(ev_a);
+        return (ev_a != 0u || ev_b != 0u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_pair = 0ull;
+        return false;
+    }
+}
+
+bool is_blocked_fear_ai_event_pair(uint64_t pair) noexcept {
+    if (pair == 0ull) return false;
+    const uint32_t n = g_ai_fear_event_id_count.load(std::memory_order_acquire);
+    const uint32_t clamped = n <= ResolvedSpouseSymbols::kMaxFearAiEventDescs
+        ? n
+        : static_cast<uint32_t>(ResolvedSpouseSymbols::kMaxFearAiEventDescs);
+    for (uint32_t i = 0; i < clamped; ++i) {
+        if (g_ai_fear_event_ids[i].load(std::memory_order_relaxed) == pair) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void record_unblocked_ai_event_pair(uint64_t pair) noexcept {
+    if (pair == 0ull) return;
+    const uint32_t cur = g_ai_unblocked_seen_count.load(std::memory_order_acquire);
+    const uint32_t limit = cur < kMaxAiUnblockedSeenPairs ? cur : static_cast<uint32_t>(kMaxAiUnblockedSeenPairs);
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (g_ai_unblocked_seen_pairs[i].load(std::memory_order_relaxed) == pair) {
+            return;
+        }
+    }
+    if (cur < kMaxAiUnblockedSeenPairs) {
+        uint64_t expected = 0ull;
+        if (g_ai_unblocked_seen_pairs[cur].compare_exchange_strong(expected, pair, std::memory_order_acq_rel)) {
+            g_ai_unblocked_seen_count.fetch_add(1u, std::memory_order_release);
+        }
+    }
+}
+
+void seh_restore_all_ai_state_ignore_lists(bool quiesced) noexcept;
+
+void* __fastcall hook_ai_actor_dtor(void* self, unsigned int flags) noexcept {
+    auto* orig_dtor = g_ai_actor_orig_dtor.load(std::memory_order_acquire);
+    auto* orig_vt = g_ai_actor_orig_vt.load(std::memory_order_acquire);
+    bool was_active_hook = false;
+    if (self && orig_vt) {
+        lock_ai_actor_hook();
+        if (*reinterpret_cast<void* volatile*>(self) == reinterpret_cast<void*>(&g_ai_actor_vt_storage[1])) {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(self),
+                reinterpret_cast<void*>(orig_vt),
+                reinterpret_cast<void*>(&g_ai_actor_vt_storage[1]));
+        }
+        if (g_ai_actor_hook_obj.load(std::memory_order_acquire) == self) {
+            g_ai_actor_hook_obj.store(nullptr, std::memory_order_release);
+            g_ai_actor_hook_actor_key.store(0u, std::memory_order_release);
+            was_active_hook = true;
+        }
+        unlock_ai_actor_hook();
+    }
+    // Live-restore AIState/AISubState ignore lists without clobbering orig_ptr while sibling actors may still read them.
+    // Exact orig_ptr restoration runs during quiesced world exit / shutdown teardown.
+    if (was_active_hook) {
+        seh_restore_all_ai_state_ignore_lists(false);
+    }
+    return orig_dtor ? orig_dtor(self, flags) : self;
+}
+
+uint32_t* __fastcall hook_ai_actor_send_event_imm(
+    void* self, uint32_t* out_err, const void* payload, uint8_t flag) noexcept {
+    if (self && self == g_ai_actor_hook_obj.load(std::memory_order_acquire)) {
+        uint64_t pair = 0ull;
+        if (seh_read_ai_event_payload_pair(payload, pair)) {
+            if (is_blocked_fear_ai_event_pair(pair)) {
+                if (out_err) {
+                    *out_err = 0u;
+                }
+                g_ai_fear_blocked_count.fetch_add(1u, std::memory_order_relaxed);
+                g_ai_fear_last_blocked_pair.store(pair, std::memory_order_relaxed);
+                return out_err;
+            }
+            record_unblocked_ai_event_pair(pair);
+        }
+    }
+    auto* orig_fn = g_ai_actor_orig_send_imm.load(std::memory_order_acquire);
+    if (orig_fn) {
+        return orig_fn(self, out_err, payload, flag);
+    }
+    if (out_err) {
+        *out_err = 0u;
+    }
+    return out_err;
+}
+
+uint32_t* __fastcall hook_ai_actor_send_event_del(
+    void* self, uint32_t* out_err, uint64_t delay, const void* payload, uint8_t flag) noexcept {
+    if (self && self == g_ai_actor_hook_obj.load(std::memory_order_acquire)) {
+        uint64_t pair = 0ull;
+        if (seh_read_ai_event_payload_pair(payload, pair)) {
+            if (is_blocked_fear_ai_event_pair(pair)) {
+                if (out_err) {
+                    *out_err = 0u;
+                }
+                g_ai_fear_blocked_count.fetch_add(1u, std::memory_order_relaxed);
+                g_ai_fear_last_blocked_pair.store(pair, std::memory_order_relaxed);
+                return out_err;
+            }
+            record_unblocked_ai_event_pair(pair);
+        }
+    }
+    auto* orig_fn = g_ai_actor_orig_send_del.load(std::memory_order_acquire);
+    if (orig_fn) {
+        return orig_fn(self, out_err, delay, payload, flag);
+    }
+    if (out_err) {
+        *out_err = 0u;
+    }
+    return out_err;
+}
+
+void seh_restore_ai_actor_fear_vtable_hook() noexcept {
+    lock_ai_actor_hook();
+    void* obj = g_ai_actor_hook_obj.exchange(nullptr, std::memory_order_acq_rel);
+    g_ai_actor_hook_actor_key.store(0u, std::memory_order_release);
+    for (size_t i = 0; i < kMaxAiUnblockedSeenPairs; ++i) {
+        g_ai_unblocked_seen_pairs[i].store(0ull, std::memory_order_relaxed);
+    }
+    g_ai_unblocked_seen_count.store(0u, std::memory_order_release);
+    auto* orig_vt = g_ai_actor_orig_vt.load(std::memory_order_acquire);
+    if (obj && orig_vt) {
+        __try {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(obj),
+                reinterpret_cast<void*>(orig_vt),
+                reinterpret_cast<void*>(&g_ai_actor_vt_storage[1]));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    unlock_ai_actor_hook();
+}
+
+// Lazily reads runtime-initialized (ev_a, ev_b) pairs from the resolved Fear/Runaway/Danger/Alarm descriptors
+// and clones spouse->comps[+0x58]'s vtable to intercept vt[50] (+0x190) and vt[51] (+0x198).
+bool seh_install_ai_actor_fear_vtable_hook(
+    const ResolvedSpouseSymbols& syms,
+    void* ai_actor_comp,
+    uint32_t spouse_actor_key) noexcept {
+    if (!ai_actor_comp || spouse_actor_key == 0 || syms.code_base == 0 || syms.code_size == 0 ||
+        syms.fear_ai_event_desc_count == 0 || g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    lock_ai_actor_hook();
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        unlock_ai_actor_hook();
+        return false;
+    }
+    // Refresh cached runtime event ID pairs from descriptors whenever count is 0 (descriptors are populated at engine init).
+    if (g_ai_fear_event_id_count.load(std::memory_order_acquire) == 0u) {
+        uint32_t loaded = 0u;
+        const uint32_t desc_n = syms.fear_ai_event_desc_count <= ResolvedSpouseSymbols::kMaxFearAiEventDescs
+            ? syms.fear_ai_event_desc_count
+            : static_cast<uint32_t>(ResolvedSpouseSymbols::kMaxFearAiEventDescs);
+        __try {
+            for (uint32_t i = 0; i < desc_n; ++i) {
+                const uintptr_t d = syms.g_fear_ai_event_descs[i];
+                if (d < 0x10000u) continue;
+                // Verified against 0x01A16200 (AI event descriptor init) and 0x00697AA7 (sendEventImmediate caller):
+                // descriptor +0x00 holds 0xFFFF sentinel, +0x04 holds ev_a, and +0x08 holds ev_b (matching payload +0x04/+0x08).
+                const uint32_t ev_a = *reinterpret_cast<const uint32_t*>(d + 0x04);
+                const uint32_t ev_b = *reinterpret_cast<const uint32_t*>(d + 0x08);
+                const uint64_t pair = (static_cast<uint64_t>(ev_b) << 32) | static_cast<uint64_t>(ev_a);
+                if (pair != 0ull) {
+                    bool dup = false;
+                    for (uint32_t j = 0; j < loaded; ++j) {
+                        if (g_ai_fear_event_ids[j].load(std::memory_order_relaxed) == pair) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        g_ai_fear_event_ids[loaded].store(pair, std::memory_order_relaxed);
+                        ++loaded;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        g_ai_fear_event_id_count.store(loaded, std::memory_order_release);
+    }
+    if (g_ai_fear_event_id_count.load(std::memory_order_acquire) == 0u) {
+        unlock_ai_actor_hook();
+        return false;
+    }
+    if (g_ai_actor_hook_obj.load(std::memory_order_acquire) == ai_actor_comp) {
+        g_ai_actor_hook_actor_key.store(spouse_actor_key, std::memory_order_release);
+        unlock_ai_actor_hook();
+        return false;
+    }
+    if (void* prev_obj = g_ai_actor_hook_obj.exchange(nullptr, std::memory_order_acq_rel)) {
+        g_ai_actor_hook_actor_key.store(0u, std::memory_order_release);
+        if (auto* prev_vt = g_ai_actor_orig_vt.load(std::memory_order_acquire)) {
+            __try {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(prev_obj),
+                    reinterpret_cast<void*>(prev_vt),
+                    reinterpret_cast<void*>(&g_ai_actor_vt_storage[1]));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    bool installed = false;
+    __try {
+        auto* orig_vt = *reinterpret_cast<uintptr_t* const*>(ai_actor_comp);
+        if (orig_vt && reinterpret_cast<uintptr_t>(orig_vt) >= 0x10000u &&
+            orig_vt != &g_ai_actor_vt_storage[1] &&
+            is_in_engine_code(syms, orig_vt[0]) &&
+            is_in_engine_code(syms, orig_vt[kAiActorSendEventImmSlot]) &&
+            is_in_engine_code(syms, orig_vt[kAiActorSendEventDelSlot])) {
+            g_ai_actor_vt_storage[0] = orig_vt[-1];
+            for (size_t i = 0; i < kAiActorVtableSlots; ++i) {
+                g_ai_actor_vt_storage[i + 1] = orig_vt[i];
+            }
+            g_ai_actor_orig_vt.store(orig_vt, std::memory_order_release);
+            g_ai_actor_orig_dtor.store(reinterpret_cast<FnAiActorDtor>(orig_vt[0]), std::memory_order_release);
+            g_ai_actor_orig_send_imm.store(
+                reinterpret_cast<FnAiActorSendEventImm>(orig_vt[kAiActorSendEventImmSlot]),
+                std::memory_order_release);
+            g_ai_actor_orig_send_del.store(
+                reinterpret_cast<FnAiActorSendEventDel>(orig_vt[kAiActorSendEventDelSlot]),
+                std::memory_order_release);
+            g_ai_actor_vt_storage[1] = reinterpret_cast<uintptr_t>(&hook_ai_actor_dtor);
+            g_ai_actor_vt_storage[1 + kAiActorSendEventImmSlot] = reinterpret_cast<uintptr_t>(&hook_ai_actor_send_event_imm);
+            g_ai_actor_vt_storage[1 + kAiActorSendEventDelSlot] = reinterpret_cast<uintptr_t>(&hook_ai_actor_send_event_del);
+            for (size_t i = 0; i < kMaxAiUnblockedSeenPairs; ++i) {
+                g_ai_unblocked_seen_pairs[i].store(0ull, std::memory_order_relaxed);
+            }
+            g_ai_unblocked_seen_count.store(0u, std::memory_order_release);
+            void* prev = InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(ai_actor_comp),
+                reinterpret_cast<void*>(&g_ai_actor_vt_storage[1]),
+                reinterpret_cast<void*>(orig_vt));
+            if (prev == reinterpret_cast<void*>(orig_vt)) {
+                g_ai_actor_hook_obj.store(ai_actor_comp, std::memory_order_release);
+                g_ai_actor_hook_actor_key.store(spouse_actor_key, std::memory_order_release);
+                installed = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        installed = false;
+    }
+    unlock_ai_actor_hook();
+    return installed;
+}
+
+// Native AIState / AISubState ignore-event table patcher (zero code patches, zero server-shard heap allocations).
+// Verified against 0x0238D280 -> 0x02187510 (AIState +0x38 ptr / +0x40 cnt) and 0x021893B0 (AISubState +0x30 ptr / +0x38 cnt):
+// EVERY AI event entering ServerAIActorComponent (all 101 direct non-virtual callers of 0x0238E0A0 plus virtual vt[50]/vt[51])
+// binary-searches these sorted uint32_t ev_a arrays and aborts the event immediately if matched.
+constexpr size_t kMaxPatchedAiStateIgnores = 32;
+constexpr size_t kMaxAiStateIgnoreIds = 160;
+
+struct PatchedAiStateIgnoreEntry {
+    uint8_t* obj = nullptr;
+    size_t ptr_off = 0;
+    size_t cnt_off = 0;
+    uint32_t* orig_ptr = nullptr;
+    uint32_t orig_cnt = 0;
+    uint32_t new_cnt = 0;
+    uint32_t owner_actor_key = 0;
+    bool active = false;
+};
+
+alignas(16) uint32_t g_ai_state_ignore_pools[kMaxPatchedAiStateIgnores][kMaxAiStateIgnoreIds]{};
+alignas(16) uint32_t g_ai_state_orig_pools[kMaxPatchedAiStateIgnores][kMaxAiStateIgnoreIds]{};
+PatchedAiStateIgnoreEntry g_patched_ai_states[kMaxPatchedAiStateIgnores]{};
+std::atomic<uint32_t> g_patched_ai_state_active_count{0};
+std::atomic<uint32_t> g_patched_ai_state_owner_key{0};
+std::atomic_flag g_ai_state_ignore_lock = ATOMIC_FLAG_INIT;
+
+void lock_ai_state_ignore() noexcept {
+    while (g_ai_state_ignore_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_ai_state_ignore() noexcept {
+    g_ai_state_ignore_lock.clear(std::memory_order_release);
+}
+
+void seh_restore_all_ai_state_ignore_lists(bool quiesced) noexcept {
+    lock_ai_state_ignore();
+    for (size_t i = 0; i < kMaxPatchedAiStateIgnores; ++i) {
+        auto& e = g_patched_ai_states[i];
+        if (!e.obj) {
+            continue;
+        }
+        if (e.active || quiesced) {
+            __try {
+                auto* cur_ptr = *reinterpret_cast<uint32_t* volatile*>(e.obj + e.ptr_off);
+                if (cur_ptr == g_ai_state_ignore_pools[i] || cur_ptr == g_ai_state_orig_pools[i]) {
+                    // Both 0x02187510 and 0x021893B0 load count FIRST and ptr SECOND (skipping ptr when count == 0).
+                    // On live restore (quiesced == false), shrink count to orig_cnt and swap to the immutable
+                    // padded orig_pool (when orig_cnt > 0) so concurrent readers never observe OOB or null orig_ptr.
+                    // Exact orig_ptr restoration happens on quiesced world exit / shutdown.
+                    if (quiesced) {
+                        InterlockedExchange(reinterpret_cast<volatile LONG*>(e.obj + e.cnt_off), static_cast<LONG>(e.orig_cnt));
+                        InterlockedExchangePointer(
+                            reinterpret_cast<void* volatile*>(e.obj + e.ptr_off),
+                            reinterpret_cast<void*>(e.orig_ptr));
+                    } else if (e.orig_cnt == 0u) {
+                        InterlockedExchange(reinterpret_cast<volatile LONG*>(e.obj + e.cnt_off), 0);
+                    } else {
+                        InterlockedExchange(reinterpret_cast<volatile LONG*>(e.obj + e.cnt_off), static_cast<LONG>(e.orig_cnt));
+                        InterlockedExchangePointer(
+                            reinterpret_cast<void* volatile*>(e.obj + e.ptr_off),
+                            reinterpret_cast<void*>(g_ai_state_orig_pools[i]));
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        e.active = false;
+        e.owner_actor_key = 0u;
+        if (quiesced) {
+            e.obj = nullptr;
+            e.orig_ptr = nullptr;
+            e.orig_cnt = 0;
+            e.new_cnt = 0;
+        }
+    }
+    g_patched_ai_state_active_count.store(0u, std::memory_order_release);
+    g_patched_ai_state_owner_key.store(0u, std::memory_order_release);
+    unlock_ai_state_ignore();
+}
+
+// Merges all loaded Fear/Runaway/Warning/Danger/Attack/Battle ev_a IDs (sorted ascending) into obj's native ignore list.
+// Returns true if this call newly patched or re-activated obj.
+bool seh_patch_one_ai_state_ignore_list(
+    uint8_t* obj,
+    size_t ptr_off,
+    size_t cnt_off,
+    uint32_t spouse_actor_key,
+    uint32_t cmd_session_epoch) noexcept {
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u ||
+        g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uint32_t fear_n = g_ai_fear_event_id_count.load(std::memory_order_acquire);
+    if (fear_n == 0u) {
+        return false;
+    }
+    // ONLY ignore pure civilian fear/runaway events [0..30] on shared AIState/AISubState flyweights.
+    // Never ignore battle/detect/aggro events [31..63] on shared states, because hostile road mobs share
+    // states such as 0x1B5A420D and would turn passive until attacked.
+    constexpr uint32_t kPureCivilianFearEventCount = 31u;
+    const uint32_t fear_clamped = fear_n <= kPureCivilianFearEventCount ? fear_n : kPureCivilianFearEventCount;
+
+    lock_ai_state_ignore();
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        (cmd_session_epoch != 0u && cmd_session_epoch != g_server_session_epoch.load(std::memory_order_acquire))) {
+        unlock_ai_state_ignore();
+        return false;
+    }
+    size_t slot = kMaxPatchedAiStateIgnores;
+    for (size_t i = 0; i < kMaxPatchedAiStateIgnores; ++i) {
+        if (g_patched_ai_states[i].obj == obj && g_patched_ai_states[i].ptr_off == ptr_off) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kMaxPatchedAiStateIgnores) {
+        for (size_t i = 0; i < kMaxPatchedAiStateIgnores; ++i) {
+            if (!g_patched_ai_states[i].active && g_patched_ai_states[i].obj == nullptr) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == kMaxPatchedAiStateIgnores) {
+        unlock_ai_state_ignore();
+        return false;
+    }
+
+    auto& e = g_patched_ai_states[slot];
+    uint32_t* pool = g_ai_state_ignore_pools[slot];
+    uint32_t* orig_pool = g_ai_state_orig_pools[slot];
+    bool newly_patched = false;
+    __try {
+        auto* cur_ptr = *reinterpret_cast<uint32_t* const*>(obj + ptr_off);
+        const uint32_t cur_cnt = *reinterpret_cast<const uint32_t*>(obj + cnt_off);
+        if ((cur_ptr == pool || cur_ptr == orig_pool) && e.new_cnt > 0u) {
+            // Never overwrite an already-published pool in place (concurrent readers may still binary-search it).
+            // Re-publish the already-sorted immutable pool pointer before restoring new_cnt.
+            if (cur_ptr != pool) {
+                InterlockedExchangePointer(
+                    reinterpret_cast<void* volatile*>(obj + ptr_off),
+                    reinterpret_cast<void*>(pool));
+            }
+            if (cur_cnt != e.new_cnt) {
+                InterlockedExchange(
+                    reinterpret_cast<volatile LONG*>(obj + cnt_off),
+                    static_cast<LONG>(e.new_cnt));
+            }
+            e.owner_actor_key = spouse_actor_key;
+            g_patched_ai_state_owner_key.store(spouse_actor_key, std::memory_order_release);
+            if (!e.active) {
+                e.active = true;
+                g_patched_ai_state_active_count.fetch_add(1u, std::memory_order_release);
+                newly_patched = true;
+            }
+        } else {
+            uint32_t* base_ptr = cur_ptr;
+            const uint32_t base_cnt = cur_cnt;
+            if (base_cnt <= 96u && (base_cnt == 0u || (base_ptr && reinterpret_cast<uintptr_t>(base_ptr) >= 0x10000u))) {
+                uint32_t tmp[kMaxAiStateIgnoreIds]{};
+                uint32_t out_n = 0u;
+                for (uint32_t i = 0; i < base_cnt && out_n < kMaxAiStateIgnoreIds; ++i) {
+                    tmp[out_n++] = base_ptr[i];
+                    orig_pool[i] = base_ptr[i];
+                }
+                for (uint32_t i = base_cnt; i < kMaxAiStateIgnoreIds; ++i) {
+                    orig_pool[i] = 0xFFFFFFFFu;
+                }
+                for (uint32_t i = 0; i < fear_clamped && out_n < kMaxAiStateIgnoreIds; ++i) {
+                    const uint32_t ev_a = static_cast<uint32_t>(g_ai_fear_event_ids[i].load(std::memory_order_relaxed) & 0xFFFFFFFFu);
+                    if (ev_a != 0u) {
+                        tmp[out_n++] = ev_a;
+                    }
+                }
+                // Insertion-sort ascending (uint32_t unsigned order matching 0x02187510 / 0x021893B0) and deduplicate.
+                for (uint32_t i = 1u; i < out_n; ++i) {
+                    const uint32_t key = tmp[i];
+                    uint32_t j = i;
+                    while (j > 0u && tmp[j - 1u] > key) {
+                        tmp[j] = tmp[j - 1u];
+                        --j;
+                    }
+                    tmp[j] = key;
+                }
+                uint32_t uniq_n = 0u;
+                for (uint32_t i = 0u; i < out_n; ++i) {
+                    if (uniq_n == 0u || tmp[i] != pool[uniq_n - 1u]) {
+                        pool[uniq_n++] = tmp[i];
+                    }
+                }
+                if (uniq_n > 0u) {
+                    e.obj = obj;
+                    e.ptr_off = ptr_off;
+                    e.cnt_off = cnt_off;
+                    e.orig_ptr = base_ptr;
+                    e.orig_cnt = base_cnt;
+                    e.new_cnt = uniq_n;
+                    e.owner_actor_key = spouse_actor_key;
+                    // Publish pointer BEFORE count: 0x02187510 / 0x021893B0 load count first and ptr second,
+                    // so under x86-64 TSO any reader seeing new_cnt is guaranteed to see pool.
+                    InterlockedExchangePointer(
+                        reinterpret_cast<void* volatile*>(obj + ptr_off),
+                        reinterpret_cast<void*>(pool));
+                    InterlockedExchange(
+                        reinterpret_cast<volatile LONG*>(obj + cnt_off),
+                        static_cast<LONG>(uniq_n));
+                    g_patched_ai_state_owner_key.store(spouse_actor_key, std::memory_order_release);
+                    if (!e.active) {
+                        e.active = true;
+                        g_patched_ai_state_active_count.fetch_add(1u, std::memory_order_release);
+                    }
+                    newly_patched = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        newly_patched = false;
+    }
+    unlock_ai_state_ignore();
+    return newly_patched;
+}
+
+uint32_t seh_patch_ai_actor_active_states_ignore_fear(
+    void* ai_actor_comp,
+    uint32_t spouse_actor_key,
+    uint32_t cmd_session_epoch) noexcept {
+    if (!ai_actor_comp || reinterpret_cast<uintptr_t>(ai_actor_comp) < 0x10000u ||
+        g_server_shutdown.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+    uint8_t* s0 = nullptr;
+    uint8_t* sub0 = nullptr;
+    uint8_t* s1 = nullptr;
+    uint8_t* sub1 = nullptr;
+    __try {
+        const auto* ai_fsm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(ai_actor_comp) + 0x48);
+        if (ai_fsm && reinterpret_cast<uintptr_t>(ai_fsm) >= 0x10000u) {
+            s0 = *reinterpret_cast<uint8_t* const*>(ai_fsm + 0x10);
+            sub0 = *reinterpret_cast<uint8_t* const*>(ai_fsm + 0x18);
+            s1 = *reinterpret_cast<uint8_t* const*>(ai_fsm + 0xB0);
+            sub1 = *reinterpret_cast<uint8_t* const*>(ai_fsm + 0xB8);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+    uint32_t newly = 0u;
+    if (s0 && seh_patch_one_ai_state_ignore_list(s0, 0x38u, 0x40u, spouse_actor_key, cmd_session_epoch)) ++newly;
+    if (sub0 && seh_patch_one_ai_state_ignore_list(sub0, 0x30u, 0x38u, spouse_actor_key, cmd_session_epoch)) ++newly;
+    if (s1 && s1 != s0 && seh_patch_one_ai_state_ignore_list(s1, 0x38u, 0x40u, spouse_actor_key, cmd_session_epoch)) ++newly;
+    if (sub1 && sub1 != sub0 && seh_patch_one_ai_state_ignore_list(sub1, 0x30u, 0x38u, spouse_actor_key, cmd_session_epoch)) ++newly;
+    return newly;
+}
+
+// Per-actor ActionChartActorComponent (comps[+0x30]) vtable hook on slot 0 (Client spouse) and slot 1 (Server spouse)
+// to intercept vt[240] (+0x780, sendActionChartEvent):
+//   1) Drops OnAttackShakeNearby (0x0703229C) and OnWeaponOut (0x07032280) on the married spouse so nearby sword swings
+//      and weapon draws never force her civilian ActionChart into cowering animations.
+//   2) Records the attacking enemy's actor_key (at event+0x10, verified @ 0x008AA719) into a lock-protected recent
+//      hostile ring so Witch Combat Magic acquires live attackers with zero polling lag.
+using FnActionChartDtor = void*(__fastcall*)(void* self, unsigned int flags);
+using FnActionChartSendEvent = uint32_t*(__fastcall*)(void* self, uint32_t* out_err, const void* ev_payload);
+
+constexpr size_t kActionChartCopySlots = 512;
+constexpr size_t kActionChartSendEventSlot = 0x780 / sizeof(uintptr_t); // 240
+constexpr size_t kMaxActionChartHookSlots = 2; // 0 = Client spouse comps[+0x30], 1 = Server spouse comps[+0x30]
+constexpr size_t kMaxRecentHostileAttackers = 8;
+constexpr uint64_t kRecentHostileAttackerTtlMs = 10000ull;
+
+struct ActionChartHookSlot {
+    alignas(16) uintptr_t cloned_vt[kActionChartCopySlots + 1] = {};
+    std::atomic<void*> obj{nullptr};
+    std::atomic<uintptr_t*> orig_vt{nullptr};
+    std::atomic<FnActionChartDtor> orig_dtor{nullptr};
+    std::atomic<FnActionChartSendEvent> orig_send{nullptr};
+    std::atomic<uint32_t> actor_key{0};
+};
+
+struct RecentHostileAttacker {
+    uint32_t actor_key = 0;
+    uint64_t seen_ms = 0;
+};
+
+ActionChartHookSlot g_ac_hook_slots[kMaxActionChartHookSlots]{};
+std::atomic_flag g_ac_hook_lock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> g_ac_self_player_key{0};
+std::atomic<uint32_t> g_ac_ev_id_weapon_out{0};
+std::atomic<uint32_t> g_ac_ev_id_attack_shake{0};
+std::atomic<uint32_t> g_ac_fear_blocked_count{0};
+std::atomic<uint32_t> g_ac_last_blocked_ev_id{0};
+std::atomic<uint32_t> g_ac_hook_last_fail_reason{0};
+std::atomic<uint32_t> g_ac_total_calls{0};
+constexpr size_t kMaxAcSeenEvents = 8;
+std::atomic<uint64_t> g_ac_seen_events[kMaxAcSeenEvents]{}; // low32=dw0(ev_id), high32=dw4
+std::atomic<uint32_t> g_ac_seen_event_count{0};
+std::atomic<uint32_t> g_ac_desc_dumped{0};
+
+std::atomic_flag g_recent_attackers_lock = ATOMIC_FLAG_INIT;
+RecentHostileAttacker g_recent_hostile_attackers[kMaxRecentHostileAttackers]{};
+
+void lock_ac_hook() noexcept {
+    while (g_ac_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_ac_hook() noexcept {
+    g_ac_hook_lock.clear(std::memory_order_release);
+}
+
+void record_recent_hostile_attacker(uint32_t attacker_key, uint64_t now_ms) noexcept {
+    if (attacker_key == 0 || now_ms == 0) return;
+    while (g_recent_attackers_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    size_t victim = 0;
+    uint64_t oldest_ms = UINT64_MAX;
+    for (size_t i = 0; i < kMaxRecentHostileAttackers; ++i) {
+        if (g_recent_hostile_attackers[i].actor_key == attacker_key) {
+            g_recent_hostile_attackers[i].seen_ms = now_ms;
+            g_recent_attackers_lock.clear(std::memory_order_release);
+            return;
+        }
+        if (g_recent_hostile_attackers[i].actor_key == 0) {
+            victim = i;
+            oldest_ms = 0;
+        } else if (g_recent_hostile_attackers[i].seen_ms < oldest_ms) {
+            oldest_ms = g_recent_hostile_attackers[i].seen_ms;
+            victim = i;
+        }
+    }
+    g_recent_hostile_attackers[victim].actor_key = attacker_key;
+    g_recent_hostile_attackers[victim].seen_ms = now_ms;
+    g_recent_attackers_lock.clear(std::memory_order_release);
+}
+
+void evict_recent_hostile_attacker(uint32_t attacker_key) noexcept {
+    if (attacker_key == 0) return;
+    while (g_recent_attackers_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (size_t i = 0; i < kMaxRecentHostileAttackers; ++i) {
+        if (g_recent_hostile_attackers[i].actor_key == attacker_key) {
+            g_recent_hostile_attackers[i] = {};
+        }
+    }
+    g_recent_attackers_lock.clear(std::memory_order_release);
+}
+
+void clear_recent_hostile_attackers() noexcept {
+    while (g_recent_attackers_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (size_t i = 0; i < kMaxRecentHostileAttackers; ++i) {
+        g_recent_hostile_attackers[i] = {};
+    }
+    g_recent_attackers_lock.clear(std::memory_order_release);
+}
+
+uint32_t snapshot_fresh_hostile_attackers(uint64_t now_ms, uint32_t self_key, uint32_t spouse_key,
+    uint32_t* out_keys, uint32_t max_keys) noexcept {
+    uint32_t cnt = 0;
+    while (g_recent_attackers_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (size_t i = 0; i < kMaxRecentHostileAttackers; ++i) {
+        const uint32_t k = g_recent_hostile_attackers[i].actor_key;
+        const uint64_t t = g_recent_hostile_attackers[i].seen_ms;
+        if (k == 0 || k == self_key || k == spouse_key || t == 0 || now_ms < t ||
+            (now_ms - t) > kRecentHostileAttackerTtlMs) {
+            continue;
+        }
+        if (out_keys && cnt < max_keys) {
+            out_keys[cnt] = k;
+        }
+        ++cnt;
+    }
+    g_recent_attackers_lock.clear(std::memory_order_release);
+    return out_keys ? std::min<uint32_t>(cnt, max_keys) : cnt;
+}
+
+uint32_t count_fresh_hostile_attackers(uint64_t now_ms) noexcept {
+    return snapshot_fresh_hostile_attackers(
+        now_ms,
+        g_ac_self_player_key.load(std::memory_order_relaxed),
+        0u,
+        nullptr,
+        0u);
+}
+
+bool seh_read_ac_event_header(const void* ev_payload, uint32_t& out_ev_id, uint32_t& out_dw4, uint32_t& out_attacker_key) noexcept {
+    out_ev_id = 0u;
+    out_dw4 = 0u;
+    out_attacker_key = 0u;
+    if (!ev_payload || reinterpret_cast<uintptr_t>(ev_payload) < 0x10000u) return false;
+    __try {
+        const auto* p = reinterpret_cast<const uint8_t*>(ev_payload);
+        out_ev_id = *reinterpret_cast<const uint32_t*>(p + 0x00);
+        out_dw4 = *reinterpret_cast<const uint32_t*>(p + 0x04);
+        out_attacker_key = *reinterpret_cast<const uint32_t*>(p + 0x10);
+        return (out_ev_id != 0u || out_dw4 != 0u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_ev_id = 0u;
+        out_dw4 = 0u;
+        out_attacker_key = 0u;
+        return false;
+    }
+}
+
+void record_ac_seen_event(uint32_t dw0, uint32_t dw4) noexcept {
+    const uint64_t pair = static_cast<uint64_t>(dw0) | (static_cast<uint64_t>(dw4) << 32);
+    if (pair == 0ull) return;
+    const uint32_t cur = g_ac_seen_event_count.load(std::memory_order_acquire);
+    const uint32_t lim = cur < kMaxAcSeenEvents ? cur : static_cast<uint32_t>(kMaxAcSeenEvents);
+    for (uint32_t i = 0; i < lim; ++i) {
+        if (g_ac_seen_events[i].load(std::memory_order_relaxed) == pair) return;
+    }
+    if (cur < kMaxAcSeenEvents) {
+        uint64_t exp = 0ull;
+        if (g_ac_seen_events[cur].compare_exchange_strong(exp, pair, std::memory_order_acq_rel)) {
+            g_ac_seen_event_count.fetch_add(1u, std::memory_order_release);
+        }
+    }
+}
+
+void* __fastcall hook_action_chart_dtor(void* self, unsigned int flags) noexcept {
+    FnActionChartDtor orig_dtor = nullptr;
+    lock_ac_hook();
+    for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+        auto& s = g_ac_hook_slots[i];
+        if (s.obj.load(std::memory_order_acquire) == self) {
+            orig_dtor = s.orig_dtor.load(std::memory_order_acquire);
+            if (auto* ovt = s.orig_vt.load(std::memory_order_acquire)) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(self),
+                    reinterpret_cast<void*>(ovt),
+                    reinterpret_cast<void*>(&s.cloned_vt[1]));
+            }
+            s.obj.store(nullptr, std::memory_order_release);
+            s.actor_key.store(0u, std::memory_order_release);
+            break;
+        }
+    }
+    unlock_ac_hook();
+    if (!orig_dtor && self) {
+        __try {
+            const auto* cur_vt = *reinterpret_cast<uintptr_t* const*>(self);
+            bool is_ours = false;
+            for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+                if (cur_vt == &g_ac_hook_slots[i].cloned_vt[1]) {
+                    orig_dtor = g_ac_hook_slots[i].orig_dtor.load(std::memory_order_acquire);
+                    is_ours = true;
+                    break;
+                }
+            }
+            if (!is_ours && cur_vt && is_in_engine_code(g_server_syms, cur_vt[0])) {
+                orig_dtor = reinterpret_cast<FnActionChartDtor>(cur_vt[0]);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return orig_dtor ? orig_dtor(self, flags) : self;
+}
+
+uint32_t* __fastcall hook_action_chart_send_event(void* self, uint32_t* out_err, const void* ev_payload) noexcept {
+    FnActionChartSendEvent orig_fn = nullptr;
+    uint32_t spouse_key = 0u;
+    bool matched_active = false;
+    for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+        auto& s = g_ac_hook_slots[i];
+        if (self && s.obj.load(std::memory_order_acquire) == self) {
+            orig_fn = s.orig_send.load(std::memory_order_acquire);
+            spouse_key = s.actor_key.load(std::memory_order_relaxed);
+            matched_active = true;
+            break;
+        }
+    }
+    if (matched_active) {
+        g_ac_total_calls.fetch_add(1u, std::memory_order_relaxed);
+        uint32_t ev_id = 0u;
+        uint32_t ev_dw4 = 0u;
+        uint32_t attacker_key = 0u;
+        if (seh_read_ac_event_header(ev_payload, ev_id, ev_dw4, attacker_key)) {
+            const uint32_t shake_id = g_ac_ev_id_attack_shake.load(std::memory_order_relaxed);
+            const uint32_t wout_id = g_ac_ev_id_weapon_out.load(std::memory_order_relaxed);
+            const bool match_shake = (shake_id != 0u) && (ev_id == shake_id || ev_dw4 == shake_id);
+            const bool match_wout = (wout_id != 0u) && (ev_id == wout_id || ev_dw4 == wout_id);
+            if (match_shake || match_wout) {
+                const uint32_t self_key = g_ac_self_player_key.load(std::memory_order_relaxed);
+                if (match_shake &&
+                    attacker_key != 0u && attacker_key != self_key && attacker_key != spouse_key) {
+                    record_recent_hostile_attacker(attacker_key, GetTickCount64());
+                }
+                g_ac_fear_blocked_count.fetch_add(1u, std::memory_order_relaxed);
+                g_ac_last_blocked_ev_id.store(match_shake ? shake_id : wout_id, std::memory_order_relaxed);
+                if (out_err) {
+                    *out_err = 0u;
+                }
+                return out_err;
+            }
+            record_ac_seen_event(ev_id, ev_dw4);
+        }
+    }
+    if (!orig_fn && self) {
+        __try {
+            const auto* cur_vt = *reinterpret_cast<uintptr_t* const*>(self);
+            if (cur_vt) {
+                for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+                    if (cur_vt == &g_ac_hook_slots[i].cloned_vt[1]) {
+                        orig_fn = g_ac_hook_slots[i].orig_send.load(std::memory_order_acquire);
+                        break;
+                    }
+                }
+                if (!orig_fn &&
+                    cur_vt[kActionChartSendEventSlot] != reinterpret_cast<uintptr_t>(&hook_action_chart_send_event) &&
+                    is_in_engine_code(g_server_syms, cur_vt[kActionChartSendEventSlot])) {
+                    orig_fn = reinterpret_cast<FnActionChartSendEvent>(cur_vt[kActionChartSendEventSlot]);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (orig_fn) {
+        return orig_fn(self, out_err, ev_payload);
+    }
+    if (out_err) {
+        *out_err = 0u;
+    }
+    return out_err;
+}
+
+void seh_restore_action_chart_fear_vtable_hook_slot(size_t slot_idx) noexcept {
+    if (slot_idx >= kMaxActionChartHookSlots) return;
+    lock_ac_hook();
+    auto& s = g_ac_hook_slots[slot_idx];
+    void* obj = s.obj.exchange(nullptr, std::memory_order_acq_rel);
+    s.actor_key.store(0u, std::memory_order_release);
+    auto* ovt = s.orig_vt.load(std::memory_order_acquire);
+    if (obj && ovt) {
+        __try {
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(obj),
+                reinterpret_cast<void*>(ovt),
+                reinterpret_cast<void*>(&s.cloned_vt[1]));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    unlock_ac_hook();
+}
+
+void seh_restore_all_action_chart_fear_vtable_hooks() noexcept {
+    for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+        seh_restore_action_chart_fear_vtable_hook_slot(i);
+    }
+    clear_recent_hostile_attackers();
+}
+
+bool seh_install_action_chart_fear_vtable_hook(
+    const ResolvedSpouseSymbols& syms,
+    size_t slot_idx,
+    void* ac_comp,
+    uint32_t spouse_actor_key,
+    uint32_t self_player_key) noexcept {
+    if (slot_idx >= kMaxActionChartHookSlots || spouse_actor_key == 0 ||
+        syms.code_base == 0 || syms.code_size == 0 ||
+        g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!ac_comp) {
+        g_ac_hook_last_fail_reason.store(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if (syms.g_ac_ev_attack_shake_nearby == 0 && syms.g_ac_ev_weapon_out == 0) {
+        g_ac_hook_last_fail_reason.store(4u, std::memory_order_relaxed);
+        return false;
+    }
+    if (self_player_key != 0u) {
+        g_ac_self_player_key.store(self_player_key, std::memory_order_relaxed);
+    }
+    lock_ac_hook();
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        unlock_ac_hook();
+        return false;
+    }
+    if (g_ac_ev_id_attack_shake.load(std::memory_order_relaxed) == 0u && syms.g_ac_ev_attack_shake_nearby >= 0x10000u) {
+        __try {
+            const auto* d = reinterpret_cast<const uint32_t*>(syms.g_ac_ev_attack_shake_nearby);
+            const uint32_t id = (d[0] == 0xFFFFu || d[0] == 0u) ? d[1] : d[0];
+            if (id != 0u) g_ac_ev_id_attack_shake.store(id, std::memory_order_release);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_ac_ev_id_weapon_out.load(std::memory_order_relaxed) == 0u && syms.g_ac_ev_weapon_out >= 0x10000u) {
+        __try {
+            const auto* d = reinterpret_cast<const uint32_t*>(syms.g_ac_ev_weapon_out);
+            const uint32_t id = (d[0] == 0xFFFFu || d[0] == 0u) ? d[1] : d[0];
+            if (id != 0u) g_ac_ev_id_weapon_out.store(id, std::memory_order_release);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_ac_desc_dumped.exchange(1u, std::memory_order_relaxed) == 0u) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0, s0 = 0, s1 = 0, s2 = 0;
+        __try {
+            if (syms.g_ac_ev_weapon_out >= 0x10000u) {
+                const auto* p = reinterpret_cast<const uint32_t*>(syms.g_ac_ev_weapon_out);
+                w0 = p[0]; w1 = p[1]; w2 = p[2];
+            }
+            if (syms.g_ac_ev_attack_shake_nearby >= 0x10000u) {
+                const auto* p = reinterpret_cast<const uint32_t*>(syms.g_ac_ev_attack_shake_nearby);
+                s0 = p[0]; s1 = p[1]; s2 = p[2];
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        nax::Logger::instance().info(
+            "SpouseCombat: ActionChart event descs: weaponOut=[0x%X,0x%X,0x%X]->id=0x%X attackShake=[0x%X,0x%X,0x%X]->id=0x%X.",
+            w0, w1, w2, g_ac_ev_id_weapon_out.load(std::memory_order_relaxed),
+            s0, s1, s2, g_ac_ev_id_attack_shake.load(std::memory_order_relaxed));
+    }
+    if (g_ac_ev_id_attack_shake.load(std::memory_order_relaxed) == 0u &&
+        g_ac_ev_id_weapon_out.load(std::memory_order_relaxed) == 0u) {
+        g_ac_hook_last_fail_reason.store(2u, std::memory_order_relaxed);
+        unlock_ac_hook();
+        return false;
+    }
+    auto& s = g_ac_hook_slots[slot_idx];
+    if (s.obj.load(std::memory_order_acquire) == ac_comp) {
+        s.actor_key.store(spouse_actor_key, std::memory_order_release);
+        unlock_ac_hook();
+        return false;
+    }
+    if (void* prev_obj = s.obj.exchange(nullptr, std::memory_order_acq_rel)) {
+        s.actor_key.store(0u, std::memory_order_release);
+        if (auto* prev_vt = s.orig_vt.load(std::memory_order_acquire)) {
+            __try {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(prev_obj),
+                    reinterpret_cast<void*>(prev_vt),
+                    reinterpret_cast<void*>(&s.cloned_vt[1]));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    bool installed = false;
+    __try {
+        auto* orig_vt = *reinterpret_cast<uintptr_t* const*>(ac_comp);
+        bool is_ours = false;
+        for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+            if (orig_vt == &g_ac_hook_slots[i].cloned_vt[1]) {
+                is_ours = true;
+                break;
+            }
+        }
+        const uintptr_t vt_va = reinterpret_cast<uintptr_t>(orig_vt);
+        if (orig_vt && vt_va >= 0x10000u && !is_ours &&
+            is_in_module(vt_va - sizeof(uintptr_t), syms.module_base, syms.image_size) &&
+            is_in_module(vt_va + kActionChartCopySlots * sizeof(uintptr_t) - 1u, syms.module_base, syms.image_size) &&
+            is_in_engine_code(syms, orig_vt[0]) &&
+            is_in_engine_code(syms, orig_vt[kActionChartSendEventSlot])) {
+            s.cloned_vt[0] = orig_vt[-1];
+            for (size_t i = 0; i < kActionChartCopySlots; ++i) {
+                s.cloned_vt[i + 1] = orig_vt[i];
+            }
+            s.orig_vt.store(orig_vt, std::memory_order_release);
+            s.orig_dtor.store(reinterpret_cast<FnActionChartDtor>(orig_vt[0]), std::memory_order_release);
+            s.orig_send.store(
+                reinterpret_cast<FnActionChartSendEvent>(orig_vt[kActionChartSendEventSlot]),
+                std::memory_order_release);
+            s.cloned_vt[1] = reinterpret_cast<uintptr_t>(&hook_action_chart_dtor);
+            s.cloned_vt[1 + kActionChartSendEventSlot] = reinterpret_cast<uintptr_t>(&hook_action_chart_send_event);
+            void* prev = InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(ac_comp),
+                reinterpret_cast<void*>(&s.cloned_vt[1]),
+                reinterpret_cast<void*>(orig_vt));
+            if (prev == reinterpret_cast<void*>(orig_vt)) {
+                s.obj.store(ac_comp, std::memory_order_release);
+                s.actor_key.store(spouse_actor_key, std::memory_order_release);
+                g_ac_hook_last_fail_reason.store(0u, std::memory_order_relaxed);
+                installed = true;
+            }
+        } else if (!is_ours) {
+            g_ac_hook_last_fail_reason.store(3u, std::memory_order_relaxed);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ac_hook_last_fail_reason.store(5u, std::memory_order_relaxed);
+        installed = false;
+    }
+    unlock_ac_hook();
+    return installed;
+}
+
+uint64_t seh_read_player_server_field_stage(const ResolvedSpouseSymbols& syms, const uint8_t* server_player) noexcept {
+    if (!server_player || !syms.fn_actor_read_lock || syms.code_base == 0 || syms.code_size == 0 || !has_valid_engine_tls()) {
+        return 0ull;
+    }
+    alignas(16) uint8_t field_ref[0x40] = {};
+    bool have_field_ref = false;
+    void* lock_obj = nullptr;
+    uint64_t stage_id = 0ull;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(server_player + 0x68);
+        void* move_comp = comps ? *reinterpret_cast<void* const*>(comps + 0x1A0) : nullptr;
+        if (move_comp) {
+            const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(move_comp);
+            if (mvt && is_in_engine_code(syms, mvt[0x140 / 8])) {
+                using FnGetServerField = void(__fastcall*)(void* move_comp, void* out_field_ref);
+                reinterpret_cast<FnGetServerField>(mvt[0x140 / 8])(move_comp, field_ref);
+                have_field_ref = (field_ref[0x10] != 0);
+            }
+        }
+        if (have_field_ref) {
+            void* field = *reinterpret_cast<void* const*>(field_ref + 0x08);
+            if (field) {
+                const auto* fvt = *reinterpret_cast<const uintptr_t* const*>(field);
+                if (fvt && is_in_engine_code(syms, fvt[0x48 / 8])) {
+                    using FnGetStageHolder = uint8_t*(__fastcall*)(void* field);
+                    const uint8_t* holder = reinterpret_cast<FnGetStageHolder>(fvt[0x48 / 8])(field);
+                    if (holder) {
+                        void* hlock = *reinterpret_cast<void* const*>(holder + 0x08);
+                        if (hlock) {
+                            const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(hlock);
+                            if (lvt &&
+                                is_in_engine_code(syms, lvt[3]) &&
+                                is_in_engine_code(syms, lvt[4])) {
+                                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_obj, hlock);
+                            }
+                        }
+                        if (lock_obj) {
+                            const uint32_t low = *reinterpret_cast<const uint32_t*>(holder + 0xA0) & 0x1FFFFFFFu;
+                            stage_id = (low != 0)
+                                ? *reinterpret_cast<const uint64_t*>(holder + 0xA0)
+                                : *reinterpret_cast<const uint64_t*>(holder + 0x90);
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        stage_id = 0ull;
+    }
+    if (lock_obj) {
+        seh_release_actor_read_lock(lock_obj);
+    }
+    if (have_field_ref) {
+        __try {
+            void* rel_obj = *reinterpret_cast<void* const*>(field_ref + 0x28);
+            if (rel_obj) {
+                const auto* rvt = *reinterpret_cast<const uintptr_t* const*>(rel_obj);
+                if (rvt && is_in_engine_code(syms, rvt[0x148 / 8])) {
+                    using FnReleaseFieldRef = void(__fastcall*)(void* rel_obj);
+                    reinterpret_cast<FnReleaseFieldRef>(rvt[0x148 / 8])(rel_obj);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return stage_id;
+}
+
+bool seh_patch_or_read_player_stage_holder(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* player_actor,
+    uint64_t& out_effective_stage,
+    uint64_t& out_orig_holder_a0,
+    bool& out_patched_holder) noexcept {
+    out_effective_stage = 0ull;
+    out_orig_holder_a0 = 0ull;
+    out_patched_holder = false;
+    if (!player_actor || !syms.fn_actor_read_lock || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock ||
+        syms.code_base == 0 || syms.code_size == 0 || !has_valid_engine_tls()) {
+        return false;
+    }
+    alignas(16) uint8_t field_ref[0x40] = {};
+    bool have_field_ref = false;
+    void* rlock_obj = nullptr;
+    ActorWriteLockGuard hwguard{};
+    bool ok = false;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(player_actor + 0x68);
+        void* move_comp = comps ? *reinterpret_cast<void* const*>(comps + 0x1A0) : nullptr;
+        if (move_comp) {
+            const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(move_comp);
+            if (mvt && is_in_engine_code(syms, mvt[0x140 / 8])) {
+                using FnGetField = void(__fastcall*)(void* move_comp, void* out_field_ref);
+                reinterpret_cast<FnGetField>(mvt[0x140 / 8])(move_comp, field_ref);
+                have_field_ref = (field_ref[0x10] != 0);
+            }
+        }
+        if (have_field_ref) {
+            void* field = *reinterpret_cast<void* const*>(field_ref + 0x08);
+            if (field) {
+                const auto* fvt = *reinterpret_cast<const uintptr_t* const*>(field);
+                if (fvt && is_in_engine_code(syms, fvt[0x48 / 8])) {
+                    using FnGetStageHolder = uint8_t*(__fastcall*)(void* field);
+                    uint8_t* holder = reinterpret_cast<FnGetStageHolder>(fvt[0x48 / 8])(field);
+                    if (holder && reinterpret_cast<uintptr_t>(holder) >= 0x10000u) {
+                        void* hlock = *reinterpret_cast<void* const*>(holder + 0x08);
+                        const auto* lvt = hlock ? *reinterpret_cast<const uintptr_t* const*>(hlock) : nullptr;
+                        const bool lock_valid = lvt &&
+                            is_in_engine_code(syms, lvt[3]) &&
+                            is_in_engine_code(syms, lvt[4]) &&
+                            is_in_engine_code(syms, lvt[6]) &&
+                            is_in_engine_code(syms, lvt[8]);
+                        if (lock_valid) {
+                            reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock_obj, hlock);
+                            uint64_t cur_stage = 0ull;
+                            if (rlock_obj) {
+                                const uint64_t cur_a0 = *reinterpret_cast<const uint64_t*>(holder + 0xA0);
+                                const uint64_t cur_90 = *reinterpret_cast<const uint64_t*>(holder + 0x90);
+                                cur_stage = ((cur_a0 & 0x1FFFFFFFull) != 0ull) ? cur_a0 : cur_90;
+                                void* to_rel = rlock_obj;
+                                rlock_obj = nullptr;
+                                seh_release_actor_read_lock(to_rel);
+                            }
+                            if ((cur_stage & 0x1FFFFFFFull) != 0ull) {
+                                out_effective_stage = cur_stage;
+                                ok = true;
+                            } else {
+                                reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&hwguard, hlock, 1u);
+                                if (hwguard.lock_ptr != nullptr) {
+                                    const uint64_t w_a0 = *reinterpret_cast<const uint64_t*>(holder + 0xA0);
+                                    const uint64_t w_90 = *reinterpret_cast<const uint64_t*>(holder + 0x90);
+                                    const uint64_t w_stage = ((w_a0 & 0x1FFFFFFFull) != 0ull) ? w_a0 : w_90;
+                                    if ((w_stage & 0x1FFFFFFFull) != 0ull) {
+                                        out_effective_stage = w_stage;
+                                        ok = true;
+                                    } else {
+                                        out_orig_holder_a0 = w_a0;
+                                        *reinterpret_cast<uint64_t*>(holder + 0xA0) = kNaxSyntheticShopStageId;
+                                        out_effective_stage = kNaxSyntheticShopStageId;
+                                        out_patched_holder = true;
+                                        ok = true;
+                                    }
+                                    seh_release_actor_write_lock(syms, hwguard);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (rlock_obj) {
+        seh_release_actor_read_lock(rlock_obj);
+    }
+    if (hwguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, hwguard);
+    }
+    if (have_field_ref) {
+        __try {
+            void* rel_obj = *reinterpret_cast<void* const*>(field_ref + 0x28);
+            if (rel_obj) {
+                const auto* rvt = *reinterpret_cast<const uintptr_t* const*>(rel_obj);
+                if (rvt && is_in_engine_code(syms, rvt[0x148 / 8])) {
+                    using FnReleaseFieldRef = void(__fastcall*)(void* rel_obj);
+                    reinterpret_cast<FnReleaseFieldRef>(rvt[0x148 / 8])(rel_obj);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return ok;
+}
+
+void seh_restore_player_stage_holder_a0(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* player_actor,
+    uint64_t orig_holder_a0) noexcept {
+    if (!player_actor || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock ||
+        syms.code_base == 0 || syms.code_size == 0 || !has_valid_engine_tls()) {
+        return;
+    }
+    alignas(16) uint8_t field_ref[0x40] = {};
+    bool have_field_ref = false;
+    ActorWriteLockGuard hwguard{};
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(player_actor + 0x68);
+        void* move_comp = comps ? *reinterpret_cast<void* const*>(comps + 0x1A0) : nullptr;
+        if (move_comp) {
+            const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(move_comp);
+            if (mvt && is_in_engine_code(syms, mvt[0x140 / 8])) {
+                using FnGetField = void(__fastcall*)(void* move_comp, void* out_field_ref);
+                reinterpret_cast<FnGetField>(mvt[0x140 / 8])(move_comp, field_ref);
+                have_field_ref = (field_ref[0x10] != 0);
+            }
+        }
+        if (have_field_ref) {
+            void* field = *reinterpret_cast<void* const*>(field_ref + 0x08);
+            if (field) {
+                const auto* fvt = *reinterpret_cast<const uintptr_t* const*>(field);
+                if (fvt && is_in_engine_code(syms, fvt[0x48 / 8])) {
+                    using FnGetStageHolder = uint8_t*(__fastcall*)(void* field);
+                    uint8_t* holder = reinterpret_cast<FnGetStageHolder>(fvt[0x48 / 8])(field);
+                    if (holder && reinterpret_cast<uintptr_t>(holder) >= 0x10000u) {
+                        void* hlock = *reinterpret_cast<void* const*>(holder + 0x08);
+                        const auto* lvt = hlock ? *reinterpret_cast<const uintptr_t* const*>(hlock) : nullptr;
+                        if (lvt &&
+                            is_in_engine_code(syms, lvt[3]) &&
+                            is_in_engine_code(syms, lvt[4]) &&
+                            is_in_engine_code(syms, lvt[6]) &&
+                            is_in_engine_code(syms, lvt[8])) {
+                            reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&hwguard, hlock, 1u);
+                            if (hwguard.lock_ptr != nullptr) {
+                                if (*reinterpret_cast<const uint64_t*>(holder + 0xA0) == kNaxSyntheticShopStageId) {
+                                    *reinterpret_cast<uint64_t*>(holder + 0xA0) = orig_holder_a0;
+                                }
+                                seh_release_actor_write_lock(syms, hwguard);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (hwguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, hwguard);
+    }
+    if (have_field_ref) {
+        __try {
+            void* rel_obj = *reinterpret_cast<void* const*>(field_ref + 0x28);
+            if (rel_obj) {
+                const auto* rvt = *reinterpret_cast<const uintptr_t* const*>(rel_obj);
+                if (rvt && is_in_engine_code(syms, rvt[0x148 / 8])) {
+                    using FnReleaseFieldRef = void(__fastcall*)(void* rel_obj);
+                    reinterpret_cast<FnReleaseFieldRef>(rvt[0x148 / 8])(rel_obj);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
+void* __fastcall hook_npc_store_panel_dtor(void* self, unsigned int flags) noexcept {
+    FnNpcStorePanelDtor orig_dtor = nullptr;
+    while (g_store_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+        auto& s = g_store_buy_sell_hooks[i];
+        if (s.obj == self) {
+            orig_dtor = s.orig_dtor;
+            if (s.orig_vt) {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(self),
+                    reinterpret_cast<void*>(s.orig_vt),
+                    reinterpret_cast<void*>(&s.cloned_vt[1]));
+            }
+            s.obj = nullptr;
+            s.orig_vt = nullptr;
+            break;
+        }
+    }
+    g_store_hook_lock.clear(std::memory_order_release);
+    if (!orig_dtor && self) {
+        __try {
+            const auto* cur_vt = *reinterpret_cast<uintptr_t* const*>(self);
+            bool is_ours = false;
+            for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+                if (cur_vt == &g_store_buy_sell_hooks[i].cloned_vt[1]) {
+                    orig_dtor = g_store_buy_sell_hooks[i].orig_dtor;
+                    is_ours = true;
+                    break;
+                }
+            }
+            if (!is_ours && cur_vt && is_in_engine_code(g_server_syms, cur_vt[0])) {
+                orig_dtor = reinterpret_cast<FnNpcStorePanelDtor>(cur_vt[0]);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return orig_dtor ? orig_dtor(self, flags) : self;
+}
+
+void __fastcall hook_npc_store_buy_sell_exec(void* self, void* arg2, uint8_t arg3, void* arg4) noexcept {
+    uintptr_t orig_addr = 0;
+    while (g_store_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+        if (g_store_buy_sell_hooks[i].obj == self && g_store_buy_sell_hooks[i].orig_exec != 0) {
+            orig_addr = g_store_buy_sell_hooks[i].orig_exec;
+            break;
+        }
+    }
+    g_store_hook_lock.clear(std::memory_order_release);
+    if (!orig_addr && self) {
+        __try {
+            const auto* cur_vt = *reinterpret_cast<uintptr_t* const*>(self);
+            if (cur_vt) {
+                for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+                    if (cur_vt == &g_store_buy_sell_hooks[i].cloned_vt[1] &&
+                        g_store_buy_sell_hooks[i].orig_exec != 0) {
+                        orig_addr = g_store_buy_sell_hooks[i].orig_exec;
+                        break;
+                    }
+                }
+                if (!orig_addr &&
+                    cur_vt[kStoreBuySellExecSlot] != reinterpret_cast<uintptr_t>(&hook_npc_store_buy_sell_exec) &&
+                    is_in_engine_code(g_server_syms, cur_vt[kStoreBuySellExecSlot])) {
+                    orig_addr = cur_vt[kStoreBuySellExecSlot];
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    auto* orig_fn = reinterpret_cast<FnNpcStoreBuySellExec>(orig_addr);
+    if (!orig_fn) {
+        return;
+    }
+
+    const uint32_t self_key = g_store_hook_self_actor_key.load(std::memory_order_acquire);
+    const uint32_t spouse_key = g_store_hook_spouse_actor_key.load(std::memory_order_acquire);
+    const bool can_bridge = g_server_syms_ready.load(std::memory_order_acquire) &&
+        self_key != 0 && spouse_key != 0 &&
+        g_store_hook_get_stage_type_info.load(std::memory_order_acquire) != 0 &&
+        g_server_syms.g_game_client != nullptr;
+
+    if (!can_bridge) {
+        g_store_hook_outcomes[kStoreOutNoSyms].fetch_add(1u, std::memory_order_relaxed);
+        orig_fn(self, arg2, arg3, arg4);
+        return;
+    }
+
+    // Vanilla validates Buy/Sell synchronously inside vt[118] through fn_store_validate (0x2532650) on the CLIENT
+    // player and the CLIENT store NPC (store comp = [[clientPlayer+0x68]+0xD0], NPC stage from comps[+0xB0]).
+    // The bridge therefore patches the client spouse's comps[+0xB0] stage for the duration of the original call.
+    uint32_t outcome = kStoreOutActorMissing;
+    const uint8_t* client_player = nullptr;
+    const uint8_t* client_spouse = nullptr;
+    uint8_t* spouse_b0 = nullptr;
+    void* orig_80 = nullptr;
+    void* orig_88 = nullptr;
+    bool patched_stage = false;
+    uint64_t player_stage = 0;
+
+    __try {
+        const auto* gc = reinterpret_cast<const uint8_t*>(*g_server_syms.g_game_client);
+        const auto* actor_mgr = gc ? *reinterpret_cast<const uint8_t* const*>(gc + 0x30) : nullptr;
+        client_player = actor_mgr ? *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50) : nullptr;
+        if (client_player && *reinterpret_cast<const uint32_t*>(client_player + 0x60) != self_key) {
+            client_player = nullptr;
+        }
+        const auto* container = actor_mgr ? *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x08) : nullptr;
+        if (container) {
+            static constexpr size_t kVecOffsets[3] = {0x58, 0x48, 0x28};
+            for (size_t v = 0; v < 3 && !client_spouse; ++v) {
+                auto* const* arr = *reinterpret_cast<uint8_t* const* const*>(container + kVecOffsets[v]);
+                const uint32_t cnt = *reinterpret_cast<const uint32_t*>(container + kVecOffsets[v] + 0x08);
+                if (!arr || cnt == 0 || cnt > kMaxLoadedActors) continue;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint8_t* a = arr[i];
+                    if (a && *reinterpret_cast<const uint32_t*>(a + 0x60) == spouse_key) {
+                        client_spouse = a;
+                        break;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        client_player = nullptr;
+        client_spouse = nullptr;
+    }
+
+    if (client_player && client_spouse) {
+        outcome = kStoreOutPlayerStageZero;
+    }
+
+    // Diagnostic: run the vanilla validator once before patching so the log names the failing check.
+    uint32_t pre_err = 0xFFFFFFFFu;
+    uint32_t post_err = 0xFFFFFFFFu;
+    auto run_validator = [&](uint32_t& out_err) noexcept {
+        out_err = 0xFFFFFFFFu;
+        if (!g_server_syms.fn_store_validate || !client_player || !client_spouse) return;
+        __try {
+            const auto* pcomps = *reinterpret_cast<const uint8_t* const*>(client_player + 0x68);
+            void* store_comp = pcomps ? *reinterpret_cast<void* const*>(pcomps + 0xD0) : nullptr;
+            if (!store_comp) return;
+            uint32_t err = 0;
+            uint16_t store_key = kInvalidIndex16;
+            using FnStoreValidate = void*(__fastcall*)(void* store_comp, uint32_t* err, const void* npc_actor, uint16_t* out_store_key);
+            reinterpret_cast<FnStoreValidate>(g_server_syms.fn_store_validate)(store_comp, &err, client_spouse, &store_key);
+            out_err = err;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_err = 0xFFFFFFFEu;
+        }
+    };
+    run_validator(pre_err);
+
+    uint64_t orig_client_holder_a0 = 0ull;
+    bool patched_client_holder = false;
+    if (client_player && client_spouse) {
+        seh_patch_or_read_player_stage_holder(
+            g_server_syms, client_player, player_stage, orig_client_holder_a0, patched_client_holder);
+        g_store_hook_last_player_stage.store(player_stage, std::memory_order_relaxed);
+        outcome = ((player_stage & 0x1FFFFFFFull) == 0ull) ? kStoreOutPlayerStageZero : kStoreOutSpouseB0Bad;
+    }
+
+    uint32_t* interact_npc_slots[2] = {};
+    uint32_t orig_interact_npcs[2] = {};
+    bool patched_interact_npcs[2] = {};
+    __try {
+        if (g_server_syms.g_game_client) {
+            const auto* gc = reinterpret_cast<const uint8_t*>(*g_server_syms.g_game_client);
+            const auto* sub20 = gc ? *reinterpret_cast<const uint8_t* const*>(gc + 0x20) : nullptr;
+            auto* dlg = sub20 ? *reinterpret_cast<uint8_t* const*>(sub20 + 0x1228) : nullptr;
+            if (dlg && reinterpret_cast<uintptr_t>(dlg) >= 0x10000u) {
+                interact_npc_slots[0] = reinterpret_cast<uint32_t*>(dlg + 0xC8);
+                orig_interact_npcs[0] = *interact_npc_slots[0];
+                if (orig_interact_npcs[0] == 0) {
+                    *interact_npc_slots[0] = spouse_key;
+                    patched_interact_npcs[0] = true;
+                }
+            }
+        }
+        if (g_server_syms.g_ui_mgr) {
+            const auto* uim = reinterpret_cast<const uint8_t*>(*g_server_syms.g_ui_mgr);
+            const auto* sub90 = uim ? *reinterpret_cast<const uint8_t* const*>(uim + 0x90) : nullptr;
+            auto* dlg = sub90 ? *reinterpret_cast<uint8_t* const*>(sub90 + 0x1228) : nullptr;
+            if (dlg && reinterpret_cast<uintptr_t>(dlg) >= 0x10000u) {
+                auto* slot1 = reinterpret_cast<uint32_t*>(dlg + 0xC8);
+                if (slot1 != interact_npc_slots[0]) {
+                    interact_npc_slots[1] = slot1;
+                    orig_interact_npcs[1] = *slot1;
+                    if (orig_interact_npcs[1] == 0) {
+                        *slot1 = spouse_key;
+                        patched_interact_npcs[1] = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    if ((player_stage & 0x1FFFFFFFull) != 0ull) {
+        ActorWriteLockGuard pre_wguard{};
+        __try {
+            const auto* scomps = *reinterpret_cast<const uint8_t* const*>(client_spouse + 0x68);
+            spouse_b0 = scomps ? *reinterpret_cast<uint8_t* const*>(scomps + 0xB0) : nullptr;
+            void* slock = *reinterpret_cast<void* const*>(client_spouse + 0x08);
+            if (spouse_b0 && reinterpret_cast<uintptr_t>(spouse_b0) >= 0x10000u) {
+                bool locked_ok = false;
+                if (slock && g_server_syms.fn_actor_write_lock && g_server_syms.fn_actor_write_unlock) {
+                    const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(slock);
+                    if (lvt &&
+                        is_in_range(lvt[3], g_server_syms.code_base, g_server_syms.code_size) &&
+                        is_in_range(lvt[4], g_server_syms.code_base, g_server_syms.code_size) &&
+                        is_in_range(lvt[6], g_server_syms.code_base, g_server_syms.code_size) &&
+                        is_in_range(lvt[8], g_server_syms.code_base, g_server_syms.code_size)) {
+                        reinterpret_cast<FnActorWriteLock>(g_server_syms.fn_actor_write_lock)(&pre_wguard, slock, 1u);
+                        locked_ok = (pre_wguard.lock_ptr != nullptr);
+                    }
+                }
+                if (locked_ok || !slock) {
+                    outcome = kStoreOutStageMatched;
+                    orig_80 = *reinterpret_cast<void* const*>(spouse_b0 + 0x80);
+                    orig_88 = *reinterpret_cast<void* const*>(spouse_b0 + 0x88);
+                    uint64_t cur_sid = 0;
+                    if (orig_88 && reinterpret_cast<uintptr_t>(orig_88) >= 0x10000u) {
+                        cur_sid = *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(orig_88) + 0x30);
+                    }
+                    g_store_hook_last_cur_sid.store(cur_sid, std::memory_order_relaxed);
+                    // Full 64-bit stage equality required by fn_store_validate @ 0x02532A9A (cmp [rbp-0x41], rbx).
+                    if (!orig_80 || !orig_88 || cur_sid != player_stage) {
+                        outcome = kStoreOutPatched;
+                        g_fake_client_stage_data.stage_id_30 = player_stage;
+                        *reinterpret_cast<void**>(spouse_b0 + 0x80) = &g_fake_stage_rtti_obj;
+                        *reinterpret_cast<void**>(spouse_b0 + 0x88) = &g_fake_client_stage_data;
+                        patched_stage = true;
+                    }
+                } else {
+                    outcome = kStoreOutWriteLockFail;
+                }
+            } else {
+                outcome = kStoreOutSpouseB0Bad;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            outcome = kStoreOutException;
+        }
+        // Release write lock BEFORE calling orig_fn / run_validator because fn_store_validate @ 0x02532A66
+        // acquires a read lock on *(client_spouse + 0x08).
+        if (pre_wguard.lock_ptr != nullptr) {
+            seh_release_actor_write_lock(g_server_syms, pre_wguard);
+        }
+    }
+    if (patched_stage) {
+        run_validator(post_err);
+    }
+    g_store_hook_outcomes[outcome < kStoreOutCount ? outcome : kStoreOutException].fetch_add(1u, std::memory_order_relaxed);
+    g_store_hook_last_pre_err.store(pre_err, std::memory_order_relaxed);
+    g_store_hook_last_post_err.store(post_err, std::memory_order_relaxed);
+
+    if (patched_stage) {
+        g_store_hook_bridged_tx_count.fetch_add(1u, std::memory_order_relaxed);
+        g_store_hook_last_stage_id.store(g_fake_client_stage_data.stage_id_30, std::memory_order_relaxed);
+    }
+
+    __try {
+        orig_fn(self, arg2, arg3, arg4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    if (patched_stage && client_spouse && spouse_b0) {
+        ActorWriteLockGuard post_wguard{};
+        __try {
+            void* slock = *reinterpret_cast<void* const*>(client_spouse + 0x08);
+            if (slock && g_server_syms.fn_actor_write_lock && g_server_syms.fn_actor_write_unlock) {
+                const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(slock);
+                if (lvt &&
+                    is_in_range(lvt[3], g_server_syms.code_base, g_server_syms.code_size) &&
+                    is_in_range(lvt[4], g_server_syms.code_base, g_server_syms.code_size) &&
+                    is_in_range(lvt[6], g_server_syms.code_base, g_server_syms.code_size) &&
+                    is_in_range(lvt[8], g_server_syms.code_base, g_server_syms.code_size)) {
+                    reinterpret_cast<FnActorWriteLock>(g_server_syms.fn_actor_write_lock)(&post_wguard, slock, 1u);
+                }
+            }
+            if (post_wguard.lock_ptr != nullptr || !slock) {
+                if (*reinterpret_cast<void* const*>(spouse_b0 + 0x80) == &g_fake_stage_rtti_obj) {
+                    *reinterpret_cast<void**>(spouse_b0 + 0x80) = orig_80;
+                }
+                if (*reinterpret_cast<void* const*>(spouse_b0 + 0x88) == &g_fake_client_stage_data) {
+                    *reinterpret_cast<void**>(spouse_b0 + 0x88) = orig_88;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (post_wguard.lock_ptr != nullptr) {
+            seh_release_actor_write_lock(g_server_syms, post_wguard);
+        }
+    }
+    if (patched_client_holder && client_player) {
+        seh_restore_player_stage_holder_a0(g_server_syms, client_player, orig_client_holder_a0);
+    }
+    for (size_t k = 0; k < 2; ++k) {
+        if (patched_interact_npcs[k] && interact_npc_slots[k]) {
+            __try {
+                if (*interact_npc_slots[k] == spouse_key) {
+                    *interact_npc_slots[k] = orig_interact_npcs[k];
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+}
+
+void seh_restore_store_buy_sell_vtable_hooks() noexcept {
+    while (g_store_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    g_store_hook_self_actor_key.store(0u, std::memory_order_release);
+    g_store_hook_spouse_actor_key.store(0u, std::memory_order_release);
+    for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+        auto& s = g_store_buy_sell_hooks[i];
+        if (s.obj && s.orig_vt) {
+            __try {
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<void* volatile*>(s.obj),
+                    reinterpret_cast<void*>(s.orig_vt),
+                    reinterpret_cast<void*>(&s.cloned_vt[1]));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        s.obj = nullptr;
+        s.orig_vt = nullptr;
+        // Keep s.orig_dtor and s.orig_exec intact for any in-flight virtual call through cloned_vt.
+    }
+    g_store_hook_lock.clear(std::memory_order_release);
+}
+
+uint32_t seh_install_store_buy_sell_vtable_hooks(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t self_actor_key,
+    uint32_t spouse_actor_key) noexcept {
+    if (!syms.fn_npc_buy_store_on_open || !syms.fn_get_stage_type_info ||
+        self_actor_key == 0 || spouse_actor_key == 0) {
+        return 0u;
+    }
+    void* channel = nullptr;
+    if (!seh_read_ui_store_channel(syms, channel) || !channel) {
+        return 0u;
+    }
+    while (g_store_hook_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    g_store_hook_get_stage_type_info.store(syms.fn_get_stage_type_info, std::memory_order_release);
+    g_store_hook_orig_exec.store(syms.fn_npc_store_buy_sell_exec, std::memory_order_release);
+    g_store_hook_self_actor_key.store(self_actor_key, std::memory_order_release);
+    g_store_hook_spouse_actor_key.store(spouse_actor_key, std::memory_order_release);
+
+    uint32_t hooked = 0u;
+    for (size_t i = 0; i < kMaxStoreBuySellHooks; ++i) {
+        if (g_store_buy_sell_hooks[i].obj != nullptr) {
+            ++hooked;
+        }
+    }
+    if (hooked < kMaxStoreBuySellHooks) {
+        __try {
+            const auto* ch = reinterpret_cast<const uint8_t*>(channel);
+            const auto* handlers = *reinterpret_cast<const uint8_t* const*>(ch + 0x40);
+            const uint32_t hcount = *reinterpret_cast<const uint32_t*>(ch + 0x48);
+            if (handlers && hcount > 0 && hcount <= 4096u) {
+                for (uint32_t i = 0; i < hcount && hooked < kMaxStoreBuySellHooks; ++i) {
+                    const uint8_t* h = handlers + static_cast<size_t>(i) * 0x20u;
+                    const auto* receiver = *reinterpret_cast<const uint8_t* const*>(h + 0x00);
+                    const uintptr_t cb = *reinterpret_cast<const uintptr_t*>(h + 0x08);
+                    if (!receiver || cb != syms.fn_store_open_thunk) continue;
+                    const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x80);
+                    const uint32_t entry_cnt = *reinterpret_cast<const uint32_t*>(receiver + 0x84);
+                    const auto* buckets = *reinterpret_cast<const uint8_t* const*>(receiver + 0x90);
+                    const auto* entries = *reinterpret_cast<const uint8_t* const* const*>(receiver + 0x98);
+                    if (!buckets || !entries || bucket_cnt == 0 || bucket_cnt > 4096u ||
+                        entry_cnt == 0 || entry_cnt > 4096u) {
+                        continue;
+                    }
+                    for (uint32_t b = 0; b < bucket_cnt && hooked < kMaxStoreBuySellHooks; ++b) {
+                        const uint8_t* bkt = buckets + static_cast<size_t>(b) * 0x100u;
+                        const uint32_t blen = *reinterpret_cast<const uint32_t*>(bkt);
+                        if (blen == 0 || blen > 31u) continue;
+                        for (uint32_t j = 0; j < blen && hooked < kMaxStoreBuySellHooks; ++j) {
+                            const uint32_t eidx = *reinterpret_cast<const uint32_t*>(
+                                bkt + 8u + static_cast<size_t>(j) * 8u + 4u);
+                            if (eidx >= entry_cnt + 256u) continue;
+                            const uint8_t* entry = entries[eidx];
+                            if (!entry) continue;
+                            void* child_panel = *reinterpret_cast<void* const*>(entry + 0x10);
+                            if (!child_panel) continue;
+                            bool already = false;
+                            for (size_t k = 0; k < kMaxStoreBuySellHooks; ++k) {
+                                if (g_store_buy_sell_hooks[k].obj == child_panel) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (already) continue;
+                            auto* vt = *reinterpret_cast<uintptr_t* const*>(child_panel);
+                            if (!vt || reinterpret_cast<uintptr_t>(vt) < 0x10000u) continue;
+                            const uintptr_t vt498 = vt[0x498 / 8];
+                            const bool is_buy_view = (vt498 == syms.fn_npc_buy_store_on_open);
+                            const bool is_sell_view = (syms.fn_npc_sell_store_on_open != 0 && vt498 == syms.fn_npc_sell_store_on_open);
+                            if (!is_buy_view && !is_sell_view) continue;
+                            if (!is_in_engine_code(syms, vt[0])) continue;
+                            if (!is_in_engine_code(syms, vt[kStoreBuySellExecSlot])) continue;
+                            const size_t copy_slots = is_buy_view ? kStoreBuySellVtableSlots : kStoreBuySellSellViewSlots;
+                            // Pin slot 0 to NpcStoreBuyView (176 slots) and slot 1 to NpcStoreSellView (172 slots),
+                            // updating entries in place without zeroing cloned_vt so concurrent vtable dispatches stay valid.
+                            const size_t slot_idx = is_buy_view ? 0u : 1u;
+                            auto& slot = g_store_buy_sell_hooks[slot_idx];
+                            if (slot.obj == nullptr) {
+                                slot.cloned_vt[0] = vt[-1];
+                                for (size_t s = 0; s < copy_slots; ++s) {
+                                    slot.cloned_vt[s + 1] = vt[s];
+                                }
+                                slot.orig_vt = vt;
+                                slot.orig_dtor = reinterpret_cast<FnNpcStorePanelDtor>(vt[0]);
+                                slot.orig_exec = vt[kStoreBuySellExecSlot];
+                                slot.cloned_vt[1] = reinterpret_cast<uintptr_t>(&hook_npc_store_panel_dtor);
+                                slot.cloned_vt[1 + kStoreBuySellExecSlot] =
+                                    reinterpret_cast<uintptr_t>(&hook_npc_store_buy_sell_exec);
+                                slot.obj = child_panel;
+                                void* prev = InterlockedCompareExchangePointer(
+                                    reinterpret_cast<void* volatile*>(child_panel),
+                                    reinterpret_cast<void*>(&slot.cloned_vt[1]),
+                                    reinterpret_cast<void*>(vt));
+                                if (prev == reinterpret_cast<void*>(vt)) {
+                                    ++hooked;
+                                } else {
+                                    slot.obj = nullptr;
+                                    slot.orig_vt = nullptr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_store_hook_lock.clear(std::memory_order_release);
+    return hooked;
+}
+
+void seh_restore_detect_comp_on_actor(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* actor,
+    const SuppressedDetectBackup& bak) noexcept {
+    seh_restore_detect_target_vtable_hook();
+    seh_restore_ai_actor_fear_vtable_hook();
+    seh_restore_all_ai_state_ignore_lists(false);
+    seh_restore_all_action_chart_fear_vtable_hooks();
+    if (!actor || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return;
+    }
+    ActorWriteLockGuard wguard{};
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        auto* detect_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x50) : nullptr;
+        if (actor_lock && detect_comp) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[6], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, actor_lock, 1u);
+                if (wguard.lock_ptr != nullptr) {
+                    auto* p110 = reinterpret_cast<uint16_t*>(detect_comp + 0x110);
+                    auto* p112 = reinterpret_cast<uint16_t*>(detect_comp + 0x112);
+                    auto* p114 = reinterpret_cast<uint16_t*>(detect_comp + 0x114);
+                    if (bak.overrode_110_112) {
+                        if (*p110 == bak.applied_110) *p110 = bak.orig_110;
+                        if (*p112 == bak.applied_112) *p112 = bak.orig_112;
+                    } else if (bak.cleared_110_112) {
+                        if (*p110 == kInvalidIndex16) *p110 = bak.orig_110;
+                        if (*p112 == kInvalidIndex16) *p112 = bak.orig_112;
+                    }
+                    if (bak.overrode_114) {
+                        if (*p114 == bak.applied_114) {
+                            *p114 = bak.orig_114;
+                        }
+                    } else if (bak.cleared_110_112) {
+                        if (*p114 == kInvalidIndex16) *p114 = bak.orig_114;
+                    }
+                    if (bak.overrode_b40) {
+                        if (detect_comp[0x40] == 2u || detect_comp[0x40] == 0u) {
+                            detect_comp[0x40] = bak.orig_b40;
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (wguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, wguard);
+    }
+    if (bak.applied_bo_buff && syms.fn_change_buff_level != 0) {
+        void* buff_level_mgr = nullptr;
+        __try {
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+            const auto* buf_c = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0xF0) : nullptr;
+            if (buf_c && reinterpret_cast<uintptr_t>(buf_c) >= 0x10000u) {
+                buff_level_mgr = *reinterpret_cast<void* const*>(buf_c + 0x30u);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            buff_level_mgr = nullptr;
+        }
+        if (buff_level_mgr && reinterpret_cast<uintptr_t>(buff_level_mgr) >= 0x10000u) {
+            using FnChangeBuffLevel = uint32_t*(__fastcall*)(
+                void*, uint32_t*, uint16_t, const BuffLevelDesc*, const BuffLevelDesc*, const uint32_t*, uint64_t);
+            uint32_t default_tag = 0u;
+            __try {
+                if (syms.g_passive_buff_default_tag) {
+                    default_tag = *syms.g_passive_buff_default_tag;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                default_tag = 0u;
+            }
+            const BuffLevelDesc empty_d = make_empty_buff_level_desc();
+            __try {
+                uint32_t rem_err = 0u;
+                reinterpret_cast<FnChangeBuffLevel>(syms.fn_change_buff_level)(
+                    buff_level_mgr, &rem_err, kBuffInfoIdxBattleOrder, &bak.active_bo_buff, &empty_d, &default_tag, 0ull);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    void* buf_comp_rem = nullptr;
+    __try {
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        if (comps && reinterpret_cast<uintptr_t>(comps) >= 0x10000u) {
+            buf_comp_rem = *reinterpret_cast<void* const*>(comps + 0xF0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        buf_comp_rem = nullptr;
+    }
+    if (buf_comp_rem && reinterpret_cast<uintptr_t>(buf_comp_rem) >= 0x10000u) {
+        if (g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == bak.actor_key) {
+            seh_remove_witch_cast_vfx_on_buff_comp(syms, buf_comp_rem);
+        }
+        if (bak.applied_immune_buff && bak.applied_immune_sidx != kInvalidIndex16 &&
+            bak.applied_immune_skey != 0u && syms.fn_remove_passive_skill_buff != 0) {
+            __try {
+                alignas(16) uint8_t ctx16[16]{};
+                *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = bak.applied_immune_skey;
+                ctx16[0x08u] = 0x24u;
+                const uint16_t sidx = bak.applied_immune_sidx;
+                using FnRemovePassiveSkillBuff = void(__fastcall*)(void*, const uint16_t*, int32_t, const uint8_t*);
+                reinterpret_cast<FnRemovePassiveSkillBuff>(syms.fn_remove_passive_skill_buff)(
+                    buf_comp_rem, &sidx, 1, ctx16);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+}
+
+void seh_bind_or_clear_ui_interact_npc_key(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t spouse_actor_key,
+    bool bind) noexcept {
+    if (spouse_actor_key == 0) {
+        return;
+    }
+    __try {
+        uint32_t* slots[2] = {};
+        if (syms.g_ui_mgr) {
+            const auto* uim = reinterpret_cast<const uint8_t*>(*syms.g_ui_mgr);
+            const auto* sub90 = uim ? *reinterpret_cast<const uint8_t* const*>(uim + 0x90) : nullptr;
+            auto* dlg = sub90 ? *reinterpret_cast<uint8_t* const*>(sub90 + 0x1228) : nullptr;
+            if (dlg && reinterpret_cast<uintptr_t>(dlg) >= 0x10000u) {
+                slots[0] = reinterpret_cast<uint32_t*>(dlg + 0xC8);
+            }
+        }
+        if (syms.g_game_client) {
+            const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+            const auto* sub20 = gc ? *reinterpret_cast<const uint8_t* const*>(gc + 0x20) : nullptr;
+            auto* dlg = sub20 ? *reinterpret_cast<uint8_t* const*>(sub20 + 0x1228) : nullptr;
+            if (dlg && reinterpret_cast<uintptr_t>(dlg) >= 0x10000u) {
+                auto* s1 = reinterpret_cast<uint32_t*>(dlg + 0xC8);
+                if (s1 != slots[0]) {
+                    slots[1] = s1;
+                }
+            }
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            if (!slots[i]) continue;
+            if (bind) {
+                if (*slots[i] == 0u || *slots[i] == spouse_actor_key) {
+                    *slots[i] = spouse_actor_key;
+                }
+            } else {
+                if (*slots[i] == spouse_actor_key) {
+                    *slots[i] = 0u;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+using FnRegionToWarehouseKey = void*(__fastcall*)(void* out_wh_key_buf, uint16_t region_key);
+
+struct WorkshopRegionOverrideState {
+    uint16_t* slot_ptr = nullptr;
+    uint16_t orig_val = kInvalidIndex16;
+    uint16_t applied_val = kInvalidIndex16;
+    uint16_t cached_valid_region = kInvalidIndex16;
+    uint16_t cached_valid_wh = kInvalidIndex16;
+    bool active = false;
+    bool probed_valid_region = false;
+};
+
+std::atomic_flag g_workshop_region_lock = ATOMIC_FLAG_INIT;
+WorkshopRegionOverrideState g_workshop_region_state{};
+
+void lock_workshop_region() noexcept {
+    while (g_workshop_region_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+}
+
+void unlock_workshop_region() noexcept {
+    g_workshop_region_lock.clear(std::memory_order_release);
+}
+
+uint8_t* seh_resolve_active_stat_config_sub(const ResolvedSpouseSymbols& syms) noexcept {
+    if (!syms.g_stat_config) {
+        return nullptr;
+    }
+    __try {
+        const auto* tls_arr = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58));
+        const uint8_t* tls0 = tls_arr ? tls_arr[0] : nullptr;
+        if (!tls0) {
+            return nullptr;
+        }
+        void** slot = (tls0[0x1FBu] != 0u && syms.g_stat_config_alt != nullptr)
+            ? syms.g_stat_config_alt
+            : syms.g_stat_config;
+        const auto* cfg_ptr = reinterpret_cast<const uint8_t*>(*slot);
+        if (!cfg_ptr || reinterpret_cast<uintptr_t>(cfg_ptr) < 0x10000u) {
+            return nullptr;
+        }
+        const auto* cfg_obj = *reinterpret_cast<const uint8_t* const*>(cfg_ptr);
+        if (!cfg_obj || reinterpret_cast<uintptr_t>(cfg_obj) < 0x10000u) {
+            return nullptr;
+        }
+        auto* cfg_sub = *reinterpret_cast<uint8_t* const*>(cfg_obj + 0x08);
+        if (!cfg_sub || reinterpret_cast<uintptr_t>(cfg_sub) < 0x10000u) {
+            return nullptr;
+        }
+        return cfg_sub;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool seh_lookup_warehouse_for_region(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t region_key,
+    uint16_t& out_wh_key) noexcept {
+    out_wh_key = kInvalidIndex16;
+    if (!syms.fn_region_to_warehouse_key || !has_valid_engine_tls()) {
+        return false;
+    }
+    __try {
+        alignas(8) uint64_t wh_buf = 0xFFFFFFFFFFFFFFFFull;
+        reinterpret_cast<FnRegionToWarehouseKey>(syms.fn_region_to_warehouse_key)(&wh_buf, region_key);
+        out_wh_key = *reinterpret_cast<const uint16_t*>(&wh_buf);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_wh_key = kInvalidIndex16;
+        return false;
+    }
+}
+
+// Binds or restores the client player's active warehouse-mapped region key at *((*(*g_stat_config) + 0x08) + 0x220) + 0x82
+// during a remote Witch Abyss Workshop session (SocketAdd / SocketEquip / SocketUnequip).
+// Verified @ 0x013670AC..0x01367121 (Embed -> 0x02F49AD8) and @ 0x0136844F..0x0136853E (AddSocket -> 0x02F4E80A):
+// both client packet builders read uint16_t [sub220 + 0x82] and the server calls 0x003EBB50(&wh_key, reg82), rejecting
+// the transaction whenever wh_key == 0xFFFF (such as in the open wilderness where 0x014360F6 writes 0xFFFF).
+bool seh_bind_or_restore_workshop_region_key(
+    const ResolvedSpouseSymbols& syms,
+    bool bind,
+    uint16_t* out_reg_key = nullptr,
+    uint16_t* out_wh_key = nullptr) noexcept {
+    if (out_reg_key) *out_reg_key = kInvalidIndex16;
+    if (out_wh_key) *out_wh_key = kInvalidIndex16;
+
+    if (!bind) {
+        uint16_t* slot_to_restore = nullptr;
+        uint16_t orig_val = kInvalidIndex16;
+        uint16_t applied_val = kInvalidIndex16;
+        lock_workshop_region();
+        if (g_workshop_region_state.active) {
+            slot_to_restore = g_workshop_region_state.slot_ptr;
+            orig_val = g_workshop_region_state.orig_val;
+            applied_val = g_workshop_region_state.applied_val;
+            g_workshop_region_state.active = false;
+            g_workshop_region_state.slot_ptr = nullptr;
+        }
+        unlock_workshop_region();
+        if (slot_to_restore) {
+            __try {
+                if (*slot_to_restore == applied_val) {
+                    *slot_to_restore = orig_val;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return true;
+    }
+
+    if (!syms.fn_region_to_warehouse_key || !syms.g_stat_config || !has_valid_engine_tls()) {
+        return false;
+    }
+
+    uint16_t* slot_82 = nullptr;
+    uint16_t cur_reg = kInvalidIndex16;
+    __try {
+        uint8_t* cfg_sub = seh_resolve_active_stat_config_sub(syms);
+        uint8_t* sub220 = cfg_sub ? *reinterpret_cast<uint8_t* const*>(cfg_sub + 0x220u) : nullptr;
+        if (sub220 && reinterpret_cast<uintptr_t>(sub220) >= 0x10000u) {
+            slot_82 = reinterpret_cast<uint16_t*>(sub220 + 0x82u);
+            cur_reg = *slot_82;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        slot_82 = nullptr;
+    }
+    if (!slot_82) {
+        return false;
+    }
+
+    uint16_t cur_wh = kInvalidIndex16;
+    if (!seh_lookup_warehouse_for_region(syms, cur_reg, cur_wh)) {
+        return false;
+    }
+    if (cur_wh != kInvalidIndex16) {
+        if (out_reg_key) *out_reg_key = cur_reg;
+        if (out_wh_key) *out_wh_key = cur_wh;
+        return true;
+    }
+
+    uint16_t valid_reg = kInvalidIndex16;
+    uint16_t valid_wh = kInvalidIndex16;
+    lock_workshop_region();
+    const bool already_probed = g_workshop_region_state.probed_valid_region;
+    valid_reg = g_workshop_region_state.cached_valid_region;
+    valid_wh = g_workshop_region_state.cached_valid_wh;
+    unlock_workshop_region();
+
+    if (!already_probed) {
+        for (uint32_t cand = 0u; cand < 0xFFFFu; ++cand) {
+            uint16_t wh = kInvalidIndex16;
+            if (seh_lookup_warehouse_for_region(syms, static_cast<uint16_t>(cand), wh) && wh != kInvalidIndex16) {
+                valid_reg = static_cast<uint16_t>(cand);
+                valid_wh = wh;
+                break;
+            }
+        }
+        lock_workshop_region();
+        g_workshop_region_state.probed_valid_region = true;
+        g_workshop_region_state.cached_valid_region = valid_reg;
+        g_workshop_region_state.cached_valid_wh = valid_wh;
+        unlock_workshop_region();
+    }
+
+    if (valid_reg == kInvalidIndex16 || valid_wh == kInvalidIndex16) {
+        return false;
+    }
+
+    bool applied_ok = false;
+    lock_workshop_region();
+    __try {
+        if (g_workshop_region_state.active && g_workshop_region_state.slot_ptr &&
+            g_workshop_region_state.slot_ptr != slot_82) {
+            if (*g_workshop_region_state.slot_ptr == g_workshop_region_state.applied_val) {
+                *g_workshop_region_state.slot_ptr = g_workshop_region_state.orig_val;
+            }
+            g_workshop_region_state.active = false;
+        }
+        const uint16_t live_reg = *slot_82;
+        if (!g_workshop_region_state.active || live_reg != valid_reg) {
+            g_workshop_region_state.slot_ptr = slot_82;
+            g_workshop_region_state.orig_val = live_reg;
+            g_workshop_region_state.applied_val = valid_reg;
+            g_workshop_region_state.active = true;
+            *slot_82 = valid_reg;
+        }
+        applied_ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        applied_ok = false;
+    }
+    unlock_workshop_region();
+
+    if (applied_ok) {
+        if (out_reg_key) *out_reg_key = valid_reg;
+        if (out_wh_key) *out_wh_key = valid_wh;
+    }
+    return applied_ok;
+}
+
+// Temporarily enables CharacterInfo + 0x2B (verified in Server AddSocket @ 0x02F4E8B0: cmp byte ptr [rcx + 0x2b], 0)
+// on the active Witch spouse during a SocketAdd session so AddSocket succeeds remotely, restoring the exact original byte
+// via compare-if-equal on close, failure, world reset, or shutdown.
+struct WorkshopAddSocketFlagState {
+    uint8_t* flag_ptr = nullptr;
+    uint8_t orig_val = 0u;
+    bool active = false;
+};
+std::atomic_flag g_workshop_add_socket_flag_lock = ATOMIC_FLAG_INIT;
+WorkshopAddSocketFlagState g_workshop_add_socket_flag_state{};
+
+void seh_bind_or_restore_workshop_add_socket_flag(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t char_idx,
+    bool bind,
+    uint8_t* out_orig_val = nullptr) noexcept {
+    if (out_orig_val) *out_orig_val = 0xFFu;
+    while (g_workshop_add_socket_flag_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    if (!bind) {
+        uint8_t* ptr = nullptr;
+        uint8_t orig = 0u;
+        if (g_workshop_add_socket_flag_state.active) {
+            ptr = g_workshop_add_socket_flag_state.flag_ptr;
+            orig = g_workshop_add_socket_flag_state.orig_val;
+            g_workshop_add_socket_flag_state.active = false;
+            g_workshop_add_socket_flag_state.flag_ptr = nullptr;
+        }
+        g_workshop_add_socket_flag_lock.clear(std::memory_order_release);
+        if (ptr) {
+            __try {
+                if (*ptr == 1u) {
+                    *ptr = orig;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return;
+    }
+    if (char_idx == kInvalidIndex16 || !syms.g_char_info_mgr) {
+        g_workshop_add_socket_flag_lock.clear(std::memory_order_release);
+        return;
+    }
+    InfoMgrView char_view{};
+    uint8_t* cp = nullptr;
+    uint32_t ckey = 0;
+    const uint8_t* cnm = nullptr;
+    if (seh_get_info_mgr_view(syms.g_char_info_mgr, char_view) && char_idx < char_view.count &&
+        seh_read_info_entry(char_view, char_idx, ckey, cnm, cp) && cp) {
+        __try {
+            uint8_t* fptr = cp + 0x2Bu;
+            if (g_workshop_add_socket_flag_state.active && g_workshop_add_socket_flag_state.flag_ptr &&
+                g_workshop_add_socket_flag_state.flag_ptr != fptr) {
+                if (*g_workshop_add_socket_flag_state.flag_ptr == 1u) {
+                    *g_workshop_add_socket_flag_state.flag_ptr = g_workshop_add_socket_flag_state.orig_val;
+                }
+                g_workshop_add_socket_flag_state.active = false;
+            }
+            const uint8_t cur = *fptr;
+            if (out_orig_val) *out_orig_val = cur;
+            if (cur == 0u) {
+                g_workshop_add_socket_flag_state.flag_ptr = fptr;
+                g_workshop_add_socket_flag_state.orig_val = cur;
+                g_workshop_add_socket_flag_state.active = true;
+                *fptr = 1u;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_workshop_add_socket_flag_lock.clear(std::memory_order_release);
+}
+
+void seh_restore_server_store_stage_on_actor(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* actor,
+    const SuppressedServerStageBackup& bak) noexcept {
+    if (!actor || !bak.active || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return;
+    }
+    ActorWriteLockGuard wguard{};
+    __try {
+        void* slock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        auto* spouse_b0 = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0xB0) : nullptr;
+        if (spouse_b0 && reinterpret_cast<uintptr_t>(spouse_b0) >= 0x10000u) {
+            bool locked_ok = false;
+            if (slock) {
+                const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(slock);
+                if (lvt &&
+                    is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                    is_in_range(lvt[4], syms.code_base, syms.code_size) &&
+                    is_in_range(lvt[6], syms.code_base, syms.code_size) &&
+                    is_in_range(lvt[8], syms.code_base, syms.code_size)) {
+                    reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, slock, 1u);
+                    locked_ok = (wguard.lock_ptr != nullptr);
+                }
+            }
+            if (locked_ok || !slock) {
+                if (*reinterpret_cast<void* const*>(spouse_b0 + 0x80) == &g_fake_stage_rtti_obj) {
+                    *reinterpret_cast<void**>(spouse_b0 + 0x80) = bak.orig_80;
+                }
+                if (*reinterpret_cast<void* const*>(spouse_b0 + 0x88) == &g_fake_server_stage_data) {
+                    *reinterpret_cast<void**>(spouse_b0 + 0x88) = bak.orig_88;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (wguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, wguard);
+    }
+}
+
+void seh_restore_server_store_stage_bridge(
+    const ResolvedSpouseSymbols& syms, uint32_t expected_key, bool touch_server_actors = true) noexcept {
+    SuppressedServerStageBackup bak{};
+    lock_suppressed_server_stage();
+    if (g_suppressed_server_stage_state.active &&
+        (expected_key == 0 || g_suppressed_server_stage_state.actor_key == expected_key)) {
+        bak = g_suppressed_server_stage_state;
+        g_suppressed_server_stage_state = SuppressedServerStageBackup{};
+        g_suppressed_server_stage_actor_key.store(0u, std::memory_order_release);
+    }
+    unlock_suppressed_server_stage();
+
+    if (!touch_server_actors || !bak.active || !has_valid_engine_tls() || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    if (bak.patched_spouse_b0 && bak.actor_key != 0) {
+        alignas(16) uint8_t prev_ref[0x28] = {};
+        bool prev_acq = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, prev_ref, bak.actor_key);
+                prev_acq = true;
+                if (prev_ref[0x10] != 0) {
+                    const auto* prev_actor = *reinterpret_cast<const uint8_t* const*>(prev_ref + 0x08);
+                    seh_restore_server_store_stage_on_actor(syms, prev_actor, bak);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (prev_acq) {
+            seh_release_actor_ref(syms, prev_ref);
+        }
+    }
+    if (bak.patched_player_holder && bak.player_actor_key != 0) {
+        alignas(16) uint8_t player_ref[0x28] = {};
+        bool player_acq = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, player_ref, bak.player_actor_key);
+                player_acq = true;
+                if (player_ref[0x10] != 0) {
+                    const auto* player_actor = *reinterpret_cast<const uint8_t* const*>(player_ref + 0x08);
+                    seh_restore_player_stage_holder_a0(syms, player_actor, bak.orig_player_holder_a0);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (player_acq) {
+            seh_release_actor_ref(syms, player_ref);
+        }
+    }
+}
+
+void seh_apply_server_store_stage_on_actor(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* server_player,
+    const uint8_t* server_spouse,
+    uint32_t spouse_actor_key,
+    uint32_t cmd_session_epoch) noexcept {
+    if (!server_player || !server_spouse || spouse_actor_key == 0 ||
+        !syms.fn_get_stage_type_info || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock ||
+        !has_valid_engine_tls()) {
+        return;
+    }
+    if ((cmd_session_epoch != 0 && cmd_session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) ||
+        g_server_shutdown.load(std::memory_order_acquire) ||
+        !g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint32_t prev_key = g_suppressed_server_stage_actor_key.load(std::memory_order_acquire);
+    if (prev_key != 0 && prev_key != spouse_actor_key) {
+        seh_restore_server_store_stage_bridge(syms, prev_key);
+    }
+    g_store_hook_get_stage_type_info.store(syms.fn_get_stage_type_info, std::memory_order_release);
+
+    uint32_t player_actor_key = 0u;
+    __try {
+        player_actor_key = *reinterpret_cast<const uint32_t*>(server_player + 0x60);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        player_actor_key = 0u;
+    }
+    if (player_actor_key == 0u) {
+        return;
+    }
+
+    uint64_t srv_pstage = 0ull;
+    uint64_t orig_srv_holder_a0 = 0ull;
+    bool patched_srv_holder = false;
+    seh_patch_or_read_player_stage_holder(
+        syms, server_player, srv_pstage, orig_srv_holder_a0, patched_srv_holder);
+    g_server_store_stage_last_pstage.store(srv_pstage, std::memory_order_relaxed);
+    if ((srv_pstage & 0x1FFFFFFFull) == 0ull) {
+        return;
+    }
+
+    if (patched_srv_holder) {
+        bool rollback_holder = false;
+        lock_suppressed_server_stage();
+        const bool epoch_ok = (cmd_session_epoch == 0 ||
+                               cmd_session_epoch == g_server_session_epoch.load(std::memory_order_acquire)) &&
+                              !g_server_shutdown.load(std::memory_order_acquire) &&
+                              g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire);
+        if (epoch_ok) {
+            if (!g_suppressed_server_stage_state.patched_player_holder) {
+                g_suppressed_server_stage_state.player_actor_key = player_actor_key;
+                g_suppressed_server_stage_state.orig_player_holder_a0 = orig_srv_holder_a0;
+                g_suppressed_server_stage_state.patched_player_holder = true;
+            }
+            if (g_suppressed_server_stage_state.actor_key == 0u) {
+                g_suppressed_server_stage_state.actor_key = spouse_actor_key;
+                g_suppressed_server_stage_actor_key.store(spouse_actor_key, std::memory_order_release);
+            }
+            g_suppressed_server_stage_state.active = true;
+        } else {
+            rollback_holder = true;
+        }
+        unlock_suppressed_server_stage();
+        if (rollback_holder) {
+            seh_restore_player_stage_holder_a0(syms, server_player, orig_srv_holder_a0);
+            return;
+        }
+    }
+
+    ActorWriteLockGuard wguard{};
+    bool newly_bridged = false;
+    __try {
+        void* slock = *reinterpret_cast<void* const*>(server_spouse + 0x08);
+        const auto* scomps = *reinterpret_cast<const uint8_t* const*>(server_spouse + 0x68);
+        auto* spouse_b0 = scomps ? *reinterpret_cast<uint8_t* const*>(scomps + 0xB0) : nullptr;
+        if (spouse_b0 && reinterpret_cast<uintptr_t>(spouse_b0) >= 0x10000u) {
+            bool locked_ok = false;
+            if (slock) {
+                const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(slock);
+                if (lvt &&
+                    is_in_engine_code(syms, lvt[3]) &&
+                    is_in_engine_code(syms, lvt[4]) &&
+                    is_in_engine_code(syms, lvt[6]) &&
+                    is_in_engine_code(syms, lvt[8])) {
+                    reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, slock, 1u);
+                    locked_ok = (wguard.lock_ptr != nullptr);
+                }
+            }
+            if (locked_ok || !slock) {
+                lock_suppressed_server_stage();
+                const bool epoch_ok = (cmd_session_epoch == 0 ||
+                                       cmd_session_epoch == g_server_session_epoch.load(std::memory_order_acquire)) &&
+                                      !g_server_shutdown.load(std::memory_order_acquire) &&
+                                      g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire);
+                if (epoch_ok) {
+                    void* cur_80 = *reinterpret_cast<void* const*>(spouse_b0 + 0x80);
+                    void* cur_88 = *reinterpret_cast<void* const*>(spouse_b0 + 0x88);
+                    if (cur_80 == &g_fake_stage_rtti_obj && cur_88 == &g_fake_server_stage_data) {
+                        g_fake_server_stage_data.stage_id_30 = srv_pstage;
+                    } else {
+                        uint64_t cur_sid = 0ull;
+                        if (cur_88 && reinterpret_cast<uintptr_t>(cur_88) >= 0x10000u) {
+                            cur_sid = *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(cur_88) + 0x30);
+                        }
+                        if (!cur_80 || !cur_88 || cur_sid != srv_pstage) {
+                            if (!g_suppressed_server_stage_state.patched_spouse_b0 ||
+                                g_suppressed_server_stage_state.actor_key != spouse_actor_key) {
+                                g_suppressed_server_stage_state.actor_key = spouse_actor_key;
+                                g_suppressed_server_stage_state.orig_80 = cur_80;
+                                g_suppressed_server_stage_state.orig_88 = cur_88;
+                                g_suppressed_server_stage_state.patched_spouse_b0 = true;
+                                g_suppressed_server_stage_state.active = true;
+                                g_suppressed_server_stage_actor_key.store(spouse_actor_key, std::memory_order_release);
+                            }
+                            g_fake_server_stage_data.stage_id_30 = srv_pstage;
+                            *reinterpret_cast<void**>(spouse_b0 + 0x80) = &g_fake_stage_rtti_obj;
+                            *reinterpret_cast<void**>(spouse_b0 + 0x88) = &g_fake_server_stage_data;
+                            newly_bridged = true;
+                        }
+                    }
+                }
+                unlock_suppressed_server_stage();
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        newly_bridged = false;
+    }
+    if (wguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, wguard);
+    }
+
+    if (newly_bridged) {
+        g_server_store_stage_bridged_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void seh_execute_server_store_stage_bridge_cmd(
+    const ResolvedSpouseSymbols& syms,
+    const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (cmd.session_epoch != 0 && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Use the atomic desired-state flag as the single source of truth so out-of-order or back-to-back
+    // shop tab switches (e.g. BuyShop -> SellShop on the same tick) never leave the bridge disabled or leaked.
+    if (!g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire)) {
+        seh_restore_server_store_stage_bridge(syms, 0u);
+        return;
+    }
+    const uint32_t desired_key = g_spouse_shop_server_bridge_target_key.load(std::memory_order_acquire);
+    if (!server_self_player || cmd.self_char_idx == kInvalidIndex16 || desired_key == 0 ||
+        !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key || !syms.fn_get_active_living_together_entry) {
+        return;
+    }
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    bool ref_acquired = false;
+    __try {
+        const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+        const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
+        if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
+            bool married = false;
+            uint32_t npc_id = 0;
+            uint32_t spawned_key = 0;
+            if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key) &&
+                married && spawned_key != 0 && spawned_key == desired_key) {
+                void** sam_slot = *syms.g_server_actor_mgr;
+                if (sam_slot && *sam_slot) {
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
+                    ref_acquired = true;
+                    if (spouse_ref[0x10] != 0) {
+                        const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                        if (spouse_actor) {
+                            seh_apply_server_store_stage_on_actor(syms, sp, spouse_actor, spawned_key, cmd.session_epoch);
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+}
+
+bool any_fear_suppression_active() noexcept {
+    return g_suppressed_detect_actor_key.load(std::memory_order_acquire) != 0u ||
+           g_ai_actor_hook_obj.load(std::memory_order_acquire) != nullptr ||
+           g_patched_ai_state_active_count.load(std::memory_order_acquire) != 0u ||
+           g_detect_target_hook_obj.load(std::memory_order_acquire) != nullptr ||
+           g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr ||
+           g_ac_hook_slots[1].obj.load(std::memory_order_acquire) != nullptr;
+}
+
+bool any_fear_suppression_for_other_actor(uint32_t active_spouse_key) noexcept {
+    const uint32_t sd = g_suppressed_detect_actor_key.load(std::memory_order_acquire);
+    if (sd != 0u && sd != active_spouse_key) return true;
+    const uint32_t dt = g_detect_target_hook_actor_key.load(std::memory_order_acquire);
+    if (dt != 0u && dt != active_spouse_key) return true;
+    const uint32_t ai = g_ai_actor_hook_actor_key.load(std::memory_order_acquire);
+    if (ai != 0u && ai != active_spouse_key) return true;
+    const uint32_t aign = g_patched_ai_state_owner_key.load(std::memory_order_acquire);
+    if (aign != 0u && aign != active_spouse_key) return true;
+    for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+        const uint32_t ak = g_ac_hook_slots[i].actor_key.load(std::memory_order_acquire);
+        if (ak != 0u && ak != active_spouse_key) return true;
+    }
+    return false;
+}
+
+void seh_restore_suppressed_detect_by_key(
+    const ResolvedSpouseSymbols& syms, uint32_t expected_key, bool touch_server_actors = true) noexcept {
+    if (!g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire) || expected_key != 0) {
+        seh_restore_server_store_stage_bridge(syms, expected_key, touch_server_actors);
+    }
+    if (expected_key == 0 || g_detect_target_hook_actor_key.load(std::memory_order_acquire) == expected_key) {
+        seh_restore_detect_target_vtable_hook();
+    }
+    if (expected_key == 0 || g_ai_actor_hook_actor_key.load(std::memory_order_acquire) == expected_key) {
+        seh_restore_ai_actor_fear_vtable_hook();
+    }
+    if (expected_key == 0 || g_patched_ai_state_owner_key.load(std::memory_order_acquire) == expected_key) {
+        seh_restore_all_ai_state_ignore_lists(false);
+    }
+    for (size_t i = 0; i < kMaxActionChartHookSlots; ++i) {
+        if (expected_key == 0 || g_ac_hook_slots[i].actor_key.load(std::memory_order_acquire) == expected_key) {
+            seh_restore_action_chart_fear_vtable_hook_slot(i);
+        }
+    }
+    if (expected_key == 0) {
+        clear_recent_hostile_attackers();
+    }
+
+    SuppressedDetectBackup bak{};
+    lock_suppressed_detect();
+    if (g_suppressed_detect_state.actor_key != 0 &&
+        (expected_key == 0 || g_suppressed_detect_state.actor_key == expected_key)) {
+        bak = g_suppressed_detect_state;
+        g_suppressed_detect_state = SuppressedDetectBackup{};
+        g_suppressed_detect_actor_key.store(0u, std::memory_order_release);
+    }
+    unlock_suppressed_detect();
+
+    if (!touch_server_actors || bak.actor_key == 0 || !has_valid_engine_tls() || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    alignas(16) uint8_t prev_ref[0x28] = {};
+    bool prev_acq = false;
+    __try {
+        void** sam_slot = *syms.g_server_actor_mgr;
+        if (sam_slot && *sam_slot) {
+            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, prev_ref, bak.actor_key);
+            prev_acq = true;
+            if (prev_ref[0x10] != 0) {
+                const auto* prev_actor = *reinterpret_cast<const uint8_t* const*>(prev_ref + 0x08);
+                seh_restore_detect_comp_on_actor(syms, prev_actor, bak);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (prev_acq) {
+        seh_release_actor_ref(syms, prev_ref);
+    }
+}
+
+// Suppresses civilian Fear / WarningFear / FearIndirect / Runaway perception on a married civilian/Witch spouse
+// by applying a verified zero-Fear DetectReactionInfo index into ServerDetectActorComponent+0x114 (Priority #1
+// in GetActiveDetectReactionKey @ 0x0C55AAB0, short-circuiting ActionInfo overrides at comps[+0x40]) under the
+// actor write lock, and clearing any already-active Fear/Runaway focus on ServerDetectTargetComponent (comps+0x170)
+// via fn_clear_detect_target (0x023DA440). Returns bitmask: bit0=patched_or_cleared, bit1=active_fear_cleared.
+uint8_t seh_suppress_or_restore_civilian_fear_detect(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor,
+    uint32_t spouse_actor_key,
+    uint32_t /*self_player_key*/,
+    bool suppress_fear,
+    uint16_t calm_detect_idx,
+    uint32_t cmd_session_epoch) noexcept {
+    if (!spouse_actor || spouse_actor_key == 0 || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return 0u;
+    }
+
+    // If switching to a different spouse actor while an older actor still has any detect override or cloned fear-blocker hook,
+    // restore the old actor first even when the newly active spouse does not require fear suppression.
+    if (any_fear_suppression_for_other_actor(spouse_actor_key)) {
+        seh_restore_suppressed_detect_by_key(syms, 0u);
+    }
+
+    if (!suppress_fear) {
+        seh_restore_detect_target_vtable_hook();
+        seh_restore_ai_actor_fear_vtable_hook();
+        seh_restore_all_ai_state_ignore_lists(false);
+        seh_restore_all_action_chart_fear_vtable_hooks();
+        SuppressedDetectBackup bak{};
+        lock_suppressed_detect();
+        if (g_suppressed_detect_state.actor_key == spouse_actor_key) {
+            bak = g_suppressed_detect_state;
+            g_suppressed_detect_state = SuppressedDetectBackup{};
+            g_suppressed_detect_actor_key.store(0u, std::memory_order_release);
+        }
+        unlock_suppressed_detect();
+        if (bak.actor_key == spouse_actor_key) {
+            seh_restore_detect_comp_on_actor(syms, spouse_actor, bak);
+        }
+        return 0u;
+    }
+
+    uint8_t flags = 0u;
+    uint8_t* detect_target_comp = nullptr;
+    uint8_t* ai_actor_comp = nullptr;
+    uint8_t* server_ac_comp = nullptr;
+
+    // Step 1: Under actor write lock + leaf backup lock, check session epoch BEFORE mutating comps[+0x50] + 0x110..0x114
+    // so an epoch change or shutdown can never leave overridden indices without a committed backup record.
+    ActorWriteLockGuard wguard{};
+    bool detect_lock_held = false;
+    uint16_t diag_110 = kInvalidIndex16;
+    uint16_t diag_114 = kInvalidIndex16;
+    uint8_t diag_b40 = 0xFFu;
+    const bool use_calm_override = (calm_detect_idx != kInvalidIndex16);
+    bool did_patch_detect = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68);
+        auto* detect_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x50) : nullptr;
+        server_ac_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x40) : nullptr;
+        if (!server_ac_comp && comps) {
+            server_ac_comp = *reinterpret_cast<uint8_t* const*>(comps + 0x30);
+        }
+        ai_actor_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x58) : nullptr;
+        detect_target_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x170) : nullptr;
+        if (actor_lock && detect_comp) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[6], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, actor_lock, 1u);
+                if (wguard.lock_ptr != nullptr) {
+                    auto* p110 = reinterpret_cast<uint16_t*>(detect_comp + 0x110);
+                    auto* p112 = reinterpret_cast<uint16_t*>(detect_comp + 0x112);
+                    auto* p114 = reinterpret_cast<uint16_t*>(detect_comp + 0x114);
+                    uint8_t* pb40 = detect_comp + 0x40;
+                    const uint16_t c110 = *p110;
+                    const uint16_t c112 = *p112;
+                    const uint16_t c114 = *p114;
+                    const uint8_t cb40 = *pb40;
+                    diag_110 = c110;
+                    diag_114 = c114;
+                    diag_b40 = cb40;
+                    lock_suppressed_detect();
+                    detect_lock_held = true;
+                    const bool epoch_ok = (cmd_session_epoch == 0 ||
+                                           cmd_session_epoch == g_server_session_epoch.load(std::memory_order_acquire)) &&
+                                          !g_server_shutdown.load(std::memory_order_acquire);
+                    if (epoch_ok) {
+                        if (g_suppressed_detect_state.actor_key != spouse_actor_key) {
+                            g_suppressed_detect_state = SuppressedDetectBackup{};
+                            g_suppressed_detect_state.actor_key = spouse_actor_key;
+                            g_suppressed_detect_state.orig_110 = c110;
+                            g_suppressed_detect_state.orig_112 = c112;
+                            g_suppressed_detect_state.orig_114 = c114;
+                            g_suppressed_detect_state.orig_b40 = cb40;
+                            g_suppressed_detect_actor_key.store(spouse_actor_key, std::memory_order_release);
+                        }
+                        // Leave detect_comp + 0x40 at vanilla NonBattle (3): overriding it to 0 (Melee) or 2
+                        // (NoOrderBattle) pushes LivingTogether ServerNpc AI into spAct=2 back-weapon-draw loops.
+                        // Civilian cowering is already blocked by c=(65534,65534,65534), +0x1B0=0, DetectTarget hook,
+                        // AIState ignore-list [0..30], ServerAIActor vt[50]/[51] hook, and Passive_Immune_Damage.
+                        if (use_calm_override) {
+                            if (c110 != calm_detect_idx || c112 != calm_detect_idx || c114 != calm_detect_idx) {
+                                g_suppressed_detect_state.applied_110 = calm_detect_idx;
+                                g_suppressed_detect_state.applied_112 = calm_detect_idx;
+                                g_suppressed_detect_state.applied_114 = calm_detect_idx;
+                                g_suppressed_detect_state.overrode_110_112 = true;
+                                g_suppressed_detect_state.overrode_114 = true;
+                                g_suppressed_detect_actor_key.store(spouse_actor_key, std::memory_order_release);
+                                *p110 = calm_detect_idx;
+                                *p112 = calm_detect_idx;
+                                *p114 = calm_detect_idx;
+                                diag_110 = calm_detect_idx;
+                                diag_114 = calm_detect_idx;
+                                did_patch_detect = true;
+                            }
+                        } else if (c110 != kInvalidIndex16 || c112 != kInvalidIndex16 || c114 != kInvalidIndex16) {
+                            g_suppressed_detect_state.cleared_110_112 = true;
+                            g_suppressed_detect_state.applied_114 = kInvalidIndex16;
+                            g_suppressed_detect_state.overrode_114 = false;
+                            g_suppressed_detect_actor_key.store(spouse_actor_key, std::memory_order_release);
+                            *p110 = kInvalidIndex16;
+                            *p112 = kInvalidIndex16;
+                            *p114 = kInvalidIndex16;
+                            diag_110 = kInvalidIndex16;
+                            diag_114 = kInvalidIndex16;
+                            did_patch_detect = true;
+                        }
+                    }
+                    detect_lock_held = false;
+                    unlock_suppressed_detect();
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (detect_lock_held) {
+        detect_lock_held = false;
+        unlock_suppressed_detect();
+    }
+    if (wguard.lock_ptr != nullptr) {
+        seh_release_actor_write_lock(syms, wguard);
+    }
+
+    const bool epoch_valid = (cmd_session_epoch == 0 ||
+        cmd_session_epoch == g_server_session_epoch.load(std::memory_order_acquire)) &&
+        !g_server_shutdown.load(std::memory_order_acquire);
+
+    if (did_patch_detect) {
+        flags |= 1u;
+    }
+
+    // ServerActionChartActorComponent (origVt=0x60E25F0) only has 215 vtable slots (0..214);
+    // do not install the out-of-bounds vt[240] (+0x780) hook.
+
+    // Keep all three verified civilian Fear shields active (each restores cleanly on actor dtor, Logout, and shutdown):
+    // 1) Per-actor ServerAIActorComponent vt[50]/[51] hook (aiHook)
+    // 2) Active AIState/AISubState pure-civilian fear ignore list [0..30] (aiIgn, blocks all 101 direct non-virtual callers)
+    // 3) Per-actor ServerDetectTargetComponent vt[+0x150] hook (blocks fear/runaway gauge fill)
+    if (epoch_valid && ai_actor_comp) {
+        if (seh_install_ai_actor_fear_vtable_hook(syms, ai_actor_comp, spouse_actor_key)) {
+            flags |= 1u;
+        }
+        if (seh_patch_ai_actor_active_states_ignore_fear(ai_actor_comp, spouse_actor_key, cmd_session_epoch) > 0u) {
+            flags |= 1u;
+        }
+    }
+    if (epoch_valid && detect_target_comp) {
+        if (seh_install_detect_target_vtable_hook(syms, detect_target_comp, spouse_actor_key)) {
+            flags |= 1u;
+        }
+    }
+
+    // Step 2: Check under read lock whether comps[+0x170] currently holds an active Fear/Runaway reaction,
+    // and snapshot spouse's ActionInfo +0xF0 flag (verified @ 0x023D5774), then release the read lock BEFORE
+    // calling fn_clear_detect_target (which acquires the actor write lock internally).
+    uint8_t cur_reaction = 0x15u; // Ignore
+    uint32_t focus_key = 0;
+    uint8_t sp_act_flag = 0xFFu;
+    SpouseFearDiagSnap fdiag{};
+    fdiag.actor_key = spouse_actor_key;
+    fdiag.c110 = diag_110;
+    fdiag.c114 = diag_114;
+    void* rlock = nullptr;
+    if (syms.fn_actor_read_lock != 0) {
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08);
+        const auto* sp_comps_r = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68);
+        if (actor_lock) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, actor_lock);
+                if (rlock) {
+                    if (detect_target_comp) {
+                        focus_key = *reinterpret_cast<const uint32_t*>(detect_target_comp + 0x18);
+                        cur_reaction = *reinterpret_cast<const uint8_t*>(detect_target_comp + 0x6B);
+                    }
+                    const auto* det_r = sp_comps_r ? *reinterpret_cast<const uint8_t* const*>(sp_comps_r + 0x50) : nullptr;
+                    if (det_r && reinterpret_cast<uintptr_t>(det_r) >= 0x10000u) {
+                        fdiag.c110 = *reinterpret_cast<const uint16_t*>(det_r + 0x110);
+                        fdiag.c112 = *reinterpret_cast<const uint16_t*>(det_r + 0x112);
+                        fdiag.c114 = *reinterpret_cast<const uint16_t*>(det_r + 0x114);
+                    }
+                    const auto* act_comp = sp_comps_r ? *reinterpret_cast<const uint8_t* const*>(sp_comps_r + 0x40) : nullptr;
+                    const auto* act_holder = act_comp ? *reinterpret_cast<const uint8_t* const*>(act_comp + 0x88) : nullptr;
+                    if (act_holder && reinterpret_cast<uintptr_t>(act_holder) >= 0x10000u &&
+                        *reinterpret_cast<const uint64_t*>(act_holder + 0x00) != 0 &&
+                        *reinterpret_cast<const uint64_t*>(act_holder + 0x08) != 0) {
+                        const auto* act_info = *reinterpret_cast<const uint8_t* const*>(act_holder + 0x10);
+                        if (act_info && reinterpret_cast<uintptr_t>(act_info) >= 0x10000u) {
+                            fdiag.act_dw0 = *reinterpret_cast<const uint32_t*>(act_info + 0x00);
+                            fdiag.act_dw4 = *reinterpret_cast<const uint32_t*>(act_info + 0x04);
+                            fdiag.act_dw8 = *reinterpret_cast<const uint32_t*>(act_info + 0x08);
+                            fdiag.act_dwc = *reinterpret_cast<const uint32_t*>(act_info + 0x0C);
+                            if (act_info[0x111] != 0) {
+                                sp_act_flag = act_info[0xF0];
+                                fdiag.act_f0 = sp_act_flag;
+                            }
+                            for (size_t noff : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20}, size_t{0x28}}) {
+                                if (seh_read_pa_or_cstr(act_info + noff, fdiag.act_name, sizeof(fdiag.act_name))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const auto* st_r = sp_comps_r ? *reinterpret_cast<const uint8_t* const*>(sp_comps_r + 0x20) : nullptr;
+                    if (st_r && reinterpret_cast<uintptr_t>(st_r) >= 0x10000u) {
+                        fdiag.st_269 = st_r[0x269u];
+                    }
+                    const auto* ai_r = sp_comps_r ? *reinterpret_cast<const uint8_t* const*>(sp_comps_r + 0x58) : nullptr;
+                    if (ai_r && reinterpret_cast<uintptr_t>(ai_r) >= 0x10000u) {
+                        const auto* ai50_r = *reinterpret_cast<const uint8_t* const*>(ai_r + 0x50u);
+                        if (ai50_r && reinterpret_cast<uintptr_t>(ai50_r) >= 0x10000u) {
+                            fdiag.sp_bo40 = ai50_r[0x40u];
+                            fdiag.sp_bo41 = ai50_r[0x41u];
+                        }
+                    }
+                    const auto* ai48_r = (ai_r && reinterpret_cast<uintptr_t>(ai_r) >= 0x10000u)
+                        ? *reinterpret_cast<const uint8_t* const*>(ai_r + 0x48u)
+                        : nullptr;
+                    if (ai48_r && reinterpret_cast<uintptr_t>(ai48_r) >= 0x10000u) {
+                        auto rd_h = [&](size_t off) noexcept -> uint32_t {
+                            const auto* p = *reinterpret_cast<const uint8_t* const*>(ai48_r + off);
+                            if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u) return 0u;
+                            return *reinterpret_cast<const uint32_t*>(p + 0x08u);
+                        };
+                        fdiag.ai_s0_hash = rd_h(0x10u);
+                        fdiag.ai_sub0_hash = rd_h(0x18u);
+                        fdiag.ai_s1_hash = rd_h(0xB0u);
+                        fdiag.ai_sub1_hash = rd_h(0xB8u);
+                        fdiag.ai_state_14c = *reinterpret_cast<const uint32_t*>(ai48_r + 0x14Cu);
+                    }
+                    const auto* buf_r = sp_comps_r ? *reinterpret_cast<const uint8_t* const*>(sp_comps_r + 0xF0) : nullptr;
+                    if (buf_r && reinterpret_cast<uintptr_t>(buf_r) >= 0x10000u) {
+                        const uint32_t bc = *reinterpret_cast<const uint32_t*>(buf_r + 0x60u);
+                        fdiag.buff_cnt = static_cast<uint8_t>(std::min<uint32_t>(bc, 255u));
+                        if (syms.fn_get_active_buff_entry != 0 && bc > 0u && bc <= 256u) {
+                            const auto* barr = *reinterpret_cast<const uint8_t* const*>(buf_r + 0x58u);
+                            if (barr && reinterpret_cast<uintptr_t>(barr) >= 0x10000u) {
+                                using FnGetBuffObj = const uint8_t*(__fastcall*)(const void*);
+                                auto fn_get = reinterpret_cast<FnGetBuffObj>(syms.fn_get_active_buff_entry);
+                                for (uint32_t bi = 0; bi < bc && fdiag.buff_list_cnt < 24u; ++bi) {
+                                    const uint8_t* elem = barr + static_cast<size_t>(bi) * 0x150u;
+                                    const uint8_t* bobj = fn_get(elem);
+                                    if (bobj && reinterpret_cast<uintptr_t>(bobj) >= 0x10000u) {
+                                        fdiag.buff_types[fdiag.buff_list_cnt] = bobj[0x08u];
+                                        fdiag.buff_sidx[fdiag.buff_list_cnt] = *reinterpret_cast<const uint16_t*>(elem + 0xEAu);
+                                        ++fdiag.buff_list_cnt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fdiag.valid = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        cur_reaction = 0x15u;
+        focus_key = 0;
+        sp_act_flag = 0xFFu;
+    }
+    }
+    if (rlock) {
+        seh_release_actor_read_lock(rlock);
+    }
+    if (fdiag.valid) {
+        write_spouse_fear_diag(fdiag);
+    }
+
+    // Do NOT apply standalone Buff 0x47 (BattleOrder=Melee) to Witches or civilian spouses: flipping status_comp+0x269
+    // to Melee pushes LivingTogether ServerNpc actors into AI state 0x4EA7F942 (spAct=2) where the engine loops
+    // reaching behind the back to draw a weapon that fn2A0=ret0 can never finish unsheathing. The four verified
+    // anti-cowering shields (+0x23/+0x1B0, c=65534 detect reaction, AIState ignore-list + vt[50]/[51] hooks,
+    // and Passive_Immune_Damage) eliminate cowering cleanly without entering spAct=2.
+
+    // v13: Expire temporary WitchCastVfx aura cleanly after 3.2s when want_live_witch_combat=0,
+    // and apply Passive_Immune_Damage (key=980, b30=[0x24]) so enemy swings cannot inflict 0x10(65535) flinch/cower.
+    if (epoch_valid) {
+        void* sp_buf_comp = nullptr;
+        __try {
+            const auto* comps_im = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68);
+            if (comps_im && reinterpret_cast<uintptr_t>(comps_im) >= 0x10000u) {
+                sp_buf_comp = *reinterpret_cast<void* const*>(comps_im + 0xF0);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            sp_buf_comp = nullptr;
+        }
+        if (sp_buf_comp && reinterpret_cast<uintptr_t>(sp_buf_comp) >= 0x10000u) {
+            const uint64_t now_v13_ms = GetTickCount64();
+            const uint64_t vfx_exp = g_active_witch_vfx_expire_ms.load(std::memory_order_acquire);
+            if (vfx_exp != 0ull && now_v13_ms >= vfx_exp &&
+                g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == spouse_actor_key) {
+                seh_remove_witch_cast_vfx_on_buff_comp(syms, sp_buf_comp);
+            }
+            const uint16_t im_idx = g_immune_dmg_skill_idx.load(std::memory_order_acquire);
+            const uint32_t im_key = g_immune_dmg_skill_key.load(std::memory_order_acquire);
+            if (im_idx != kInvalidIndex16 && im_key != 0u && syms.fn_add_passive_skill_buff != 0) {
+                // Passive_Immune_Damage stores 0xFFFF at elem+0xEA, so check active BuffType 0x24 via getBuffObj.
+                const bool has_immune = seh_buff_comp_has_buff_type(syms, sp_buf_comp, 0x24u);
+                bool want_apply_im = false;
+                lock_suppressed_detect();
+                if (g_suppressed_detect_state.actor_key == spouse_actor_key) {
+                    const bool cd_ok = (g_suppressed_detect_state.last_immune_apply_ms == 0u) ||
+                        (now_v13_ms >= g_suppressed_detect_state.last_immune_apply_ms &&
+                         (now_v13_ms - g_suppressed_detect_state.last_immune_apply_ms) >= 4000u);
+                    if (!has_immune && cd_ok) {
+                        want_apply_im = true;
+                        g_suppressed_detect_state.last_immune_apply_ms = now_v13_ms;
+                    }
+                }
+                unlock_suppressed_detect();
+                if (want_apply_im) {
+                    uint32_t default_tag = 0u;
+                    __try {
+                        if (syms.g_passive_buff_default_tag) {
+                            default_tag = *syms.g_passive_buff_default_tag;
+                        }
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        default_tag = 0u;
+                    }
+                    uint32_t im_err = 0u;
+                    bool im_ok = false;
+                    __try {
+                        alignas(16) uint8_t ctx16[16]{};
+                        *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = im_key;
+                        ctx16[0x08u] = 0x24u;
+                        using FnAddPassiveSkillBuff = uint32_t*(__fastcall*)(
+                            void*, uint32_t*, const uint16_t*, int32_t, void*, const uint8_t*, uint8_t, uint32_t, uint64_t, uint64_t, uint8_t, uint64_t);
+                        reinterpret_cast<FnAddPassiveSkillBuff>(syms.fn_add_passive_skill_buff)(
+                            sp_buf_comp, &im_err, &im_idx, 1, const_cast<uint8_t*>(spouse_actor),
+                            ctx16, 0u, default_tag, 0ull, 0ull, 0u, 0ull);
+                        im_ok = true;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        im_err = 0xDEADBEEFu;
+                    }
+                    bool log_im = false;
+                    bool rollback_im = false;
+                    lock_suppressed_detect();
+                    const bool still_valid_im =
+                        (g_suppressed_detect_state.actor_key == spouse_actor_key) &&
+                        (cmd_session_epoch == 0 || cmd_session_epoch == g_server_session_epoch.load(std::memory_order_acquire)) &&
+                        !g_server_shutdown.load(std::memory_order_acquire);
+                    if (still_valid_im) {
+                        if (im_ok && im_err == 0u) {
+                            g_suppressed_detect_state.applied_immune_buff = true;
+                            g_suppressed_detect_state.applied_immune_sidx = im_idx;
+                            g_suppressed_detect_state.applied_immune_skey = im_key;
+                        }
+                        if (!g_suppressed_detect_state.logged_immune) {
+                            g_suppressed_detect_state.logged_immune = true;
+                            log_im = true;
+                        }
+                    } else if (im_ok && im_err == 0u) {
+                        rollback_im = true;
+                    }
+                    unlock_suppressed_detect();
+                    if (rollback_im && syms.fn_remove_passive_skill_buff != 0) {
+                        __try {
+                            alignas(16) uint8_t rb_ctx16[16]{};
+                            *reinterpret_cast<uint32_t*>(rb_ctx16 + 0x00u) = im_key;
+                            rb_ctx16[0x08u] = 0x24u;
+                            using FnRemovePassiveSkillBuff = void(__fastcall*)(void*, const uint16_t*, int32_t, const uint8_t*);
+                            reinterpret_cast<FnRemovePassiveSkillBuff>(syms.fn_remove_passive_skill_buff)(
+                                sp_buf_comp, &im_idx, 1, rb_ctx16);
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        }
+                    }
+                    if (log_im) {
+                        nax::Logger::instance().info(
+                            "SpouseCombat: applied Passive_Immune_Damage (idx=%u key=%u) on actor=0x%X (ok=%d err=0x%X).",
+                            static_cast<unsigned>(im_idx), im_key, spouse_actor_key, im_ok ? 1 : 0, im_err);
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t packed_diag =
+        static_cast<uint64_t>(diag_110) |
+        (static_cast<uint64_t>(diag_114) << 16) |
+        (static_cast<uint64_t>(cur_reaction) << 32) |
+        ((focus_key != 0 ? 1ull : 0ull) << 40) |
+        (static_cast<uint64_t>(sp_act_flag) << 48) |
+        (static_cast<uint64_t>(diag_b40) << 56);
+    g_observed_spouse_detect_diag.store(packed_diag, std::memory_order_relaxed);
+
+    const bool in_civilian_panic_state =
+        fdiag.valid && (
+            fdiag.ai_s1_hash == 0x7F71DC2Cu ||
+            fdiag.ai_s1_hash == 0x4EA7F942u ||
+            fdiag.ai_s1_hash == 0xCFFF126Bu ||
+            fdiag.ai_s1_hash == 0x2FAC22ECu);
+    if (detect_target_comp && syms.fn_clear_detect_target != 0 &&
+        (is_fear_or_runaway_detect_reaction(cur_reaction) || in_civilian_panic_state || sp_act_flag == 2u)) {
+        __try {
+            // Engine reset sequence verified at 0x023DBD13..0x023DBD3E:
+            // ClearDetectTarget(detect_target_comp, 5) followed by original vt[+0x150](0, 0.0f, 0, 0, 0.0f) to reset gauge.
+            reinterpret_cast<FnClearDetectTarget>(syms.fn_clear_detect_target)(detect_target_comp, 5u);
+            const auto* dt_vt = *reinterpret_cast<const uintptr_t* const*>(detect_target_comp);
+            uintptr_t reset_fn = 0;
+            if (dt_vt == &g_detect_target_vt_storage[1]) {
+                reset_fn = reinterpret_cast<uintptr_t>(g_detect_target_orig_set_value.load(std::memory_order_acquire));
+            } else if (dt_vt) {
+                reset_fn = dt_vt[0x150 / 8];
+            }
+            if (is_in_engine_code(syms, reset_fn)) {
+                reinterpret_cast<FnDetectTargetSetValue>(reset_fn)(
+                    detect_target_comp, 0u, 0.0f, 0u, 0u, 0.0f);
+            }
+            flags |= 3u;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    if (sp_act_flag == 2u || in_civilian_panic_state) {
+        flags |= 4u;
+    }
+
+    return flags;
+}
+
+void seh_send_calm_follow_ai_event_throttled(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor) noexcept {
+    if (!spouse_actor ||
+        syms.g_ai_event_on_party_join_follow == 0 ||
+        syms.fn_make_ai_event_key == 0 ||
+        syms.fn_init_ai_event_payload == 0 ||
+        syms.fn_send_actor_ai_event == 0) {
+        return;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    const uint64_t prev_ms = g_last_calm_follow_ai_ms.load(std::memory_order_relaxed);
+    if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < 1000u) {
+        return;
+    }
+    g_last_calm_follow_ai_ms.store(now_ms, std::memory_order_relaxed);
+    __try {
+        alignas(16) uint8_t key12[0x20] = {};
+        alignas(16) uint8_t payload[0x120] = {};
+        uint8_t zero_flag = 0;
+        uint32_t ai_err = 0;
+        void* kptr = reinterpret_cast<FnMakeAiEventKey>(syms.fn_make_ai_event_key)(
+            key12, reinterpret_cast<const void*>(syms.g_ai_event_on_party_join_follow));
+        reinterpret_cast<FnInitAiEventPayload>(syms.fn_init_ai_event_payload)(payload, kptr);
+        reinterpret_cast<FnSendActorAiEvent>(syms.fn_send_actor_ai_event)(
+            const_cast<uint8_t*>(spouse_actor), &ai_err, 0x3E8u, payload, &zero_flag);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Isolated read-locked diagnostic snapshot of comps[+0xB0] stage pointers and optional player+0xA0->+0xD8.
+// Runs in its own __try/__except so a diagnostic fault can never abort SyncSpouseCombat.
+uint64_t seh_snapshot_stage_diag_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    bool include_a0_d8) noexcept {
+    if (!actor || !syms.fn_actor_read_lock) {
+        return 0ull;
+    }
+    void* lock_obj = nullptr;
+    uint64_t diag = 0ull;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        if (actor_lock) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_obj, actor_lock);
+                if (lock_obj) {
+                    const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+                    const auto* b0 = (comps && reinterpret_cast<uintptr_t>(comps) >= 0x10000u)
+                        ? *reinterpret_cast<const uint8_t* const*>(comps + 0xB0)
+                        : nullptr;
+                    if (b0 && reinterpret_cast<uintptr_t>(b0) >= 0x10000u) {
+                        const auto* n80 = *reinterpret_cast<const uint8_t* const*>(b0 + 0x80);
+                        const auto* n88 = *reinterpret_cast<const uint8_t* const*>(b0 + 0x88);
+                        const uint64_t sid = (n88 && reinterpret_cast<uintptr_t>(n88) >= 0x10000u)
+                            ? (*reinterpret_cast<const uint64_t*>(n88 + 0x30) & 0xFFFFFFFFull)
+                            : 0ull;
+                        diag = (n80 ? (1ull << 63) : 0ull) | (n88 ? (1ull << 62) : 0ull) | sid;
+                    }
+                    if (include_a0_d8) {
+                        const auto* p_a0 = *reinterpret_cast<const uint8_t* const*>(actor + 0xA0);
+                        if (p_a0 && reinterpret_cast<uintptr_t>(p_a0) >= 0x10000u) {
+                            const void* p_d8 = *reinterpret_cast<void* const*>(p_a0 + 0xD8);
+                            if (p_d8) {
+                                diag |= (1ull << 61);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        diag = 0ull;
+    }
+    if (lock_obj) {
+        seh_release_actor_read_lock(lock_obj);
+    }
+    return diag;
+}
+
+// v1.5.0+: Applies Fight Together (CopyAggro for weapon-equipped fighters, or civilian panic-aggro clearing for unarmed
+// Witch/FuncNpc spouses so their civilian AI does not enter Runaway flee loops) or Stay Out of Fights (ClearAggro)
+// on the spawned married spouse via ServerAggroActorComponent at comps + 0x90.
 // combat_passive == 2 performs a read-only aggro probe for Companion Mind without altering spouse aggro.
+void seh_install_or_restore_spouse_able5_hook(
+    const ResolvedSpouseSymbols& syms,
+    uint8_t* spouse_actor,
+    bool enable) noexcept {
+    if (!spouse_actor || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) return;
+    g_spouse_able5_unlock_active.store(enable ? 1u : 0u, std::memory_order_release);
+    void* cur_hooked = g_spouse_actor_hook_obj.load(std::memory_order_acquire);
+    const uintptr_t orig_vt = g_spouse_actor_orig_vt.load(std::memory_order_acquire);
+
+    if (!enable) {
+        if (cur_hooked == spouse_actor && orig_vt != 0) {
+            ActorWriteLockGuard wlock{};
+            __try {
+                void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+                if (actor_lock && reinterpret_cast<uintptr_t>(actor_lock) >= 0x10000u) {
+                    const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+                    if (lock_vt && is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                        is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                        reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wlock, actor_lock, 1u);
+                        if (wlock.lock_ptr != nullptr) {
+                            InterlockedCompareExchangePointer(
+                                reinterpret_cast<PVOID*>(spouse_actor),
+                                reinterpret_cast<PVOID>(orig_vt),
+                                reinterpret_cast<PVOID>(&g_spouse_actor_vt_buf[1]));
+                            void* expected = spouse_actor;
+                            g_spouse_actor_hook_obj.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            seh_release_actor_write_lock(syms, wlock);
+        }
+        return;
+    }
+
+    if (cur_hooked == spouse_actor) {
+        return;
+    }
+    if (cur_hooked != nullptr) {
+        // Restore any previously hooked actor before overwriting the shared cloned vtable buffer.
+        seh_restore_spouse_able5_hook_global();
+        g_spouse_able5_unlock_active.store(1u, std::memory_order_release);
+    }
+
+    ActorWriteLockGuard wlock{};
+    __try {
+        const uintptr_t cur_vt = *reinterpret_cast<const uintptr_t*>(spouse_actor);
+        if (is_in_module(cur_vt, syms.module_base, syms.image_size)) {
+            const uintptr_t* src_vt = reinterpret_cast<const uintptr_t*>(cur_vt);
+            if (is_in_engine_code(syms, src_vt[0]) && is_in_engine_code(syms, src_vt[0x188u / 8u])) {
+                void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+                if (actor_lock && reinterpret_cast<uintptr_t>(actor_lock) >= 0x10000u) {
+                    const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+                    if (lock_vt && is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                        is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                        reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wlock, actor_lock, 1u);
+                        if (wlock.lock_ptr != nullptr) {
+                            g_spouse_actor_vt_buf[0] = src_vt[-1]; // preserve RTTI CompleteObjectLocator
+                            std::memcpy(&g_spouse_actor_vt_buf[1], src_vt, kSpouseActorCopySlots * sizeof(uintptr_t));
+                            g_spouse_actor_vt_buf[1 + 0] = reinterpret_cast<uintptr_t>(&nax_spouse_actor_dtor);
+                            g_spouse_actor_vt_buf[1 + (0x188u / 8u)] = reinterpret_cast<uintptr_t>(&nax_spouse_actor_check_able);
+                            g_spouse_actor_orig_vt.store(cur_vt, std::memory_order_release);
+                            g_spouse_actor_hook_obj.store(spouse_actor, std::memory_order_release);
+                            MemoryBarrier();
+                            InterlockedCompareExchangePointer(
+                                reinterpret_cast<PVOID*>(spouse_actor),
+                                reinterpret_cast<PVOID>(&g_spouse_actor_vt_buf[1]),
+                                reinterpret_cast<PVOID>(cur_vt));
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    seh_release_actor_write_lock(syms, wlock);
+}
+
+struct AiReinitResult {
+    bool ok = false;
+    bool used_vtable80 = false;
+    uint32_t err = 0;
+};
+
+// Calls ServerAIActorComponent::vtable[+0x80] (slot 16, 0x023807E0) outside the actor write lock so ai58+0x40
+// reloads CharacterInfo + 0x228 (_defaultShareValueIndex) before calling initializeAI(ai_comp, 0, 0).
+// Falls back to fn_initialize_ai(ai_comp, 1, 0) only if vtable[16] fails image-range validation.
+AiReinitResult seh_reinit_witch_ai_component(
+    const ResolvedSpouseSymbols& syms,
+    void* ai_comp) noexcept {
+    AiReinitResult res{};
+    if (!ai_comp || reinterpret_cast<uintptr_t>(ai_comp) < 0x10000u) {
+        return res;
+    }
+    __try {
+        const auto* vt = *reinterpret_cast<const uintptr_t* const*>(ai_comp);
+        if (vt && reinterpret_cast<uintptr_t>(vt) >= 0x10000u) {
+            const uintptr_t fn_vt80 = vt[16];
+            const bool vt80_in_image =
+                is_in_module(fn_vt80, syms.module_base, syms.image_size) &&
+                (is_in_range(fn_vt80, syms.code_base, syms.code_size) ||
+                 is_in_range(fn_vt80, syms.ecode_base, syms.ecode_size));
+            if (vt80_in_image) {
+                uint32_t err = 0;
+                using FnAiReinitVt80 = uint32_t*(__fastcall*)(void* self, uint32_t* out_err);
+                reinterpret_cast<FnAiReinitVt80>(fn_vt80)(ai_comp, &err);
+                res.ok = true;
+                res.used_vtable80 = true;
+                res.err = err;
+                return res;
+            }
+        }
+        if (syms.fn_initialize_ai != 0) {
+            using FnInitializeAI = void(__fastcall*)(void* self, uint8_t reset_flag, uint8_t arg3);
+            reinterpret_cast<FnInitializeAI>(syms.fn_initialize_ai)(ai_comp, 1u, 0u);
+            res.ok = true;
+            res.used_vtable80 = false;
+            return res;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        res.ok = false;
+        res.err = 0xDEADBEEFu;
+    }
+    return res;
+}
+
+void seh_read_ai_sv_pair_locked(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor,
+    const void* ai_comp,
+    bool& out_found_widx,
+    int32_t& out_widx_val,
+    bool& out_found_bmode,
+    int32_t& out_bmode_val,
+    uint64_t& out_ai58_40_ptr,
+    uint32_t& out_ai58_48_cnt) noexcept {
+    out_found_widx = false;
+    out_widx_val = 0;
+    out_found_bmode = false;
+    out_bmode_val = 0;
+    out_ai58_40_ptr = 0;
+    out_ai58_48_cnt = 0;
+    if (!spouse_actor || !ai_comp || reinterpret_cast<uintptr_t>(ai_comp) < 0x10000u || syms.fn_actor_read_lock == 0) {
+        return;
+    }
+    void* rlock = nullptr;
+    __try {
+        void* alock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+        if (alock && reinterpret_cast<uintptr_t>(alock) >= 0x10000u) {
+            reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, alock);
+            const auto* ai_bytes = reinterpret_cast<const uint8_t*>(ai_comp);
+            const auto* ai58 = *reinterpret_cast<const uint8_t* const*>(ai_bytes + 0x58u);
+            if (ai58 && reinterpret_cast<uintptr_t>(ai58) >= 0x10000u) {
+                out_ai58_40_ptr = *reinterpret_cast<const uint64_t*>(ai58 + 0x40u);
+                out_ai58_48_cnt = *reinterpret_cast<const uint32_t*>(ai58 + 0x48u);
+                const uint32_t ec = *reinterpret_cast<const uint32_t*>(ai58 + 0x0Cu);
+                const auto* vals = *reinterpret_cast<const uint8_t* const* const*>(ai58 + 0x20u);
+                if (ec > 0u && ec <= 64u && vals && reinterpret_cast<uintptr_t>(vals) >= 0x10000u) {
+                    const uint32_t n = std::min<uint32_t>(ec, 64u);
+                    for (uint32_t si = 0; si < n; ++si) {
+                        const uint8_t* r9 = vals[si];
+                        if (!r9 || reinterpret_cast<uintptr_t>(r9) < 0x10000u) continue;
+                        const uint32_t khash = *reinterpret_cast<const uint32_t*>(r9 + 0x04u);
+                        const uint8_t* obj = *reinterpret_cast<const uint8_t* const*>(r9 + 0x10u);
+                        if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) continue;
+                        const int32_t val = *reinterpret_cast<const int32_t*>(obj + 0x10u);
+                        if (khash == kSvHashWeaponIndex) {
+                            out_found_widx = true;
+                            out_widx_val = val;
+                        } else if (khash == kSvHashBattleMode) {
+                            out_found_bmode = true;
+                            out_bmode_val = val;
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (rlock) {
+        seh_release_actor_read_lock(rlock);
+    }
+}
+
+uint64_t seh_read_server_tick_for_buff_level(const ResolvedSpouseSymbols& syms) noexcept {
+    if (syms.fn_get_tick_time != 0) {
+        __try {
+            const uint64_t time_offset = (syms.g_time_offset != 0)
+                ? *reinterpret_cast<const uint64_t*>(syms.g_time_offset)
+                : 0ull;
+            using FnGetTickTime = uint64_t(__fastcall*)();
+            const uint64_t tick = time_offset + reinterpret_cast<FnGetTickTime>(syms.fn_get_tick_time)();
+            if (tick >= 1ull) {
+                return tick;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    const uint64_t fallback = GetTickCount64();
+    return (fallback >= 1ull) ? fallback : 1ull;
+}
+
+void seh_restore_live_witch_combat_on_actor_with_backup(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor,
+    const LiveWitchCombatBackup& state) noexcept {
+    if (!spouse_actor || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return;
+    }
+    uint16_t live_fac = kInvalidIndex16;
+    void* ai_comp_out = nullptr;
+    void* buff_comp_out = nullptr;
+    ActorWriteLockGuard wguard{};
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68u);
+        auto* status_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x20u) : nullptr;
+        auto* detect_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x50u) : nullptr;
+        ai_comp_out = comps ? *reinterpret_cast<void* const*>(comps + 0x58u) : nullptr;
+        buff_comp_out = comps ? *reinterpret_cast<void* const*>(comps + 0xF0u) : nullptr;
+        if (actor_lock && reinterpret_cast<uintptr_t>(actor_lock) >= 0x10000u) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt && is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, actor_lock, 1u);
+                if (wguard.lock_ptr != nullptr) {
+                    if (state.has_faction_backup && status_comp && reinterpret_cast<uintptr_t>(status_comp) >= 0x10000u) {
+                        *reinterpret_cast<uint16_t*>(status_comp + 0x36Cu) = state.orig_status_faction_36c;
+                        live_fac = state.orig_status_faction_36c;
+                    }
+                    if (state.has_detect_backup && detect_comp && reinterpret_cast<uintptr_t>(detect_comp) >= 0x10000u) {
+                        detect_comp[0x40u] = state.orig_detect_b40;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    seh_release_actor_write_lock(syms, wguard);
+    if ((state.has_buff_level_dr || state.has_buff_level_bo) &&
+        buff_comp_out && reinterpret_cast<uintptr_t>(buff_comp_out) >= 0x10000u &&
+        syms.fn_change_buff_level != 0) {
+        void* buff_level_mgr = nullptr;
+        __try {
+            buff_level_mgr = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(buff_comp_out) + 0x30u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            buff_level_mgr = nullptr;
+        }
+        if (buff_level_mgr && reinterpret_cast<uintptr_t>(buff_level_mgr) >= 0x10000u) {
+            using FnChangeBuffLevel = uint32_t*(__fastcall*)(
+                void*, uint32_t*, uint16_t, const BuffLevelDesc*, const BuffLevelDesc*, const uint32_t*, uint64_t);
+            uint32_t default_tag = 0u;
+            __try {
+                if (syms.g_passive_buff_default_tag) {
+                    default_tag = *syms.g_passive_buff_default_tag;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                default_tag = 0u;
+            }
+            const BuffLevelDesc empty_d = make_empty_buff_level_desc();
+            auto fn_chg = reinterpret_cast<FnChangeBuffLevel>(syms.fn_change_buff_level);
+            if (state.has_buff_level_dr) {
+                __try {
+                    uint32_t dr_err = 0u;
+                    fn_chg(buff_level_mgr, &dr_err, kBuffInfoIdxDetectReaction, &state.active_buff_level_dr, &empty_d, &default_tag, 0ull);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+            if (state.has_buff_level_bo) {
+                __try {
+                    uint32_t bo_err = 0u;
+                    fn_chg(buff_level_mgr, &bo_err, kBuffInfoIdxBattleOrder, &state.active_buff_level_bo, &empty_d, &default_tag, 0ull);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+        }
+    }
+    if (state.applied_ally_buff_skill_idx != kInvalidIndex16 &&
+        buff_comp_out && reinterpret_cast<uintptr_t>(buff_comp_out) >= 0x10000u &&
+        syms.fn_remove_passive_skill_buff != 0) {
+        __try {
+            alignas(16) uint8_t ctx16[16]{};
+            *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = state.applied_ally_buff_skill_key;
+            ctx16[0x08u] = 0x24u;
+            const uint16_t sidx = state.applied_ally_buff_skill_idx;
+            using FnRemovePassiveSkillBuff = void(__fastcall*)(void*, const uint16_t*, int32_t, const uint8_t*);
+            reinterpret_cast<FnRemovePassiveSkillBuff>(syms.fn_remove_passive_skill_buff)(
+                buff_comp_out, &sidx, 1, ctx16);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (buff_comp_out && reinterpret_cast<uintptr_t>(buff_comp_out) >= 0x10000u &&
+        g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == state.actor_key) {
+        seh_remove_witch_cast_vfx_on_buff_comp(syms, buff_comp_out);
+    }
+    if (state.applied_player_ally_skill_idx != kInvalidIndex16 &&
+        buff_comp_out && reinterpret_cast<uintptr_t>(buff_comp_out) >= 0x10000u &&
+        syms.fn_remove_passive_skill_buff != 0) {
+        __try {
+            alignas(16) uint8_t ctx16[16]{};
+            *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = state.applied_player_ally_skill_key;
+            ctx16[0x08u] = 0x24u;
+            const uint16_t sidx = state.applied_player_ally_skill_idx;
+            using FnRemovePassiveSkillBuff = void(__fastcall*)(void*, const uint16_t*, int32_t, const uint8_t*);
+            reinterpret_cast<FnRemovePassiveSkillBuff>(syms.fn_remove_passive_skill_buff)(
+                buff_comp_out, &sidx, 1, ctx16);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (state.has_weapon_sv_backup && state.weapon_sv_key_hash != 0u &&
+        ai_comp_out && reinterpret_cast<uintptr_t>(ai_comp_out) >= 0x10000u &&
+        syms.fn_update_share_value != 0) {
+        __try {
+            uint32_t err = 0;
+            const uint8_t op_set = 0u; // 0=SET, 1=ADD, 2=SUB (verified at 0x0238F9B7..0x0238FF60)
+            using FnUpdateShareValue = uint32_t*(__fastcall*)(
+                void*, uint32_t*, void*, uint64_t, const uint8_t*, uint32_t, float, int32_t, const char*, uint8_t);
+            reinterpret_cast<FnUpdateShareValue>(syms.fn_update_share_value)(
+                ai_comp_out, &err, nullptr, 0ull, &op_set, state.weapon_sv_key_hash,
+                static_cast<float>(state.orig_weapon_sv_val), state.orig_weapon_sv_val, "", 0u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (state.has_weapon_idx_sv_backup && state.weapon_idx_sv_key_hash != 0u &&
+        ai_comp_out && reinterpret_cast<uintptr_t>(ai_comp_out) >= 0x10000u &&
+        syms.fn_update_share_value != 0) {
+        __try {
+            uint32_t err = 0;
+            const uint8_t op_set = 0u; // 0=SET
+            using FnUpdateShareValue = uint32_t*(__fastcall*)(
+                void*, uint32_t*, void*, uint64_t, const uint8_t*, uint32_t, float, int32_t, const char*, uint8_t);
+            reinterpret_cast<FnUpdateShareValue>(syms.fn_update_share_value)(
+                ai_comp_out, &err, nullptr, 0ull, &op_set, state.weapon_idx_sv_key_hash,
+                static_cast<float>(state.orig_weapon_idx_sv_val), state.orig_weapon_idx_sv_val, "", 0u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (state.ai_reinit_done && ai_comp_out && reinterpret_cast<uintptr_t>(ai_comp_out) >= 0x10000u) {
+        const AiReinitResult res = seh_reinit_witch_ai_component(syms, ai_comp_out);
+        nax::Logger::instance().info(
+            "Step3d restore: re-initialized Witch AI on actor=0x%X via %s (ok=%d err=0x%X).",
+            state.actor_key, res.used_vtable80 ? "vtable[+0x80]" : "fallback initializeAI",
+            res.ok ? 1 : 0, res.err);
+    }
+    g_observed_live_witch_diag.store(static_cast<uint32_t>(live_fac), std::memory_order_relaxed);
+}
+
+void seh_restore_live_witch_combat_by_key(const ResolvedSpouseSymbols& syms, uint32_t expected_key) noexcept {
+    LiveWitchCombatBackup bak{};
+    lock_live_witch_combat();
+    if (g_live_witch_combat_state.actor_key != 0u &&
+        (expected_key == 0u || g_live_witch_combat_state.actor_key == expected_key)) {
+        bak = g_live_witch_combat_state;
+        g_live_witch_combat_state = LiveWitchCombatBackup{};
+        g_live_witch_combat_active_key.store(0u, std::memory_order_release);
+    }
+    unlock_live_witch_combat();
+
+    if (bak.actor_key == 0u || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    alignas(16) uint8_t actor_ref[0x28] = {};
+    bool ref_acquired = false;
+    __try {
+        void** sam_slot = *syms.g_server_actor_mgr;
+        if (sam_slot && *sam_slot) {
+            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, actor_ref, bak.actor_key);
+            ref_acquired = true;
+            if (actor_ref[0x10] != 0) {
+                const auto* actor = *reinterpret_cast<const uint8_t* const*>(actor_ref + 0x08);
+                if (actor) {
+                    seh_restore_live_witch_combat_on_actor_with_backup(syms, actor, bak);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, actor_ref);
+    }
+}
+
+struct Ai48DiagSnap {
+    uint32_t h10 = 0;
+    uint32_t h20 = 0;
+    uint32_t hb0 = 0;
+    uint32_t hc0 = 0;
+    uint32_t dw94 = 0;
+    uint32_t dwa8 = 0;
+    bool valid = false;
+};
+
+static uint32_t seh_read_ai_state_hash_ro(const ResolvedSpouseSymbols& syms, const void* obj_ptr) noexcept {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(obj_ptr);
+    if (p < 0x10000000u || p >= 0x00007FFFFFFFFFFFull || (p & 7u) != 0u) {
+        return 0u;
+    }
+    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(p);
+        if (is_in_module(vt, syms.module_base, syms.image_size)) {
+            return *reinterpret_cast<const uint32_t*>(p + 0x08u);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 0u;
+}
+
+static bool seh_read_ai48_diag_locked(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor,
+    const void* ai_comp,
+    Ai48DiagSnap& out) noexcept {
+    out = Ai48DiagSnap{};
+    if (!spouse_actor || !ai_comp || reinterpret_cast<uintptr_t>(ai_comp) < 0x10000u ||
+        syms.fn_actor_read_lock == 0) {
+        return false;
+    }
+    void* rlock = nullptr;
+    __try {
+        void* alock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+        if (alock && reinterpret_cast<uintptr_t>(alock) >= 0x10000u) {
+            const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(alock);
+            if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, alock);
+                if (rlock) {
+                    const auto* ai48 = *reinterpret_cast<const uint8_t* const*>(
+                        reinterpret_cast<const uint8_t*>(ai_comp) + 0x48u);
+                    if (ai48 && reinterpret_cast<uintptr_t>(ai48) >= 0x10000u) {
+                        out.h10 = seh_read_ai_state_hash_ro(syms, *reinterpret_cast<void* const*>(ai48 + 0x10u));
+                        out.h20 = seh_read_ai_state_hash_ro(syms, *reinterpret_cast<void* const*>(ai48 + 0x20u));
+                        out.hb0 = seh_read_ai_state_hash_ro(syms, *reinterpret_cast<void* const*>(ai48 + 0xB0u));
+                        out.hc0 = seh_read_ai_state_hash_ro(syms, *reinterpret_cast<void* const*>(ai48 + 0xC0u));
+                        out.dw94 = *reinterpret_cast<const uint32_t*>(ai48 + 0x94u);
+                        out.dwa8 = *reinterpret_cast<const uint32_t*>(ai48 + 0xA8u);
+                        out.valid = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out.valid = false;
+    }
+    if (rlock) {
+        seh_release_actor_read_lock(rlock);
+    }
+    return out.valid;
+}
+
+void seh_sync_live_witch_combat_on_actor(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* player_actor,
+    const uint8_t* spouse_actor,
+    uint32_t spouse_actor_key,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (!spouse_actor || spouse_actor_key == 0u || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
+        return;
+    }
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        (cmd.session_epoch != 0u && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire))) {
+        return;
+    }
+
+    LiveWitchCombatBackup state{};
+    lock_live_witch_combat();
+    state = g_live_witch_combat_state;
+    unlock_live_witch_combat();
+
+    const bool want_active = (cmd.want_live_witch_combat != 0u);
+    if (!want_active) {
+        if (state.actor_key != 0u) {
+            if (state.actor_key == spouse_actor_key && state.session_epoch == cmd.session_epoch) {
+                seh_restore_live_witch_combat_on_actor_with_backup(syms, spouse_actor, state);
+                lock_live_witch_combat();
+                if (g_live_witch_combat_state.actor_key == spouse_actor_key &&
+                    g_live_witch_combat_state.session_epoch == cmd.session_epoch) {
+                    g_live_witch_combat_state = LiveWitchCombatBackup{};
+                    g_live_witch_combat_active_key.store(0u, std::memory_order_release);
+                }
+                unlock_live_witch_combat();
+            } else {
+                seh_restore_live_witch_combat_by_key(syms, 0u);
+            }
+        }
+        return;
+    }
+
+    // If a different actor previously had live Witch combat overrides, restore that actor first.
+    if (state.actor_key != 0u && (state.actor_key != spouse_actor_key || state.session_epoch != cmd.session_epoch)) {
+        seh_restore_live_witch_combat_by_key(syms, 0u);
+        state = LiveWitchCombatBackup{};
+    }
+    if (state.actor_key == 0u) {
+        state.actor_key = spouse_actor_key;
+        state.session_epoch = cmd.session_epoch;
+    }
+
+    uint16_t live_fac = kInvalidIndex16;
+    uint8_t sp_bo40 = 0xFFu;
+    uint8_t sp_bo41 = 0xFFu;
+    uint8_t kl_bo40 = 0xFFu;
+    uint8_t kl_bo41 = 0xFFu;
+    uint32_t ai_state_14c = 0u;
+    uint8_t cnt_2a = 0u;
+    uint8_t cnt_27 = 0u;
+    uint8_t cnt_46 = 0u;
+    uint8_t cnt_47 = 0u;
+    uint8_t cnt_tot = 0u;
+    uint32_t ai_cur_state_hash = 0u;
+    uint32_t live_act_hash = 0u;
+    uint32_t live_upper_act_hash = 0u;
+    uint8_t ai_cur_state_type = 0xFFu;
+    uint32_t found_weapon_sv_hash = 0u; // _battleMode (0xBB86C5A3)
+    int32_t found_weapon_sv_val = 0;
+    bool found_weapon_idx_sv = false;   // _weaponIndex (0x270BA611)
+    int32_t found_weapon_idx_val = 0;
+    uint8_t eq_a8 = 0xFFu;
+    uint8_t eq_is_weapon_out = 0xFFu;
+    uint32_t eq_b0 = 0u;
+    uint32_t eq_b8 = 0u;
+    uint32_t eq_50 = 0u;
+    bool eq_state_read = false;
+    uint64_t actor_a0 = 0u;
+    uint8_t eq_218 = 0xFFu;
+    uint8_t eq_219 = 0xFFu;
+    uint16_t sv_cnt = 0u;
+    uint8_t st_269 = 0xFFu;
+    void* equip_comp_for_default = nullptr;
+    void* ai_comp_for_init = nullptr;
+    void* buff_comp_for_apply = nullptr;
+    struct SvDiagEntry {
+        uint32_t key_hash = 0;
+        uint8_t vtype = 0xFFu;
+        uint8_t read_only = 0xFFu;
+        uint32_t val_u32 = 0;
+        uint64_t meta_q0 = 0;
+        uint64_t meta_q1 = 0;
+        char meta_name[48]{};
+    };
+    SvDiagEntry sv_diag[32]{};
+    uint32_t sv_diag_cnt = 0u;
+    uint8_t buff_diag_types[32]{};
+    uint16_t buff_diag_sidx[32]{};
+    uint32_t buff_diag_cnt = 0u;
+    uint16_t ally_grp_diag[8]{};
+    uint32_t ally_grp_cnt = 0u;
+    static uint32_t s_dumped_sv_actor = 0u;
+    static uint32_t s_dumped_sv_cnt = 0u;
+    const bool want_sv_dump = (s_dumped_sv_actor != spouse_actor_key) || (s_dumped_sv_cnt < 24u);
+
+    ActorWriteLockGuard wguard{};
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68u);
+        auto* status_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x20u) : nullptr;
+        const auto* equip_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x38u) : nullptr;
+        auto* detect_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x50u) : nullptr;
+        const auto* ai_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x58u) : nullptr;
+        const auto* buff_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0xF0u) : nullptr;
+        equip_comp_for_default = const_cast<uint8_t*>(equip_comp);
+        ai_comp_for_init = const_cast<uint8_t*>(ai_comp);
+        buff_comp_for_apply = const_cast<uint8_t*>(buff_comp);
+        if (actor_lock && reinterpret_cast<uintptr_t>(actor_lock) >= 0x10000u) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt && is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[8], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&wguard, actor_lock, 1u);
+                if (wguard.lock_ptr != nullptr) {
+                    if (status_comp && reinterpret_cast<uintptr_t>(status_comp) >= 0x10000u) {
+                        auto* p36c = reinterpret_cast<uint16_t*>(status_comp + 0x36Cu);
+                        if (!state.has_faction_backup) {
+                            state.orig_status_faction_36c = *p36c;
+                            state.has_faction_backup = true;
+                        }
+                        if (cmd.combat_faction_id != kInvalidIndex16 && *p36c != cmd.combat_faction_id) {
+                            *p36c = cmd.combat_faction_id;
+                        }
+                        live_fac = *p36c;
+                        // Read-only telemetry: Buff 0x47 (BuffLevel_BattleOrder) owns status_comp + 0x269 and notifies AI.
+                        st_269 = status_comp[0x269u];
+                        if (want_sv_dump) {
+                            const auto* ag_arr = *reinterpret_cast<const uint16_t* const*>(status_comp + 0xC0u);
+                            const uint32_t ag_n = *reinterpret_cast<const uint32_t*>(status_comp + 0xC8u);
+                            if (ag_arr && reinterpret_cast<uintptr_t>(ag_arr) >= 0x10000u && ag_n <= 16u) {
+                                ally_grp_cnt = std::min<uint32_t>(ag_n, 8u);
+                                for (uint32_t ai = 0; ai < ally_grp_cnt; ++ai) {
+                                    ally_grp_diag[ai] = ag_arr[ai];
+                                }
+                            }
+                        }
+                    }
+                    if (detect_comp && reinterpret_cast<uintptr_t>(detect_comp) >= 0x10000u) {
+                        if (!state.has_detect_backup) {
+                            state.orig_detect_b40 = detect_comp[0x40u];
+                            state.has_detect_backup = true;
+                        }
+                        detect_comp[0x40u] = 0u; // Brave/Fighter
+                    }
+                    // Read live ActionInfo +0x18 for both main/lower (q88) and upper-body (q90) ActionHolders.
+                    {
+                        const auto* ac_live = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x40u) : nullptr;
+                        auto read_holder_hash = [](const uint8_t* h) noexcept -> uint32_t {
+                            if (!h || reinterpret_cast<uintptr_t>(h) < 0x10000u) return 0u;
+                            if (*reinterpret_cast<const uint64_t*>(h + 0x00u) == 0ull ||
+                                *reinterpret_cast<const uint64_t*>(h + 0x08u) == 0ull) return 0u;
+                            const auto* ai = *reinterpret_cast<const uint8_t* const*>(h + 0x10u);
+                            if (!ai || reinterpret_cast<uintptr_t>(ai) < 0x10000u) return 0u;
+                            return *reinterpret_cast<const uint32_t*>(ai + 0x18u);
+                        };
+                        if (ac_live && reinterpret_cast<uintptr_t>(ac_live) >= 0x10000u) {
+                            live_act_hash = read_holder_hash(*reinterpret_cast<const uint8_t* const*>(ac_live + 0x88u));
+                            live_upper_act_hash = read_holder_hash(*reinterpret_cast<const uint8_t* const*>(ac_live + 0x90u));
+                        }
+                    }
+                    // Step 2/3 read-only diagnostics on Elowen: BattleOrderType (+0x40/+0x41), AIState (+0x14C), ShareValue count (+0x58->+0x0C).
+                    if (ai_comp && reinterpret_cast<uintptr_t>(ai_comp) >= 0x10000u) {
+                        const auto* ai50 = *reinterpret_cast<const uint8_t* const*>(ai_comp + 0x50u);
+                        if (ai50 && reinterpret_cast<uintptr_t>(ai50) >= 0x10000u) {
+                            sp_bo40 = ai50[0x40u];
+                            sp_bo41 = ai50[0x41u];
+                        }
+                        const auto* ai48 = *reinterpret_cast<const uint8_t* const*>(ai_comp + 0x48u);
+                        if (ai48 && reinterpret_cast<uintptr_t>(ai48) >= 0x10000u) {
+                            ai_state_14c = *reinterpret_cast<const uint32_t*>(ai48 + 0x14Cu);
+                            const auto* cur_st = *reinterpret_cast<const uint8_t* const*>(ai48 + 0xB0u);
+                            if (!cur_st || reinterpret_cast<uintptr_t>(cur_st) < 0x10000u) {
+                                cur_st = *reinterpret_cast<const uint8_t* const*>(ai48 + 0x10u);
+                            }
+                            if (cur_st && reinterpret_cast<uintptr_t>(cur_st) >= 0x10000u) {
+                                ai_cur_state_hash = *reinterpret_cast<const uint32_t*>(cur_st + 0x08u);
+                                const auto* svt = *reinterpret_cast<const uintptr_t* const*>(cur_st);
+                                if (svt && is_in_range(svt[2], syms.code_base, syms.code_size)) {
+                                    using FnGetStateType = uint8_t(__fastcall*)(const void*);
+                                    ai_cur_state_type = reinterpret_cast<FnGetStateType>(svt[2])(cur_st);
+                                }
+                            }
+                        }
+                        const auto* ai58 = *reinterpret_cast<const uint8_t* const*>(ai_comp + 0x58u);
+                        if (ai58 && reinterpret_cast<uintptr_t>(ai58) >= 0x10000u) {
+                            const uint32_t ec = *reinterpret_cast<const uint32_t*>(ai58 + 0x0Cu);
+                            sv_cnt = static_cast<uint16_t>(std::min<uint32_t>(ec, 0xFFFFu));
+                            if (ec > 0u && ec <= 64u) {
+                                const auto* vals = *reinterpret_cast<const uint8_t* const* const*>(ai58 + 0x20u);
+                                if (vals && reinterpret_cast<uintptr_t>(vals) >= 0x10000u) {
+                                    const uint32_t n = std::min<uint32_t>(ec, 64u);
+                                    for (uint32_t si = 0; si < n; ++si) {
+                                        const uint8_t* r9 = vals[si];
+                                        if (!r9 || reinterpret_cast<uintptr_t>(r9) < 0x10000u) continue;
+                                        const uint32_t khash = *reinterpret_cast<const uint32_t*>(r9 + 0x04u);
+                                        const uint8_t* meta = *reinterpret_cast<const uint8_t* const*>(r9 + 0x08u);
+                                        const uint8_t* obj = *reinterpret_cast<const uint8_t* const*>(r9 + 0x10u);
+                                        uint8_t ro = 0xFFu;
+                                        uint8_t vt_type = 0xFFu;
+                                        uint32_t val_u32 = 0u;
+                                        char mname[48]{};
+                                        uint64_t mq0 = 0, mq1 = 0;
+                                        if (meta && reinterpret_cast<uintptr_t>(meta) >= 0x10000u) {
+                                            ro = meta[0x1Cu];
+                                            mq0 = *reinterpret_cast<const uint64_t*>(meta + 0x00u);
+                                            mq1 = *reinterpret_cast<const uint64_t*>(meta + 0x10u);
+                                            if (mq1 >= 0x10000u && mq1 < 0x00007FFFFFFFFFFFull) {
+                                                const auto* str_obj = reinterpret_cast<const uint8_t*>(mq1);
+                                                size_t slen = 0;
+                                                if (!seh_read_pa_string(str_obj, mname, sizeof(mname), slen)) {
+                                                    const uint64_t p_raw = *reinterpret_cast<const uint64_t*>(str_obj + 0x00u);
+                                                    if (p_raw >= 0x10000u && p_raw < 0x00007FFFFFFFFFFFull) {
+                                                        const char* p = reinterpret_cast<const char*>(p_raw);
+                                                        for (size_t ci = 0; ci + 1 < sizeof(mname); ++ci) {
+                                                            const char ch = p[ci];
+                                                            if (ch < 0x20 || ch >= 0x7F) break;
+                                                            mname[ci] = ch;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (obj && reinterpret_cast<uintptr_t>(obj) >= 0x10000u) {
+                                            const auto* ovt = *reinterpret_cast<const uintptr_t* const*>(obj);
+                                            if (ovt && is_in_range(ovt[3], syms.code_base, syms.code_size)) {
+                                                using FnGetSvType = uint8_t(__fastcall*)(const void*);
+                                                vt_type = reinterpret_cast<FnGetSvType>(ovt[3])(obj);
+                                            }
+                                            val_u32 = *reinterpret_cast<const uint32_t*>(obj + 0x10u);
+                                        }
+                                        if (want_sv_dump && sv_diag_cnt < 32u) {
+                                            auto& d = sv_diag[sv_diag_cnt];
+                                            d.key_hash = khash;
+                                            d.vtype = vt_type;
+                                            d.read_only = ro;
+                                            d.val_u32 = val_u32;
+                                            d.meta_q0 = mq0;
+                                            d.meta_q1 = mq1;
+                                            std::memcpy(d.meta_name, mname, sizeof(d.meta_name));
+                                            ++sv_diag_cnt;
+                                        }
+                                        // Dynamically detect writable int32 '_battleMode' (0xBB86C5A3) and '_weaponIndex' (0x270BA611) ShareValues.
+                                        if (khash == kSvHashBattleMode || (vt_type == 0u && ro == 0u && mname[0] != '\0' && std::strcmp(mname, "_battleMode") == 0)) {
+                                            if (found_weapon_sv_hash == 0u) {
+                                                found_weapon_sv_hash = khash;
+                                                found_weapon_sv_val = static_cast<int32_t>(val_u32);
+                                            }
+                                        }
+                                        if (khash == kSvHashWeaponIndex || (mname[0] != '\0' && std::strcmp(mname, "_weaponIndex") == 0)) {
+                                            found_weapon_idx_sv = true;
+                                            found_weapon_idx_val = static_cast<int32_t>(val_u32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Fix 4: Read ServerEquipActorComponent (comps[+0x38]) weapon-out state, equipDefaultItems gates, and live isWeaponOut() under lock.
+                    if (equip_comp && reinterpret_cast<uintptr_t>(equip_comp) >= 0x10000u) {
+                        actor_a0 = *reinterpret_cast<const uint64_t*>(spouse_actor + 0xA0u);
+                        eq_218 = equip_comp[0x218u];
+                        eq_219 = equip_comp[0x219u];
+                        eq_a8 = equip_comp[0xA8u];
+                        eq_b0 = *reinterpret_cast<const uint32_t*>(equip_comp + 0xB0u);
+                        eq_b8 = *reinterpret_cast<const uint32_t*>(equip_comp + 0xB8u);
+                        eq_50 = *reinterpret_cast<const uint32_t*>(equip_comp + 0x50u);
+                        eq_state_read = true;
+                        if (syms.fn_is_weapon_out != 0) {
+                            using FnIsWeaponOut = uint8_t(__fastcall*)(const void*);
+                            eq_is_weapon_out = reinterpret_cast<FnIsWeaponOut>(syms.fn_is_weapon_out)(equip_comp);
+                        }
+                    }
+                    // Step 2.1 read-only diagnostic: count active buffs of types 0x2A, 0x46, 0x47 on comps[+0xF0] (stride 0x150).
+                    if (buff_comp && reinterpret_cast<uintptr_t>(buff_comp) >= 0x10000u && syms.fn_get_active_buff_entry != 0) {
+                        const auto* arr = *reinterpret_cast<const uint8_t* const*>(buff_comp + 0x58u);
+                        const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(buff_comp + 0x60u);
+                        if (arr && reinterpret_cast<uintptr_t>(arr) >= 0x10000u && bcnt <= 256u) {
+                            cnt_tot = static_cast<uint8_t>(std::min<uint32_t>(bcnt, 255u));
+                            using FnGetBuffObj = const uint8_t*(__fastcall*)(const void* elem);
+                            auto fn_get = reinterpret_cast<FnGetBuffObj>(syms.fn_get_active_buff_entry);
+                            for (uint32_t bi = 0; bi < bcnt; ++bi) {
+                                const uint8_t* elem = arr + static_cast<size_t>(bi) * 0x150u;
+                                const uint8_t* bobj = fn_get(elem);
+                                if (bobj && reinterpret_cast<uintptr_t>(bobj) >= 0x10000u) {
+                                    const uint8_t bt = bobj[0x08u];
+                                    if (bt == 0x2Au && cnt_2a < 255u) ++cnt_2a;
+                                    else if (bt == 0x27u && cnt_27 < 255u) ++cnt_27;
+                                    else if (bt == 0x46u && cnt_46 < 255u) ++cnt_46;
+                                    else if (bt == 0x47u && cnt_47 < 255u) ++cnt_47;
+                                    if (want_sv_dump && buff_diag_cnt < 32u) {
+                                        buff_diag_types[buff_diag_cnt] = bt;
+                                        buff_diag_sidx[buff_diag_cnt] = *reinterpret_cast<const uint16_t*>(elem + 0xEAu);
+                                        ++buff_diag_cnt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    seh_release_actor_write_lock(syms, wguard);
+
+    if (want_sv_dump && sv_diag_cnt > 0u &&
+        (s_dumped_sv_actor != spouse_actor_key || sv_diag_cnt > s_dumped_sv_cnt)) {
+        s_dumped_sv_actor = spouse_actor_key;
+        s_dumped_sv_cnt = sv_diag_cnt;
+        nax::Logger::instance().info(
+            "Step3bDiag ShareValues (actor=0x%X svCnt=%u dumped=%u):",
+            spouse_actor_key, static_cast<unsigned>(sv_cnt), sv_diag_cnt);
+        for (uint32_t si = 0; si < sv_diag_cnt; ++si) {
+            const auto& d = sv_diag[si];
+            float fval = 0.0f;
+            std::memcpy(&fval, &d.val_u32, sizeof(fval));
+            nax::Logger::instance().info(
+                "  SV[%02u]: hash=0x%08X type=%u ro=%u i=%d f=%.3f u=0x%08X name='%s' m0=0x%llX m1=0x%llX",
+                si, d.key_hash, static_cast<unsigned>(d.vtype), static_cast<unsigned>(d.read_only),
+                static_cast<int32_t>(d.val_u32), static_cast<double>(fval), d.val_u32,
+                d.meta_name, static_cast<unsigned long long>(d.meta_q0), static_cast<unsigned long long>(d.meta_q1));
+        }
+        char bbuf[512]{};
+        size_t bpos = 0;
+        for (uint32_t bi = 0; bi < buff_diag_cnt && bpos + 24u < sizeof(bbuf); ++bi) {
+            const int n = std::snprintf(bbuf + bpos, sizeof(bbuf) - bpos, "%s0x%02X(s=%u)", bi ? "," : "",
+                static_cast<unsigned>(buff_diag_types[bi]), static_cast<unsigned>(buff_diag_sidx[bi]));
+            if (n > 0) bpos += static_cast<size_t>(n);
+        }
+        char agbuf[96]{};
+        size_t agpos = 0;
+        for (uint32_t ai = 0; ai < ally_grp_cnt && agpos + 10u < sizeof(agbuf); ++ai) {
+            const int n = std::snprintf(agbuf + agpos, sizeof(agbuf) - agpos, "%s%u", ai ? "," : "",
+                static_cast<unsigned>(ally_grp_diag[ai]));
+            if (n > 0) agpos += static_cast<size_t>(n);
+        }
+        nax::Logger::instance().info(
+            "Step3bDiag ActiveBuffs (actor=0x%X cnt=%u allyGrps=[%s] aiState=0x%08X/t%u): [%s]",
+            spouse_actor_key, buff_diag_cnt, agbuf, ai_cur_state_hash, static_cast<unsigned>(ai_cur_state_type), bbuf);
+    }
+
+    // v10: Expire temporary Witch casting VFX aura after its 2.4s pulse window so she returns to normal outside casts.
+    {
+        const uint64_t vfx_exp = g_active_witch_vfx_expire_ms.load(std::memory_order_acquire);
+        if (vfx_exp != 0ull && GetTickCount64() >= vfx_exp &&
+            g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == spouse_actor_key &&
+            buff_comp_for_apply && reinterpret_cast<uintptr_t>(buff_comp_for_apply) >= 0x10000u) {
+            seh_remove_witch_cast_vfx_on_buff_comp(syms, buff_comp_for_apply);
+        }
+    }
+
+    // v14: Step 3c (equipDefaultItems) disabled for grounded magic Witch (vanilla +0x298 kept intact).
+    if (false && eq_state_read && eq_50 == 0u && eq_b0 == 0u && !state.equip_default_done && state.equip_default_attempts < 2u &&
+        equip_comp_for_default && reinterpret_cast<uintptr_t>(equip_comp_for_default) >= 0x10000u &&
+        syms.fn_equip_default_items != 0) {
+        ++state.equip_default_attempts;
+        uint32_t eq_err = 0u;
+        bool eq_ok = false;
+        __try {
+            using FnEquipDefaultItems = uint32_t*(__fastcall*)(void*, uint32_t*);
+            reinterpret_cast<FnEquipDefaultItems>(syms.fn_equip_default_items)(equip_comp_for_default, &eq_err);
+            eq_ok = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            eq_ok = false;
+        }
+        if (eq_ok) {
+            state.equip_default_done = true;
+        }
+        uint8_t diag_a94 = 0xFFu;
+        uint32_t diag_c170_18 = 0u;
+        uint8_t diag_c170_6f = 0xFFu;
+        uint32_t diag_eq_a0_cnt = 0u;
+        uint16_t diag_eq_a0_i0 = 0xFFFFu;
+        uint16_t diag_eq_a0_i1 = 0xFFFFu;
+        if (syms.fn_actor_read_lock != 0) {
+            void* rlock = nullptr;
+            __try {
+                void* alock = *reinterpret_cast<void* const*>(spouse_actor + 0x08u);
+                if (alock && reinterpret_cast<uintptr_t>(alock) >= 0x10000u) {
+                    const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(alock);
+                    if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                        is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                        reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, alock);
+                        if (rlock) {
+                            diag_a94 = spouse_actor[0x94u];
+                            const auto* comps_r = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68u);
+                            if (comps_r && reinterpret_cast<uintptr_t>(comps_r) >= 0x10000u) {
+                                const auto* c170 = *reinterpret_cast<const uint8_t* const*>(comps_r + 0x170u);
+                                if (c170 && reinterpret_cast<uintptr_t>(c170) >= 0x10000u) {
+                                    diag_c170_18 = *reinterpret_cast<const uint32_t*>(c170 + 0x18u);
+                                    diag_c170_6f = c170[0x6Fu];
+                                }
+                            }
+                            const auto* eq_bytes = reinterpret_cast<const uint8_t*>(equip_comp_for_default);
+                            eq_a8 = eq_bytes[0xA8u];
+                            eq_b0 = *reinterpret_cast<const uint32_t*>(eq_bytes + 0xB0u);
+                            eq_b8 = *reinterpret_cast<const uint32_t*>(eq_bytes + 0xB8u);
+                            eq_50 = *reinterpret_cast<const uint32_t*>(eq_bytes + 0x50u);
+                            const auto* eq_a0_hdr = *reinterpret_cast<const uint8_t* const*>(eq_bytes + 0xA0u);
+                            if (eq_a0_hdr && reinterpret_cast<uintptr_t>(eq_a0_hdr) >= 0x10000u) {
+                                const auto* eq_arr = *reinterpret_cast<const uint8_t* const*>(eq_a0_hdr + 0x08u);
+                                const uint32_t ec = *reinterpret_cast<const uint32_t*>(eq_a0_hdr + 0x10u);
+                                diag_eq_a0_cnt = ec;
+                                if (eq_arr && reinterpret_cast<uintptr_t>(eq_arr) >= 0x10000u && ec <= 64u) {
+                                    if (ec >= 1u) diag_eq_a0_i0 = *reinterpret_cast<const uint16_t*>(eq_arr + 0xC8u);
+                                    if (ec >= 2u) diag_eq_a0_i1 = *reinterpret_cast<const uint16_t*>(eq_arr + 0xD0u + 0xC8u);
+                                }
+                            }
+                            if (syms.fn_is_weapon_out != 0) {
+                                using FnIsWeaponOut = uint8_t(__fastcall*)(const void*);
+                                eq_is_weapon_out = reinterpret_cast<FnIsWeaponOut>(syms.fn_is_weapon_out)(equip_comp_for_default);
+                            }
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            if (rlock) {
+                seh_release_actor_read_lock(rlock);
+            }
+        }
+        nax::Logger::instance().info(
+            "Step3c: called equipDefaultItems(0x02F3EB60) on actor=0x%X (ok=%d err=0x%X actorA0=0x%llX a94=%u c170=(0x%X,%u) eq218=%u eq219=%u eqA0=(cnt=%u i0=%u i1=%u) -> eq=(a8=%u b0=%u b8=%u c50=%u wOut=%u)).",
+            spouse_actor_key,
+            eq_ok ? 1 : 0,
+            eq_err,
+            static_cast<unsigned long long>(actor_a0),
+            static_cast<unsigned>(diag_a94),
+            diag_c170_18,
+            static_cast<unsigned>(diag_c170_6f),
+            static_cast<unsigned>(eq_218),
+            static_cast<unsigned>(eq_219),
+            diag_eq_a0_cnt,
+            static_cast<unsigned>(diag_eq_a0_i0),
+            static_cast<unsigned>(diag_eq_a0_i1),
+            static_cast<unsigned>(eq_a8),
+            eq_b0,
+            eq_b8,
+            eq_50,
+            static_cast<unsigned>(eq_is_weapon_out));
+    }
+
+    // v14 Step 3a (BEFORE Step 3d): Apply vanilla combat ally passive buff skills ('Passive_AllyGroup_NPCAlly' 0x2A+0x26
+    // and 'Passive_PlayerAlly' 0x27) outside the actor write lock, with throttled re-application if the game strips them.
+    uint32_t last_ally_err = 0u;
+    const uint64_t now_tick = GetTickCount64();
+    if ((cnt_2a == 0u || cnt_27 == 0u) &&
+        buff_comp_for_apply && reinterpret_cast<uintptr_t>(buff_comp_for_apply) >= 0x10000u &&
+        syms.fn_add_passive_skill_buff != 0 &&
+        (state.last_ally_buff_apply_ms == 0u || (now_tick >= state.last_ally_buff_apply_ms && (now_tick - state.last_ally_buff_apply_ms) >= 4000u))) {
+        uint32_t default_tag = 0u;
+        __try {
+            if (syms.g_passive_buff_default_tag) {
+                default_tag = *syms.g_passive_buff_default_tag;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            default_tag = 0u;
+        }
+        using FnAddPassiveSkillBuff = uint32_t*(__fastcall*)(
+            void*, uint32_t*, const uint16_t*, int32_t, void*, const uint8_t*, uint8_t, uint32_t, uint64_t, uint64_t, uint8_t, uint64_t);
+        if (cnt_2a == 0u && cmd.ally_combat_buff_skill_idx != kInvalidIndex16 && cmd.ally_combat_buff_skill_key != 0u) {
+            __try {
+                const uint16_t sidx = cmd.ally_combat_buff_skill_idx;
+                alignas(16) uint8_t ctx16[16]{};
+                *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = cmd.ally_combat_buff_skill_key;
+                ctx16[0x08u] = 0x24u;
+                reinterpret_cast<FnAddPassiveSkillBuff>(syms.fn_add_passive_skill_buff)(
+                    buff_comp_for_apply, &last_ally_err, &sidx, 1,
+                    const_cast<uint8_t*>(spouse_actor), ctx16, 0u, default_tag, 0ull, 0ull, 0u, 0ull);
+                state.applied_ally_buff_skill_idx = sidx;
+                state.applied_ally_buff_skill_key = cmd.ally_combat_buff_skill_key;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                last_ally_err = 0xDEADBEEFu;
+            }
+        }
+        if (cnt_27 == 0u && cmd.player_ally_buff_skill_idx != kInvalidIndex16 && cmd.player_ally_buff_skill_key != 0u) {
+            __try {
+                const uint16_t sidx = cmd.player_ally_buff_skill_idx;
+                alignas(16) uint8_t ctx16[16]{};
+                *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = cmd.player_ally_buff_skill_key;
+                ctx16[0x08u] = 0x24u;
+                uint32_t pa_err = 0;
+                reinterpret_cast<FnAddPassiveSkillBuff>(syms.fn_add_passive_skill_buff)(
+                    buff_comp_for_apply, &pa_err, &sidx, 1,
+                    const_cast<uint8_t*>(spouse_actor), ctx16, 0u, default_tag, 0ull, 0ull, 0u, 0ull);
+                state.applied_player_ally_skill_idx = sidx;
+                state.applied_player_ally_skill_key = cmd.player_ally_buff_skill_key;
+                if (last_ally_err == 0u) last_ally_err = pa_err;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                last_ally_err = 0xDEADBEEFu;
+            }
+        }
+        state.last_ally_buff_apply_ms = now_tick;
+        if (state.ally_buff_apply_cnt < 255u) ++state.ally_buff_apply_cnt;
+    }
+
+    // v14 Step 3e (BEFORE Step 3d): Apply Buff 0x46 (DetectReaction level=4 Battle) and Buff 0x47
+    // (BattleOrder level=2 Ranged) via BuffLevelManager::changeBuffLevel so initializeAI builds a Ranged Fighter graph.
+    {
+        const bool need_dr = (cnt_46 == 0u || !state.has_buff_level_dr);
+        const bool need_bo = (cnt_47 == 0u || !state.has_buff_level_bo);
+        const bool buff_level_throttle_ok =
+            (state.last_buff_level_apply_ms == 0u) ||
+            (now_tick >= state.last_buff_level_apply_ms && (now_tick - state.last_buff_level_apply_ms) >= 4000u);
+        if ((need_dr || need_bo) && buff_level_throttle_ok &&
+            buff_comp_for_apply && reinterpret_cast<uintptr_t>(buff_comp_for_apply) >= 0x10000u &&
+            syms.fn_change_buff_level != 0) {
+            void* buff_level_mgr = nullptr;
+            __try {
+                buff_level_mgr = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(buff_comp_for_apply) + 0x30u);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                buff_level_mgr = nullptr;
+            }
+            if (buff_level_mgr && reinterpret_cast<uintptr_t>(buff_level_mgr) >= 0x10000u) {
+                using FnChangeBuffLevel = uint32_t*(__fastcall*)(
+                    void*, uint32_t*, uint16_t, const BuffLevelDesc*, const BuffLevelDesc*, const uint32_t*, uint64_t);
+                uint32_t default_tag = 0u;
+                __try {
+                    if (syms.g_passive_buff_default_tag) {
+                        default_tag = *syms.g_passive_buff_default_tag;
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    default_tag = 0u;
+                }
+                const BuffLevelDesc empty_d = make_empty_buff_level_desc();
+                const uint64_t server_tick = seh_read_server_tick_for_buff_level(syms);
+                auto fn_chg = reinterpret_cast<FnChangeBuffLevel>(syms.fn_change_buff_level);
+
+                if (need_dr) {
+                    const BuffLevelDesc new_dr = make_active_buff_level_desc(
+                        server_tick, kWitchBuffLevelDetectReactionBattle, kModBuffLevelUniqueIdDetectReaction);
+                    const bool reapply_dr = state.has_buff_level_dr;
+                    if (reapply_dr) {
+                        uint32_t rem_err = 0u;
+                        bool rem_ok = false;
+                        __try {
+                            fn_chg(buff_level_mgr, &rem_err, kBuffInfoIdxDetectReaction, &state.active_buff_level_dr, &empty_d, &default_tag, 0ull);
+                            rem_ok = true;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            rem_err = 0xDEADBEEFu;
+                        }
+                        if (rem_ok && rem_err == 0u) {
+                            state.has_buff_level_dr = false;
+                            state.active_buff_level_dr = empty_d;
+                        }
+                    }
+                    uint32_t dr_err = 0u;
+                    bool dr_ok = false;
+                    __try {
+                        fn_chg(buff_level_mgr, &dr_err, kBuffInfoIdxDetectReaction, &empty_d, &new_dr, &default_tag, 0ull);
+                        dr_ok = true;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        dr_err = 0xDEADBEEFu;
+                    }
+                    if (dr_ok && dr_err == 0u) {
+                        state.active_buff_level_dr = new_dr;
+                        state.has_buff_level_dr = true;
+                    }
+                    if (!state.logged_buff_level_dr || dr_err != state.last_logged_dr_err) {
+                        state.logged_buff_level_dr = true;
+                        state.last_logged_dr_err = dr_err;
+                        nax::Logger::instance().info(
+                            "Step3e: changeBuffLevel(idx=%u DetectReaction level=%u Battle tick=%llu reapply=%d) on actor=0x%X (ok=%d err=0x%X).",
+                            static_cast<unsigned>(kBuffInfoIdxDetectReaction),
+                            kWitchBuffLevelDetectReactionBattle,
+                            static_cast<unsigned long long>(new_dr.start_tick),
+                            reapply_dr ? 1 : 0,
+                            spouse_actor_key,
+                            dr_ok ? 1 : 0,
+                            dr_err);
+                    }
+                }
+                if (need_bo) {
+                    const BuffLevelDesc new_bo = make_active_buff_level_desc(
+                        server_tick, kWitchBuffLevelBattleOrderRanged, kModBuffLevelUniqueIdBattleOrder);
+                    const bool reapply_bo = state.has_buff_level_bo;
+                    if (reapply_bo) {
+                        uint32_t rem_err = 0u;
+                        bool rem_ok = false;
+                        __try {
+                            fn_chg(buff_level_mgr, &rem_err, kBuffInfoIdxBattleOrder, &state.active_buff_level_bo, &empty_d, &default_tag, 0ull);
+                            rem_ok = true;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            rem_err = 0xDEADBEEFu;
+                        }
+                        if (rem_ok && rem_err == 0u) {
+                            state.has_buff_level_bo = false;
+                            state.active_buff_level_bo = empty_d;
+                        }
+                    }
+                    uint32_t bo_err = 0u;
+                    bool bo_ok = false;
+                    __try {
+                        fn_chg(buff_level_mgr, &bo_err, kBuffInfoIdxBattleOrder, &empty_d, &new_bo, &default_tag, 0ull);
+                        bo_ok = true;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        bo_err = 0xDEADBEEFu;
+                    }
+                    if (bo_ok && bo_err == 0u) {
+                        state.active_buff_level_bo = new_bo;
+                        state.has_buff_level_bo = true;
+                    }
+                    if (!state.logged_buff_level_bo || bo_err != state.last_logged_bo_err) {
+                        state.logged_buff_level_bo = true;
+                        state.last_logged_bo_err = bo_err;
+                        nax::Logger::instance().info(
+                            "Step3e: changeBuffLevel(idx=%u BattleOrder level=%u Ranged tick=%llu reapply=%d) on actor=0x%X (ok=%d err=0x%X).",
+                            static_cast<unsigned>(kBuffInfoIdxBattleOrder),
+                            kWitchBuffLevelBattleOrderRanged,
+                            static_cast<unsigned long long>(new_bo.start_tick),
+                            reapply_bo ? 1 : 0,
+                            spouse_actor_key,
+                            bo_ok ? 1 : 0,
+                            bo_err);
+                    }
+                }
+                state.last_buff_level_apply_ms = now_tick;
+            }
+        }
+    }
+
+    // v14 Step 3d (AFTER Step 3a + Step 3e): Re-initialize Witch AI ONCE per actor outside the write lock via
+    // ServerAIActorComponent::vtable[+0x80] so initializeAI runs with +0x23=0, +0x60=4, +0xFC=0xBDD59AC5, +0x260=6995,
+    // and Buff 0x46=Battle / Buff 0x47=Ranged already live on the actor.
+    if (!state.ai_reinit_done && state.ai_reinit_attempts < 3u && ai_comp_for_init &&
+        reinterpret_cast<uintptr_t>(ai_comp_for_init) >= 0x10000u) {
+        ++state.ai_reinit_attempts;
+        const AiReinitResult reinit = seh_reinit_witch_ai_component(syms, ai_comp_for_init);
+        nax::Logger::instance().info(
+            "Step3d: re-initialized grounded Ranged Witch AI on actor=0x%X via %s (ok=%d err=0x%X attempt=%u; vanilla female ActionCharts & +0x228/+0x298 preserved; +0x23=0 +0x60=4 +0xFC=0xBDD59AC5 +0x178/+0x17C +0x260=6995 + Buff46/47 applied).",
+            spouse_actor_key,
+            reinit.used_vtable80 ? "vtable[+0x80]" : "fallback initializeAI",
+            reinit.ok ? 1 : 0,
+            reinit.err,
+            static_cast<unsigned>(state.ai_reinit_attempts));
+        if (reinit.ok) {
+            state.ai_reinit_done = true;
+            s_dumped_sv_actor = 0u; // Log post-reinit ShareValues once on the next tick.
+            s_dumped_sv_cnt = 0u;
+            bool post_widx_found = false;
+            int32_t post_widx_val = 0;
+            bool post_bmode_found = false;
+            int32_t post_bmode_val = 0;
+            uint64_t ai58_40_ptr = 0;
+            uint32_t ai58_48_cnt = 0;
+            seh_read_ai_sv_pair_locked(
+                syms, spouse_actor, ai_comp_for_init,
+                post_widx_found, post_widx_val,
+                post_bmode_found, post_bmode_val,
+                ai58_40_ptr, ai58_48_cnt);
+            if (post_widx_found) {
+                found_weapon_idx_sv = true;
+                found_weapon_idx_val = post_widx_val;
+            }
+            if (post_bmode_found) {
+                found_weapon_sv_hash = kSvHashBattleMode;
+                found_weapon_sv_val = post_bmode_val;
+            }
+            uint32_t ai58_grp0 = 0u;
+            if (ai58_40_ptr >= 0x10000ull && ai58_48_cnt > 0u) {
+                seh_read_u32_safe(reinterpret_cast<const void*>(static_cast<uintptr_t>(ai58_40_ptr)), ai58_grp0);
+            }
+            nax::Logger::instance().info(
+                "Step3d post-vtable[+0x80] ShareValues (actor=0x%X): ai58+0x40=0x%llX (cnt=%u grp0=0x%08X) _weaponIndex(0x270BA611)=%d (found=%d) _battleMode(0xBB86C5A3)=%d (found=%d).",
+                spouse_actor_key,
+                static_cast<unsigned long long>(ai58_40_ptr),
+                ai58_48_cnt, ai58_grp0,
+                post_widx_val, post_widx_found ? 1 : 0,
+                post_bmode_val, post_bmode_found ? 1 : 0);
+            Ai48DiagSnap ai48_post{};
+            if (seh_read_ai48_diag_locked(syms, spouse_actor, ai_comp_for_init, ai48_post)) {
+                nax::Logger::instance().info(
+                    "Step3d post-vtable[+0x80] Ai48 (actor=0x%X): +10=0x%08X +20=0x%08X +B0=0x%08X +C0=0x%08X +A8=0x%X +94=%u.",
+                    spouse_actor_key, ai48_post.h10, ai48_post.h20, ai48_post.hb0, ai48_post.hc0, ai48_post.dwa8, ai48_post.dw94);
+            }
+        }
+    }
+
+    // v14 Fix 3b: Set '_weaponIndex' (0x270BA611) to 28 (0x1C, magic caster mode) via updateShareValue once AI reinit
+    // has completed, and re-apply if the engine resets it back to 0/fists (with exact backup and restore).
+    if (state.ai_reinit_done && ai_comp_for_init && reinterpret_cast<uintptr_t>(ai_comp_for_init) >= 0x10000u &&
+        syms.fn_update_share_value != 0) {
+        const bool need_magic_widx =
+            (found_weapon_idx_sv && found_weapon_idx_val != kAiWeaponIndexMagicCaster) ||
+            (!state.has_weapon_idx_sv_backup);
+        if (need_magic_widx) {
+            if (!state.has_weapon_idx_sv_backup) {
+                state.weapon_idx_sv_key_hash = kSvHashWeaponIndex;
+                state.orig_weapon_idx_sv_val = found_weapon_idx_sv ? found_weapon_idx_val : 0;
+                state.has_weapon_idx_sv_backup = true;
+            }
+            uint32_t sv_err = 0;
+            __try {
+                const uint8_t op_set = 0u; // 0=SET
+                const int32_t want_val = kAiWeaponIndexMagicCaster;
+                using FnUpdateShareValue = uint32_t*(__fastcall*)(
+                    void*, uint32_t*, void*, uint64_t, const uint8_t*, uint32_t, float, int32_t, const char*, uint8_t);
+                reinterpret_cast<FnUpdateShareValue>(syms.fn_update_share_value)(
+                    ai_comp_for_init, &sv_err, nullptr, 0ull, &op_set, kSvHashWeaponIndex,
+                    static_cast<float>(want_val), want_val, "", 0u);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                sv_err = 0xDEADBEEFu;
+            }
+            // Re-read _weaponIndex immediately after updateShareValue to verify whether the AI took 28 (0x1C).
+            bool chk_widx_found = false;
+            int32_t chk_widx_val = 0;
+            bool chk_bmode_found = false;
+            int32_t chk_bmode_val = 0;
+            uint64_t chk_ptr = 0;
+            uint32_t chk_cnt = 0;
+            seh_read_ai_sv_pair_locked(
+                syms, spouse_actor, ai_comp_for_init,
+                chk_widx_found, chk_widx_val,
+                chk_bmode_found, chk_bmode_val,
+                chk_ptr, chk_cnt);
+            if (chk_widx_found) {
+                found_weapon_idx_sv = true;
+                found_weapon_idx_val = chk_widx_val;
+            }
+            if (!state.logged_weapon_idx_sv) {
+                state.logged_weapon_idx_sv = true;
+                nax::Logger::instance().info(
+                    "Step3b: set '_weaponIndex' (0x%08X) to %d (magic caster) on actor=0x%X (err=0x%X -> verify found=%d val=%d).",
+                    kSvHashWeaponIndex, kAiWeaponIndexMagicCaster, spouse_actor_key,
+                    sv_err, chk_widx_found ? 1 : 0, chk_widx_val);
+            }
+        }
+    }
+
+    // Step 2.3 read-only diagnostic: read BattleOrderType (+0x40/+0x41) on Kliff (player_actor) under read lock.
+    if (player_actor && syms.fn_actor_read_lock != 0) {
+        void* rlock = nullptr;
+        __try {
+            void* plock = *reinterpret_cast<void* const*>(player_actor + 0x08u);
+            if (plock && reinterpret_cast<uintptr_t>(plock) >= 0x10000u) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, plock);
+                const auto* pcomps = *reinterpret_cast<const uint8_t* const*>(player_actor + 0x68u);
+                const auto* pai = pcomps ? *reinterpret_cast<const uint8_t* const*>(pcomps + 0x58u) : nullptr;
+                if (pai && reinterpret_cast<uintptr_t>(pai) >= 0x10000u) {
+                    const auto* pai50 = *reinterpret_cast<const uint8_t* const*>(pai + 0x50u);
+                    if (pai50 && reinterpret_cast<uintptr_t>(pai50) >= 0x10000u) {
+                        kl_bo40 = pai50[0x40u];
+                        kl_bo41 = pai50[0x41u];
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (rlock) {
+            seh_release_actor_read_lock(rlock);
+        }
+    }
+
+    lock_live_witch_combat();
+    g_live_witch_combat_state = state;
+    g_live_witch_combat_active_key.store(spouse_actor_key, std::memory_order_release);
+    unlock_live_witch_combat();
+    g_observed_live_witch_diag.store(static_cast<uint32_t>(live_fac), std::memory_order_relaxed);
+    g_observed_live_witch_ai_diag.store(
+        static_cast<uint64_t>(sp_bo40) |
+        (static_cast<uint64_t>(sp_bo41) << 8) |
+        (static_cast<uint64_t>(kl_bo40) << 16) |
+        (static_cast<uint64_t>(kl_bo41) << 24) |
+        (static_cast<uint64_t>(ai_state_14c) << 32),
+        std::memory_order_relaxed);
+    g_observed_spouse_buff_diag.store(
+        static_cast<uint32_t>(cnt_2a) |
+        (static_cast<uint32_t>(cnt_46) << 8) |
+        (static_cast<uint32_t>(cnt_47) << 16) |
+        (static_cast<uint32_t>(cnt_tot) << 24),
+        std::memory_order_relaxed);
+    g_observed_live_witch_sv_diag.store(
+        static_cast<uint64_t>(sv_cnt) |
+        (static_cast<uint64_t>(st_269) << 16) |
+        (static_cast<uint64_t>(state.ally_buff_apply_cnt) << 24) |
+        (static_cast<uint64_t>(last_ally_err) << 32),
+        std::memory_order_relaxed);
+    const uint8_t eq_50_clamped = static_cast<uint8_t>(std::min<uint32_t>(eq_50, 255u));
+    g_observed_live_witch_equip_diag.store(
+        static_cast<uint64_t>(eq_a8) |
+        (static_cast<uint64_t>(eq_is_weapon_out) << 8) |
+        (static_cast<uint64_t>(ai_cur_state_type) << 16) |
+        (static_cast<uint64_t>(eq_50_clamped) << 24) |
+        (static_cast<uint64_t>(eq_b0 & 0xFFFFu) << 32) |
+        (static_cast<uint64_t>(eq_b8 & 0xFFFFu) << 48),
+        std::memory_order_relaxed);
+    const int16_t widx_i16 = found_weapon_idx_sv ? static_cast<int16_t>(found_weapon_idx_val) : static_cast<int16_t>(-1);
+    const int16_t bmode_i16 = (found_weapon_sv_hash != 0u) ? static_cast<int16_t>(found_weapon_sv_val) : static_cast<int16_t>(-1);
+    g_observed_live_witch_sv_vals_diag.store(
+        static_cast<uint64_t>(ai_cur_state_hash) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(widx_i16)) << 32) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(bmode_i16)) << 48),
+        std::memory_order_relaxed);
+    g_observed_live_witch_act_hash.store(live_act_hash, std::memory_order_relaxed);
+    g_observed_live_witch_upper_act_hash.store(live_upper_act_hash, std::memory_order_relaxed);
+}
+
+struct LiveFighterDiagSnap {
+    uint32_t actor_key = 0;
+    uint32_t vt_rva = 0;
+    uint16_t char_idx = 0xFFFFu;
+    uint8_t actor_type = 0xFFu;
+    uint8_t able5 = 0xFFu;
+    uint32_t actor_dw[48]{};
+    uint64_t comp_mask_lo = 0;
+    uint32_t st_dw[40]{};
+    uint8_t st_ba = 0xFFu;
+    uint8_t st_bc = 0xFFu;
+    uint8_t st_269 = 0xFFu;
+    uint8_t st_293 = 0xFFu;
+    uint16_t st_36c = 0xFFFFu;
+    uint32_t eq_48 = 0;
+    uint32_t eq_50 = 0;
+    uint32_t eq_b0 = 0;
+    uint32_t eq_b8 = 0;
+    uint32_t eq_a0_cnt = 0;
+    uint8_t eq_a8 = 0xFFu;
+    uint8_t eq_218 = 0xFFu;
+    uint8_t eq_219 = 0xFFu;
+    uint8_t eq_wout = 0xFFu;
+    uint32_t eq_entry0_dw[52]{};
+    uint32_t eq_entry1_dw[52]{};
+    uint32_t det_dw[48]{};
+    uint32_t ai_dw[28]{};
+    uint32_t ai48_dw[88]{};
+    uint32_t ai48_ptr_hashes[16]{};
+    uint16_t ai48_ptr_offs[16]{};
+    uint32_t ai48_ptr_cnt = 0;
+    uint8_t ai50_40 = 0xFFu;
+    uint8_t ai50_41 = 0xFFu;
+    uint32_t ai58_sv_cnt = 0;
+    uint32_t act_dw[32]{};
+    uint32_t agg_dw[24]{};
+    uint8_t buff_types[32]{};
+    uint16_t buff_sidx[32]{};
+    uint32_t buff_cnt = 0;
+    bool valid = false;
+};
+
+static bool seh_try_read_u32_at_ptr_plus8(uintptr_t p, uintptr_t mod_base, uint32_t img_size, uint32_t& out_hash) noexcept {
+    if (p < 0x10000000u || p >= 0x00007FFFFFFFFFFFull || (p & 7u) != 0u) {
+        return false;
+    }
+    __try {
+        const uintptr_t pvt = *reinterpret_cast<const uintptr_t*>(p);
+        if (is_in_module(pvt, mod_base, img_size)) {
+            out_hash = *reinterpret_cast<const uint32_t*>(p + 0x08u);
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static bool seh_snapshot_live_fighter_locked(const ResolvedSpouseSymbols& syms,
+    const uint8_t* actor, uint32_t actor_key, LiveFighterDiagSnap& out) noexcept {
+    out = LiveFighterDiagSnap{};
+    out.actor_key = actor_key;
+    if (!actor || reinterpret_cast<uintptr_t>(actor) < 0x10000u || syms.fn_actor_read_lock == 0) {
+        return false;
+    }
+    void* rlock = nullptr;
+    __try {
+        void* alock = *reinterpret_cast<void* const*>(actor + 0x08u);
+        if (alock && reinterpret_cast<uintptr_t>(alock) >= 0x10000u) {
+            const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(alock);
+            if (lvt && is_in_range(lvt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lvt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&rlock, alock);
+                if (rlock) {
+                    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(actor);
+                    if (is_in_module(vt, syms.module_base, syms.image_size)) {
+                        out.vt_rva = static_cast<uint32_t>(vt - syms.module_base);
+                    }
+                    const auto* vt_arr = reinterpret_cast<const uintptr_t*>(vt);
+                    if (vt_arr &&
+                        (is_in_module(vt, syms.module_base, syms.image_size) ||
+                         g_spouse_actor_hook_obj.load(std::memory_order_acquire) == actor)) {
+                        const uintptr_t fn_able = vt_arr[0x188u / 8u];
+                        if (fn_able != 0) {
+                            using FnAble = uint8_t(__fastcall*)(void*, uint8_t);
+                            out.able5 = reinterpret_cast<FnAble>(fn_able)(const_cast<uint8_t*>(actor), 5u);
+                        }
+                    }
+                    const auto* cinfo = *reinterpret_cast<const uint8_t* const*>(actor + 0x88u);
+                    if (cinfo && reinterpret_cast<uintptr_t>(cinfo) >= 0x10000u) {
+                        out.actor_type = cinfo[0x01u];
+                        out.char_idx = *reinterpret_cast<const uint16_t*>(cinfo + 0x08u);
+                    }
+                    for (uint32_t i = 0; i < 48u; ++i) {
+                        out.actor_dw[i] = *reinterpret_cast<const uint32_t*>(actor + static_cast<size_t>(i) * 4u);
+                    }
+                    const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68u);
+                    if (comps && reinterpret_cast<uintptr_t>(comps) >= 0x10000u) {
+                        for (uint32_t s = 0; s < 54u; ++s) {
+                            const uintptr_t cp = *reinterpret_cast<const uintptr_t*>(comps + static_cast<size_t>(s) * 8u);
+                            if (cp >= 0x10000u && cp < 0x00007FFFFFFFFFFFull) {
+                                out.comp_mask_lo |= (1ull << s);
+                            }
+                        }
+                        const auto* st = *reinterpret_cast<const uint8_t* const*>(comps + 0x20u);
+                        if (st && reinterpret_cast<uintptr_t>(st) >= 0x10000u) {
+                            for (uint32_t i = 0; i < 40u; ++i) {
+                                out.st_dw[i] = *reinterpret_cast<const uint32_t*>(st + static_cast<size_t>(i) * 4u);
+                            }
+                            out.st_ba = st[0xBAu];
+                            out.st_bc = st[0xBCu];
+                            out.st_269 = st[0x269u];
+                            out.st_293 = st[0x293u];
+                            out.st_36c = *reinterpret_cast<const uint16_t*>(st + 0x36Cu);
+                        }
+                        const auto* act = *reinterpret_cast<const uint8_t* const*>(comps + 0x30u);
+                        if (act && reinterpret_cast<uintptr_t>(act) >= 0x10000u) {
+                            for (uint32_t i = 0; i < 32u; ++i) {
+                                out.act_dw[i] = *reinterpret_cast<const uint32_t*>(act + static_cast<size_t>(i) * 4u);
+                            }
+                        }
+                        const auto* eq = *reinterpret_cast<const uint8_t* const*>(comps + 0x38u);
+                        if (eq && reinterpret_cast<uintptr_t>(eq) >= 0x10000u) {
+                            out.eq_48 = *reinterpret_cast<const uint32_t*>(eq + 0x48u);
+                            out.eq_50 = *reinterpret_cast<const uint32_t*>(eq + 0x50u);
+                            out.eq_a8 = eq[0xA8u];
+                            out.eq_b0 = *reinterpret_cast<const uint32_t*>(eq + 0xB0u);
+                            out.eq_b8 = *reinterpret_cast<const uint32_t*>(eq + 0xB8u);
+                            out.eq_218 = eq[0x218u];
+                            out.eq_219 = eq[0x219u];
+                            if (syms.fn_is_weapon_out != 0) {
+                                using FnIsWeaponOut = uint8_t(__fastcall*)(const void*);
+                                out.eq_wout = reinterpret_cast<FnIsWeaponOut>(syms.fn_is_weapon_out)(eq);
+                            }
+                            const auto* eq_a0_hdr = *reinterpret_cast<const uint8_t* const*>(eq + 0xA0u);
+                            if (eq_a0_hdr && reinterpret_cast<uintptr_t>(eq_a0_hdr) >= 0x10000u) {
+                                const auto* eq_arr = *reinterpret_cast<const uint8_t* const*>(eq_a0_hdr + 0x08u);
+                                const uint32_t ec = *reinterpret_cast<const uint32_t*>(eq_a0_hdr + 0x10u);
+                                out.eq_a0_cnt = ec;
+                                if (eq_arr && reinterpret_cast<uintptr_t>(eq_arr) >= 0x10000u && ec <= 64u) {
+                                    if (ec >= 1u) {
+                                        for (uint32_t i = 0; i < 52u; ++i) {
+                                            out.eq_entry0_dw[i] = *reinterpret_cast<const uint32_t*>(eq_arr + static_cast<size_t>(i) * 4u);
+                                        }
+                                    }
+                                    if (ec >= 2u) {
+                                        for (uint32_t i = 0; i < 52u; ++i) {
+                                            out.eq_entry1_dw[i] = *reinterpret_cast<const uint32_t*>(eq_arr + 0xD0u + static_cast<size_t>(i) * 4u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const auto* det = *reinterpret_cast<const uint8_t* const*>(comps + 0x50u);
+                        if (det && reinterpret_cast<uintptr_t>(det) >= 0x10000u) {
+                            for (uint32_t i = 0; i < 48u; ++i) {
+                                out.det_dw[i] = *reinterpret_cast<const uint32_t*>(det + static_cast<size_t>(i) * 4u);
+                            }
+                        }
+                        const auto* ai = *reinterpret_cast<const uint8_t* const*>(comps + 0x58u);
+                        if (ai && reinterpret_cast<uintptr_t>(ai) >= 0x10000u) {
+                            for (uint32_t i = 0; i < 28u; ++i) {
+                                out.ai_dw[i] = *reinterpret_cast<const uint32_t*>(ai + static_cast<size_t>(i) * 4u);
+                            }
+                            const auto* ai48 = *reinterpret_cast<const uint8_t* const*>(ai + 0x48u);
+                            if (ai48 && reinterpret_cast<uintptr_t>(ai48) >= 0x10000u) {
+                                for (uint32_t i = 0; i < 88u; ++i) {
+                                    out.ai48_dw[i] = *reinterpret_cast<const uint32_t*>(ai48 + static_cast<size_t>(i) * 4u);
+                                }
+                                for (uint32_t off = 0; off <= 0x140u && out.ai48_ptr_cnt < 16u; off += 8u) {
+                                    const uintptr_t p = *reinterpret_cast<const uintptr_t*>(ai48 + off);
+                                    uint32_t shash = 0u;
+                                    if (seh_try_read_u32_at_ptr_plus8(p, syms.module_base, syms.image_size, shash)) {
+                                        out.ai48_ptr_offs[out.ai48_ptr_cnt] = static_cast<uint16_t>(off);
+                                        out.ai48_ptr_hashes[out.ai48_ptr_cnt] = shash;
+                                        ++out.ai48_ptr_cnt;
+                                    }
+                                }
+                            }
+                            const auto* ai50 = *reinterpret_cast<const uint8_t* const*>(ai + 0x50u);
+                            if (ai50 && reinterpret_cast<uintptr_t>(ai50) >= 0x10000u) {
+                                out.ai50_40 = ai50[0x40u];
+                                out.ai50_41 = ai50[0x41u];
+                            }
+                            const auto* ai58 = *reinterpret_cast<const uint8_t* const*>(ai + 0x58u);
+                            if (ai58 && reinterpret_cast<uintptr_t>(ai58) >= 0x10000u) {
+                                out.ai58_sv_cnt = *reinterpret_cast<const uint32_t*>(ai58 + 0x0Cu);
+                            }
+                        }
+                        const auto* agg = *reinterpret_cast<const uint8_t* const*>(comps + 0x90u);
+                        if (agg && reinterpret_cast<uintptr_t>(agg) >= 0x10000u) {
+                            for (uint32_t i = 0; i < 24u; ++i) {
+                                out.agg_dw[i] = *reinterpret_cast<const uint32_t*>(agg + static_cast<size_t>(i) * 4u);
+                            }
+                        }
+                        const auto* buf = *reinterpret_cast<const uint8_t* const*>(comps + 0xF0u);
+                        if (buf && reinterpret_cast<uintptr_t>(buf) >= 0x10000u && syms.fn_get_active_buff_entry != 0) {
+                            const auto* arr = *reinterpret_cast<const uint8_t* const*>(buf + 0x58u);
+                            const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(buf + 0x60u);
+                            if (arr && reinterpret_cast<uintptr_t>(arr) >= 0x10000u && bcnt <= 256u) {
+                                using FnGetBuffObj = const uint8_t*(__fastcall*)(const void*);
+                                auto fn_get = reinterpret_cast<FnGetBuffObj>(syms.fn_get_active_buff_entry);
+                                for (uint32_t bi = 0; bi < bcnt && out.buff_cnt < 32u; ++bi) {
+                                    const uint8_t* elem = arr + static_cast<size_t>(bi) * 0x150u;
+                                    const uint8_t* bobj = fn_get(elem);
+                                    if (bobj && reinterpret_cast<uintptr_t>(bobj) >= 0x10000u) {
+                                        out.buff_types[out.buff_cnt] = bobj[0x08u];
+                                        out.buff_sidx[out.buff_cnt] = *reinterpret_cast<const uint16_t*>(elem + 0xEAu);
+                                        ++out.buff_cnt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.valid = true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out.valid = false;
+    }
+    if (rlock) {
+        seh_release_actor_read_lock(rlock);
+    }
+    return out.valid;
+}
+
+static void log_dw_diff_block(const char* tag, const uint32_t* a, const uint32_t* b, uint32_t count) {
+    auto looks_like_ptr_pair = [](const uint32_t* arr, uint32_t idx, uint32_t cnt) -> bool {
+        const uint32_t base = idx & ~1u;
+        if (base + 1u >= cnt) return false;
+        const uint64_t q = static_cast<uint64_t>(arr[base]) | (static_cast<uint64_t>(arr[base + 1u]) << 32);
+        return (q >= 0x0000000100000000ull && q < 0x00007FFFFFFFFFFFull);
+    };
+    char line[768]{};
+    size_t pos = 0;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (a[i] == b[i]) continue;
+        if (looks_like_ptr_pair(a, i, count) && looks_like_ptr_pair(b, i, count)) continue;
+        if (pos + 36u >= sizeof(line)) {
+            nax::Logger::instance().info("FighterDiff %s: %s", tag, line);
+            pos = 0;
+            line[0] = '\0';
+        }
+        const int n = std::snprintf(line + pos, sizeof(line) - pos, "%s+%02X:%X/%X",
+            pos ? " " : "", i * 4u, a[i], b[i]);
+        if (n > 0) pos += static_cast<size_t>(n);
+        ++shown;
+    }
+    if (pos > 0) {
+        nax::Logger::instance().info("FighterDiff %s (%u): %s", tag, shown, line);
+    }
+}
+
+static void log_live_fighter_diff(const LiveFighterDiagSnap& sp, const LiveFighterDiagSnap& en) {
+    nax::Logger::instance().info(
+        "FighterDiff HDR: SP(key=0x%X vt=0x%X idx=%u ty=%u able5=%u st=[ba=%u bc=%u 269=%u 293=%u fac=%u] bo=%u/%u sv=%u eq=[48=%u 50=%u a8=%u b0=%u b8=%u 218=%u 219=%u wOut=%u a0=%u]) vs EN(key=0x%X vt=0x%X idx=%u ty=%u able5=%u st=[ba=%u bc=%u 269=%u 293=%u fac=%u] bo=%u/%u sv=%u eq=[48=%u 50=%u a8=%u b0=%u b8=%u 218=%u 219=%u wOut=%u a0=%u])",
+        sp.actor_key, sp.vt_rva, static_cast<unsigned>(sp.char_idx), static_cast<unsigned>(sp.actor_type),
+        static_cast<unsigned>(sp.able5), static_cast<unsigned>(sp.st_ba), static_cast<unsigned>(sp.st_bc),
+        static_cast<unsigned>(sp.st_269), static_cast<unsigned>(sp.st_293), static_cast<unsigned>(sp.st_36c),
+        static_cast<unsigned>(sp.ai50_40), static_cast<unsigned>(sp.ai50_41), sp.ai58_sv_cnt,
+        sp.eq_48, sp.eq_50, static_cast<unsigned>(sp.eq_a8), sp.eq_b0, sp.eq_b8,
+        static_cast<unsigned>(sp.eq_218), static_cast<unsigned>(sp.eq_219), static_cast<unsigned>(sp.eq_wout), sp.eq_a0_cnt,
+        en.actor_key, en.vt_rva, static_cast<unsigned>(en.char_idx), static_cast<unsigned>(en.actor_type),
+        static_cast<unsigned>(en.able5), static_cast<unsigned>(en.st_ba), static_cast<unsigned>(en.st_bc),
+        static_cast<unsigned>(en.st_269), static_cast<unsigned>(en.st_293), static_cast<unsigned>(en.st_36c),
+        static_cast<unsigned>(en.ai50_40), static_cast<unsigned>(en.ai50_41), en.ai58_sv_cnt,
+        en.eq_48, en.eq_50, static_cast<unsigned>(en.eq_a8), en.eq_b0, en.eq_b8,
+        static_cast<unsigned>(en.eq_218), static_cast<unsigned>(en.eq_219), static_cast<unsigned>(en.eq_wout), en.eq_a0_cnt);
+
+    char sp_only[256]{};
+    char en_only[256]{};
+    size_t sp_pos = 0, en_pos = 0;
+    for (uint32_t s = 0; s < 64u; ++s) {
+        const bool has_sp = ((sp.comp_mask_lo >> s) & 1ull) != 0ull;
+        const bool has_en = ((en.comp_mask_lo >> s) & 1ull) != 0ull;
+        if (has_sp && !has_en && sp_pos + 10u < sizeof(sp_only)) {
+            sp_pos += static_cast<size_t>(std::snprintf(sp_only + sp_pos, sizeof(sp_only) - sp_pos, "%s+0x%X", sp_pos ? "," : "", s * 8u));
+        } else if (has_en && !has_sp && en_pos + 10u < sizeof(en_only)) {
+            en_pos += static_cast<size_t>(std::snprintf(en_only + en_pos, sizeof(en_only) - en_pos, "%s+0x%X", en_pos ? "," : "", s * 8u));
+        }
+    }
+    nax::Logger::instance().info("FighterDiff Comps: SP_ONLY=[%s] EN_ONLY=[%s]", sp_only, en_only);
+
+    log_dw_diff_block("Actor(SP/EN)", sp.actor_dw, en.actor_dw, 48u);
+    log_dw_diff_block("Detect(SP/EN)", sp.det_dw, en.det_dw, 48u);
+    log_dw_diff_block("Status(SP/EN)", sp.st_dw, en.st_dw, 40u);
+    log_dw_diff_block("Action(SP/EN)", sp.act_dw, en.act_dw, 32u);
+    log_dw_diff_block("Aggro(SP/EN)", sp.agg_dw, en.agg_dw, 24u);
+    log_dw_diff_block("AiComp(SP/EN)", sp.ai_dw, en.ai_dw, 28u);
+    log_dw_diff_block("Ai48(SP/EN)", sp.ai48_dw, en.ai48_dw, 88u);
+
+    auto fmt_ptrs = [](const LiveFighterDiagSnap& snap, char* buf, size_t sz) {
+        size_t p = 0;
+        for (uint32_t i = 0; i < snap.ai48_ptr_cnt && p + 24u < sz; ++i) {
+            p += static_cast<size_t>(std::snprintf(buf + p, sz - p, "%s+%02X=0x%08X",
+                i ? " " : "", static_cast<unsigned>(snap.ai48_ptr_offs[i]), snap.ai48_ptr_hashes[i]));
+        }
+    };
+    char sp_ptrs[384]{}, en_ptrs[384]{};
+    fmt_ptrs(sp, sp_ptrs, sizeof(sp_ptrs));
+    fmt_ptrs(en, en_ptrs, sizeof(en_ptrs));
+    nax::Logger::instance().info("FighterDiff Ai48Ptrs: SP=[%s] | EN=[%s]", sp_ptrs, en_ptrs);
+
+    auto fmt_eq_nz = [](const uint32_t* dw, char* buf, size_t sz) {
+        size_t p = 0;
+        for (uint32_t i = 0; i < 52u && p + 20u < sz; ++i) {
+            if (dw[i] != 0u) {
+                p += static_cast<size_t>(std::snprintf(buf + p, sz - p, "%s+%02X=%X", p ? " " : "", i * 4u, dw[i]));
+            }
+        }
+    };
+    char sp_e0[384]{}, en_e0[384]{};
+    fmt_eq_nz(sp.eq_entry0_dw, sp_e0, sizeof(sp_e0));
+    fmt_eq_nz(en.eq_entry0_dw, en_e0, sizeof(en_e0));
+    nax::Logger::instance().info("FighterDiff EqA0[0]: SP=[%s] | EN=[%s]", sp_e0, en_e0);
+
+    auto fmt_buffs = [](const LiveFighterDiagSnap& snap, char* buf, size_t sz) {
+        size_t p = 0;
+        for (uint32_t i = 0; i < snap.buff_cnt && p + 20u < sz; ++i) {
+            p += static_cast<size_t>(std::snprintf(buf + p, sz - p, "%s0x%02X(s=%u)",
+                i ? "," : "", static_cast<unsigned>(snap.buff_types[i]), static_cast<unsigned>(snap.buff_sidx[i])));
+        }
+    };
+    char sp_bf[512]{}, en_bf[512]{};
+    fmt_buffs(sp, sp_bf, sizeof(sp_bf));
+    fmt_buffs(en, en_bf, sizeof(en_bf));
+    nax::Logger::instance().info("FighterDiff Buffs: SP(%u)=[%s] | EN(%u)=[%s]", sp.buff_cnt, sp_bf, en.buff_cnt, en_bf);
+}
+
+[[maybe_unused]] static void seh_dump_live_fighter_diff_once(const ResolvedSpouseSymbols& syms,
+    const uint8_t* spouse_actor, uint32_t spouse_actor_key,
+    uint32_t enemy_actor_key, uint32_t session_epoch) noexcept {
+    static uint32_t s_dumped_actor_key = 0u;
+    static uint32_t s_dumped_epoch = 0u;
+    if (spouse_actor_key == 0u || enemy_actor_key == 0u ||
+        (s_dumped_actor_key == spouse_actor_key && s_dumped_epoch == session_epoch) ||
+        !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    LiveFighterDiagSnap sp_snap{};
+    if (!seh_snapshot_live_fighter_locked(syms, spouse_actor, spouse_actor_key, sp_snap)) {
+        s_dumped_actor_key = spouse_actor_key;
+        s_dumped_epoch = session_epoch;
+        nax::Logger::instance().warn("FighterDiff FAIL (SP): spKey=0x%X enKey=0x%X", spouse_actor_key, enemy_actor_key);
+        return;
+    }
+    LiveFighterDiagSnap en_snap{};
+    alignas(16) uint8_t en_ref[0x28]{};
+    bool en_acq = false;
+    const uint8_t* en_actor = nullptr;
+    __try {
+        void** sam_slot = *syms.g_server_actor_mgr;
+        if (sam_slot && *sam_slot) {
+            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, en_ref, enemy_actor_key);
+            en_acq = true;
+            if (en_ref[0x10] != 0) {
+                en_actor = *reinterpret_cast<const uint8_t* const*>(en_ref + 0x08);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        en_actor = nullptr;
+    }
+    bool en_ok = false;
+    if (en_actor && reinterpret_cast<uintptr_t>(en_actor) >= 0x10000u) {
+        en_ok = seh_snapshot_live_fighter_locked(syms, en_actor, enemy_actor_key, en_snap);
+    }
+    if (en_acq) {
+        seh_release_actor_ref(syms, en_ref);
+    }
+    if (en_ok) {
+        s_dumped_actor_key = spouse_actor_key;
+        s_dumped_epoch = session_epoch;
+        log_live_fighter_diff(sp_snap, en_snap);
+    } else {
+        s_dumped_actor_key = spouse_actor_key;
+        s_dumped_epoch = session_epoch;
+        nax::Logger::instance().warn(
+            "FighterDiff FAIL: spKey=0x%X spValid=%d enKey=0x%X enActor=0x%llX enValid=%d",
+            spouse_actor_key, sp_snap.valid ? 1 : 0, enemy_actor_key,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(en_actor)), en_ok ? 1 : 0);
+    }
+}
+
 void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
+    if (cmd.session_epoch != 0 && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) {
+        return;
+    }
+    // combat_passive == 3u: restore any suppressed civilian DetectReactionInfo indices, live Witch combat overrides, and able5 hook.
+    if (cmd.combat_passive == 3u) {
+        seh_restore_suppressed_detect_by_key(syms, 0u);
+        seh_restore_live_witch_combat_by_key(syms, 0u);
+        seh_restore_spouse_able5_hook_global();
+        return;
+    }
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::SpouseCombat);
     fb.primary_key = cmd.combat_passive;
@@ -2462,7 +9528,88 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                     if (!married) {
                         fb.status = 2;
                     } else if (spawned_key == 0) {
-                        fb.status = 3;
+                        // When LivingTogether is temporarily swapped out for a SpawnType=1 combat Witch ally,
+                        // keep enemy detection fresh and mirror live enemy aggro onto the combat ally.
+                        const uint32_t active_ally_key = g_active_witch_combat_ally_key.load(std::memory_order_acquire);
+                        if (active_ally_key != 0u && syms.g_server_actor_mgr && syms.fn_find_actor_by_key) {
+                            uint32_t enemy_keys[16] = {};
+                            uint32_t enemy_cnt = 0;
+                            seh_snapshot_actor_aggro_keys(syms, sp, self_key, active_ally_key, enemy_keys, 16u, enemy_cnt);
+                            void** sam_slot = *syms.g_server_actor_mgr;
+                            bool ally_alive = false;
+                            if (sam_slot && *sam_slot) {
+                                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, active_ally_key);
+                                ref_acquired = true;
+                                if (spouse_ref[0x10] != 0) {
+                                    const auto* ally_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                                    const auto* ally_comps = ally_actor ? *reinterpret_cast<const uint8_t* const*>(ally_actor + 0x68) : nullptr;
+                                    const auto* ally_status = ally_comps ? *reinterpret_cast<const uint8_t* const*>(ally_comps + 0xB8) : nullptr;
+                                    const bool ally_dead = (ally_status != nullptr && ally_status[0x293] != 0u);
+                                    if (ally_actor && !ally_dead) {
+                                        ally_alive = true;
+                                        // Do NOT read ally_actor's own aggro list back into enemy_cnt: we inject into it below,
+                                        // so reading it back creates an infinite self-feeding loop that keeps CombatActive stuck forever.
+                                        // Instead, count only external live combat signals (Kliff's aggro + nearby alive hostiles
+                                        // actively targeting Kliff or the combat ally + verified recent hostile attackers).
+                                        seh_append_nearby_hostiles_targeting_pair(
+                                            syms, sp, self_key, active_ally_key,
+                                            cmd.nearby_actor_keys, cmd.nearby_actor_count,
+                                            enemy_keys, 16u, enemy_cnt, true);
+                                        seh_append_recent_hostile_attackers_verified(
+                                            syms, sp, self_key, active_ally_key, GetTickCount64(),
+                                            enemy_keys, 16u, enemy_cnt);
+
+                                        if (enemy_cnt > 0u && ally_comps) {
+                                            void* ally_aggro = *reinterpret_cast<void* const*>(ally_comps + 0x90);
+                                            if (ally_aggro) {
+                                                reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
+                                                    ally_aggro, const_cast<uint8_t*>(sp), 0x0Eu);
+                                                if (syms.fn_add_aggro_list_impl != 0) {
+                                                    struct alignas(4) AllyAggroAddEntry {
+                                                        uint32_t actor_key = 0;
+                                                        uint16_t rel_word = 0;
+                                                        uint16_t unk_lo = 0xFFFFu;
+                                                        uint16_t unk_hi = 0xFFFFu;
+                                                        uint16_t pad_a = 0;
+                                                        uint32_t aggro_val = 100u;
+                                                        uint8_t flag_10 = 0;
+                                                        uint8_t pad_11[3] = {};
+                                                    };
+                                                    struct AllyAggroSpan {
+                                                        const AllyAggroAddEntry* data = nullptr;
+                                                        uint32_t count = 0;
+                                                        uint32_t pad = 0;
+                                                    };
+                                                    AllyAggroAddEntry entries[8]{};
+                                                    const uint32_t inject_cnt = std::min<uint32_t>(enemy_cnt, 8u);
+                                                    for (uint32_t ei = 0; ei < inject_cnt; ++ei) {
+                                                        entries[ei].actor_key = enemy_keys[ei];
+                                                        entries[ei].aggro_val = 100u;
+                                                    }
+                                                    AllyAggroSpan span{entries, inject_cnt, 0u};
+                                                    using FnAddAggroListImpl = void(__fastcall*)(
+                                                        void* aggro_comp, const AllyAggroSpan* span,
+                                                        uint8_t flag, uint64_t unused_r9, uint8_t reason);
+                                                    reinterpret_cast<FnAddAggroListImpl>(syms.fn_add_aggro_list_impl)(
+                                                        ally_aggro, &span, 1u, 0ull, 3u);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!ally_alive) {
+                                g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+                            }
+                            g_observed_enemy_count.store(enemy_cnt, std::memory_order_relaxed);
+                            g_observed_enemy_count_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                            g_observed_primary_enemy_key.store(enemy_cnt > 0u ? enemy_keys[0] : 0u, std::memory_order_relaxed);
+                            fb.actor_key = active_ally_key;
+                            fb.detail = enemy_cnt;
+                            fb.status = ally_alive ? 1u : 3u;
+                        } else {
+                            fb.status = 3;
+                        }
                     } else {
                         fb.actor_key = spawned_key;
                         fb.new_count = npc_id;
@@ -2475,36 +9622,246 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                             ref_acquired = true;
                             if (spouse_ref[0x10] != 0) {
                                 const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
-                                seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
+                                if (spouse_actor && g_observed_spouse_vt_rvas.load(std::memory_order_relaxed) == 0ull) {
+                                    const auto* sp_vt = *reinterpret_cast<const uintptr_t* const*>(spouse_actor);
+                                    if (sp_vt && is_in_module(reinterpret_cast<uintptr_t>(sp_vt), syms.module_base, syms.image_size)) {
+                                        const uint32_t vt_rva = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(sp_vt) - syms.module_base);
+                                        const uintptr_t fn188 = sp_vt[0x188u / 8u];
+                                        const uintptr_t fn2a0 = sp_vt[0x2A0u / 8u];
+                                        const uint32_t f188_rva = is_in_module(fn188, syms.module_base, syms.image_size)
+                                            ? static_cast<uint32_t>(fn188 - syms.module_base) : 0u;
+                                        const uint32_t f2a0_rva = is_in_module(fn2a0, syms.module_base, syms.image_size)
+                                            ? static_cast<uint32_t>(fn2a0 - syms.module_base) : 0u;
+                                        g_observed_spouse_fn2a0_rva.store(f2a0_rva, std::memory_order_relaxed);
+                                        g_observed_spouse_vt_rvas.store(
+                                            static_cast<uint64_t>(vt_rva) | (static_cast<uint64_t>(f188_rva) << 32),
+                                            std::memory_order_release);
+                                    }
+                                }
+                                uint32_t spouse_own_keys[16] = {};
+                                uint32_t spouse_own_cnt = 0;
+                                seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, spouse_own_keys, 16u, spouse_own_cnt);
+                                for (uint32_t k = 0; k < spouse_own_cnt && enemy_cnt < 16u; ++k) {
+                                    bool dup = false;
+                                    for (uint32_t j = 0; j < enemy_cnt; ++j) {
+                                        if (enemy_keys[j] == spouse_own_keys[k]) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup) {
+                                        enemy_keys[enemy_cnt++] = spouse_own_keys[k];
+                                    }
+                                }
+                                uint32_t leader_key = 0;
+                                const bool in_player_party =
+                                    seh_read_actor_party_leader_key_locked(syms, spouse_actor, leader_key) &&
+                                    (leader_key == self_key);
+                                if (in_player_party) {
+                                    fb.extra_flags |= 1u;
+                                }
+
+                                // Reverse aggro scan: nearby hostile monsters hold Kliff/Elowen on THEIR aggro list,
+                                // plus any live attacker intercepted swinging via OnAttackShakeNearby.
+                                seh_append_nearby_hostiles_targeting_pair(
+                                    syms, sp, self_key, spawned_key,
+                                    cmd.nearby_actor_keys, cmd.nearby_actor_count,
+                                    enemy_keys, 16u, enemy_cnt, true);
+                                seh_append_recent_hostile_attackers_verified(
+                                    syms, sp, self_key, spawned_key, GetTickCount64(),
+                                    enemy_keys, 16u, enemy_cnt);
+
                                 const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
+                                // Snapshot comps[+0xB0] stage pointers and player+0xA0->+0xD8 under isolated read locks + SEH.
+                                g_observed_stage_diag_player.store(
+                                    seh_snapshot_stage_diag_locked(syms, sp, true), std::memory_order_relaxed);
+                                g_observed_stage_diag_spouse.store(
+                                    seh_snapshot_stage_diag_locked(syms, spouse_actor, false), std::memory_order_relaxed);
+                                if (g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire) &&
+                                    g_spouse_shop_server_bridge_target_key.load(std::memory_order_acquire) == spawned_key) {
+                                    seh_apply_server_store_stage_on_actor(syms, sp, spouse_actor, spawned_key, cmd.session_epoch);
+                                } else if (g_suppressed_server_stage_actor_key.load(std::memory_order_acquire) != 0u) {
+                                    seh_restore_server_store_stage_bridge(syms, 0u);
+                                }
                                 auto* aggro_comp = spouse_comps ? *reinterpret_cast<uint8_t* const*>(spouse_comps + 0x90) : nullptr;
                                 if (aggro_comp) {
                                     if (cmd.combat_passive == 2u) {
                                         fb.status = 1;
-                                    } else if (cmd.combat_passive != 0) {
-                                        const auto* aggro_vt = *reinterpret_cast<const uintptr_t* const*>(aggro_comp);
-                                        const uintptr_t fn_clear_vt = aggro_vt ? aggro_vt[0x140 / sizeof(uintptr_t)] : 0;
-                                        if (is_in_range(fn_clear_vt, syms.code_base, syms.code_size)) {
-                                            uint64_t zero_ctx = 0;
-                                            uint8_t reason_byte = 0x22u;
-                                            uint32_t out_dummy = 0;
-                                            using FnAggroClearVt = void(__fastcall*)(void*, uint32_t*, uint32_t, uint64_t*, uint8_t, uint8_t, uint8_t*, uint8_t);
-                                            reinterpret_cast<FnAggroClearVt>(fn_clear_vt)(
-                                                aggro_comp, &out_dummy, 0u, &zero_ctx, 1u, 1u, &reason_byte, 0u);
-                                        }
-                                        reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_a)(aggro_comp, 0x22u);
-                                        reinterpret_cast<FnClearAggroStep>(syms.fn_clear_aggro_b)(aggro_comp, 0x22u);
-                                        fb.status = 1;
                                     } else {
-                                        if (cmd.sync_aggro != 0) {
-                                            reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
-                                                aggro_comp, const_cast<uint8_t*>(sp), 0x0Eu);
+                                        const bool want_suppress_fear = (cmd.suppress_civilian_fear != 0);
+                                        const uint8_t fear_flags = seh_suppress_or_restore_civilian_fear_detect(
+                                            syms, spouse_actor, spawned_key, self_key, want_suppress_fear,
+                                            cmd.calm_detect_reaction_idx, cmd.session_epoch);
+                                        if (want_suppress_fear) {
+                                            fb.extra_flags |= 8u;
                                         }
-                                        fb.status = 1;
+                                        if ((fear_flags & 1u) != 0u) {
+                                            fb.extra_flags |= 4u;
+                                        }
+                                        const bool cleared_active_fear = ((fear_flags & 2u) != 0u);
+                                        const bool stuck_in_draw_stance = ((fear_flags & 4u) != 0u);
+                                        seh_sync_live_witch_combat_on_actor(syms, sp, spouse_actor, spawned_key, cmd);
+
+                                        if (cmd.combat_passive != 0) {
+                                            seh_install_or_restore_spouse_able5_hook(syms, const_cast<uint8_t*>(spouse_actor), false);
+                                            seh_clear_actor_aggro_now(syms, aggro_comp);
+                                            if ((cleared_active_fear || stuck_in_draw_stance) && in_player_party) {
+                                                seh_send_calm_follow_ai_event_throttled(syms, spouse_actor);
+                                            }
+                                            fb.status = 1;
+                                        } else if (cmd.clear_civilian_panic != 0) {
+                                            // Unarmed Witch / civilian FuncNpc spouses flee in Runaway when holding aggro or Fear detection.
+                                            // Clear panic aggro instead of calling fn_copy_aggro, and re-anchor calm Follow if spooked.
+                                            if (spouse_own_cnt > 0 || enemy_cnt > 0) {
+                                                seh_clear_actor_aggro_now(syms, aggro_comp);
+                                            }
+                                            if (spouse_own_cnt > 0) {
+                                                fb.extra_flags |= 2u;
+                                            }
+                                            if ((spouse_own_cnt > 0 || cleared_active_fear || stuck_in_draw_stance || enemy_cnt > 0) && in_player_party) {
+                                                seh_send_calm_follow_ai_event_throttled(syms, spouse_actor);
+                                            }
+                                            fb.status = 1;
+                                        } else {
+                                            if (cmd.sync_aggro != 0) {
+                                                // Probe & unlock ServerActor::vt[+0x188](actor, 5) (0x02D1A010), which gates 160 ServerAI/Aggro checks.
+                                                // Returns 0 when comps[+0x40] != null and (comps[+0x1A0][+0x3DC] != 0 || *(uint32_t*)(actor+0x90) != 0).
+                                                {
+                                                    auto* mut_actor = const_cast<uint8_t*>(spouse_actor);
+                                                    const auto* sp_vt = *reinterpret_cast<const uintptr_t* const*>(mut_actor);
+                                                    using FnAble = uint8_t(__fastcall*)(void*, uint8_t);
+                                                    FnAble fn_able_ptr = nullptr;
+                                                    if (sp_vt && is_in_module(reinterpret_cast<uintptr_t>(sp_vt), syms.module_base, syms.image_size)) {
+                                                        const uintptr_t fn_va = sp_vt[0x188u / 8u];
+                                                        if (is_in_range(fn_va, syms.code_base, syms.code_size)) {
+                                                            fn_able_ptr = reinterpret_cast<FnAble>(fn_va);
+                                                        }
+                                                    }
+                                                    const uint8_t able_before = fn_able_ptr ? fn_able_ptr(mut_actor, 5u) : 0xFFu;
+                                                    auto* sc = *reinterpret_cast<uint8_t**>(mut_actor + 0x68u);
+                                                    const bool has_c40 = (sc && reinterpret_cast<uintptr_t>(sc) >= 0x10000u &&
+                                                                          *reinterpret_cast<void**>(sc + 0x40u) != nullptr);
+                                                    uint8_t* c1a0 = (sc && reinterpret_cast<uintptr_t>(sc) >= 0x10000u)
+                                                        ? *reinterpret_cast<uint8_t**>(sc + 0x1A0u) : nullptr;
+                                                    const uint8_t b3dc = (c1a0 && reinterpret_cast<uintptr_t>(c1a0) >= 0x10000u) ? c1a0[0x3DCu] : 0u;
+                                                    const uint32_t a90 = *reinterpret_cast<const uint32_t*>(mut_actor + 0x90u);
+                                                    if (able_before == 0u) {
+                                                        seh_install_or_restore_spouse_able5_hook(syms, mut_actor, true);
+                                                    }
+                                                    // Re-read vt[+0x188] after installing cloned vtable hook.
+                                                    const auto* sp_vt_after = *reinterpret_cast<const uintptr_t* const*>(mut_actor);
+                                                    const uint8_t able_after = (sp_vt_after && sp_vt_after[0x188u / 8u] != 0)
+                                                        ? reinterpret_cast<FnAble>(sp_vt_after[0x188u / 8u])(mut_actor, 5u) : 0xFFu;
+                                                    const uint64_t fpack =
+                                                        static_cast<uint64_t>(has_c40 ? 1u : 0u) |
+                                                        (static_cast<uint64_t>(b3dc) << 8) |
+                                                        (static_cast<uint64_t>(a90) << 16) |
+                                                        (static_cast<uint64_t>(able_before) << 48) |
+                                                        (static_cast<uint64_t>(able_after) << 56);
+                                                    g_observed_spouse_able5_fields.store(fpack, std::memory_order_release);
+                                                }
+                                                reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
+                                                    aggro_comp, const_cast<uint8_t*>(sp), 0x0Eu);
+                                                // Player actors (Kliff) keep an empty ServerAggroActorComponent; enemies target Kliff
+                                                // in THEIR own aggro lists. Inject our verified live engaged enemy_keys directly into
+                                                // the spouse's ServerAggroActorComponent via fn_add_aggro_list (0x0255F2B0).
+                                                if (enemy_cnt > 0u && syms.fn_add_aggro_list != 0) {
+                                                    struct alignas(4) EngineAggroAddEntry {
+                                                        uint32_t actor_key = 0;
+                                                        uint16_t rel_word = 0;
+                                                        uint16_t unk_lo = 0xFFFFu;
+                                                        uint16_t unk_hi = 0xFFFFu;
+                                                        uint16_t pad_a = 0;
+                                                        uint32_t aggro_val = 100u;
+                                                        uint8_t flag_10 = 0;
+                                                        uint8_t pad_11[3] = {};
+                                                    };
+                                                    static_assert(sizeof(EngineAggroAddEntry) == 0x14u);
+                                                    struct EngineAggroSpan {
+                                                        const EngineAggroAddEntry* data = nullptr;
+                                                        uint32_t count = 0;
+                                                        uint32_t pad = 0;
+                                                    };
+                                                    EngineAggroAddEntry entries[8]{};
+                                                    const uint32_t inject_cnt = std::min<uint32_t>(enemy_cnt, 8u);
+                                                    for (uint32_t ei = 0; ei < inject_cnt; ++ei) {
+                                                        entries[ei].actor_key = enemy_keys[ei];
+                                                        entries[ei].rel_word = 0u;
+                                                        entries[ei].unk_lo = 0xFFFFu;
+                                                        entries[ei].unk_hi = 0xFFFFu;
+                                                        entries[ei].aggro_val = 100u;
+                                                        entries[ei].flag_10 = 0u;
+                                                    }
+                                                    EngineAggroSpan span{entries, inject_cnt, 0u};
+                                                    if (syms.fn_add_aggro_list_impl != 0) {
+                                                        // Pass flag=1, reason=3 (verified in 0x0255FF70 + 0x02555430):
+                                                        // flag=0 sets r14b=6 which rejects normal enemies at 0x0255595B,
+                                                        // whereas flag=1, reason=3 inserts verified live enemies cleanly.
+                                                        using FnAddAggroListImpl = void(__fastcall*)(
+                                                            void* aggro_comp, const EngineAggroSpan* span,
+                                                            uint8_t flag, uint64_t unused_r9, uint8_t reason);
+                                                        reinterpret_cast<FnAddAggroListImpl>(syms.fn_add_aggro_list_impl)(
+                                                            aggro_comp, &span, 1u, 0ull, 3u);
+                                                    } else {
+                                                        using FnAddAggroList = void(__fastcall*)(
+                                                            void* aggro_comp, const EngineAggroSpan* span,
+                                                            uint8_t flag, uint8_t reason);
+                                                        reinterpret_cast<FnAddAggroList>(syms.fn_add_aggro_list)(
+                                                            aggro_comp, &span, 1u, 3u);
+                                                    }
+
+                                                    // Probe the exact 3 engine gates inside addAggroList (0x0255F308, 0x0255F75C, 0x0255F783)
+                                                    // and spouse's own aggro count after injection.
+                                                    uint8_t able5 = 0xFFu;
+                                                    uint8_t s20_1a = 0xFFu;
+                                                    uint8_t s58_34 = 0xFFu;
+                                                    uint32_t sp_after_cnt = 0;
+                                                    uint32_t sp_after_keys[8]{};
+                                                    const auto* sp_vt = *reinterpret_cast<const uintptr_t* const*>(spouse_actor);
+                                                    if (sp_vt &&
+                                                        (is_in_module(reinterpret_cast<uintptr_t>(sp_vt), syms.module_base, syms.image_size) ||
+                                                         g_spouse_actor_hook_obj.load(std::memory_order_acquire) == spouse_actor)) {
+                                                        using FnAble = uint8_t(__fastcall*)(void*, uint8_t);
+                                                        const uintptr_t fn_able = sp_vt[0x188u / 8u];
+                                                        if (fn_able != 0) {
+                                                            able5 = reinterpret_cast<FnAble>(fn_able)(const_cast<uint8_t*>(spouse_actor), 5u);
+                                                        }
+                                                    }
+                                                    const auto* sp_comps = *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68u);
+                                                    if (sp_comps && reinterpret_cast<uintptr_t>(sp_comps) >= 0x10000u) {
+                                                        const auto* c20 = *reinterpret_cast<const uint8_t* const*>(sp_comps + 0x20u);
+                                                        if (c20 && reinterpret_cast<uintptr_t>(c20) >= 0x10000u) {
+                                                            const auto* p420 = *reinterpret_cast<const uint8_t* const*>(c20 + 0x420u);
+                                                            if (p420 && reinterpret_cast<uintptr_t>(p420) >= 0x10000u) s20_1a = p420[0x1Au];
+                                                        }
+                                                        const auto* c58 = *reinterpret_cast<const uint8_t* const*>(sp_comps + 0x58u);
+                                                        if (c58 && reinterpret_cast<uintptr_t>(c58) >= 0x10000u) {
+                                                            const auto* p48 = *reinterpret_cast<const uint8_t* const*>(c58 + 0x48u);
+                                                            if (p48 && reinterpret_cast<uintptr_t>(p48) >= 0x10000u) s58_34 = p48[0x34u];
+                                                        }
+                                                    }
+                                                    seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, sp_after_keys, 8u, sp_after_cnt);
+                                                    const uint64_t gpack =
+                                                        static_cast<uint64_t>(able5) |
+                                                        (static_cast<uint64_t>(s20_1a) << 8) |
+                                                        (static_cast<uint64_t>(s58_34) << 16) |
+                                                        (static_cast<uint64_t>(std::min<uint32_t>(spouse_own_cnt, 255u)) << 24) |
+                                                        (static_cast<uint64_t>(std::min<uint32_t>(sp_after_cnt, 255u)) << 32) |
+                                                        (static_cast<uint64_t>(inject_cnt) << 40);
+                                                    g_observed_spouse_aggro_gate_diag.store(gpack, std::memory_order_relaxed);
+                                                }
+                                            }
+                                            if (cleared_active_fear && in_player_party) {
+                                                seh_send_calm_follow_ai_event_throttled(syms, spouse_actor);
+                                            }
+                                            fb.status = 1;
+                                        }
                                     }
                                 }
                             }
                         }
+                        g_observed_primary_enemy_key.store((enemy_cnt > 0u) ? enemy_keys[0] : 0u, std::memory_order_relaxed);
+                        fb.reserved = cmd.nearby_actor_count;
                         fb.detail = static_cast<uint32_t>(enemy_cnt);
                     }
                 }
@@ -2520,12 +9877,50 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
     push_server_feedback(fb);
 }
 
-void collect_aggro_targets_locked(const uint8_t* aggro_comp, uint32_t self_actor_key, uint32_t spouse_actor_key,
-    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept {
+// Engine SmallVector<AggroEntry(0x14), 32> wrapper for ServerAggroActorComponent::collectAggroList (0x02562670 -> 0x0C8F32E0),
+// matching the exact ABI (+0x10 inline buffer check @ 0x00BE18AA) and PA TLS-tagged free sequence verified in fn_copy_aggro (0x02560AF0..0x02560DD8).
+struct EngineAggroSmallVec {
+    uint8_t* data = nullptr;
+    uint32_t count = 0;
+    uint32_t capacity = 32;
+    alignas(16) uint8_t inline_buf[32 * 0x14] = {};
+};
+static_assert(offsetof(EngineAggroSmallVec, inline_buf) == 0x10, "EngineAggroSmallVec::inline_buf must be at +0x10");
+
+void seh_free_engine_aggro_small_vec(const ResolvedSpouseSymbols& syms, EngineAggroSmallVec& vec) noexcept {
+    if (!vec.data || vec.data == vec.inline_buf) {
+        return;
+    }
+    if (!syms.fn_pa_pre_free || !syms.fn_pa_free_a || !syms.fn_pa_free_b) {
+        return;
+    }
+    __try {
+        using FnPaPreFree = void(__fastcall*)();
+        using FnPaFree = void(__fastcall*)(void*);
+        reinterpret_cast<FnPaPreFree>(syms.fn_pa_pre_free)();
+        const auto* tls_arr = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58));
+        const uint8_t* tls0 = tls_arr ? tls_arr[0] : nullptr;
+        if (tls0 && tls0[0x20Eu] != 0u) {
+            reinterpret_cast<FnPaFree>(syms.fn_pa_free_a)(vec.data);
+        } else {
+            reinterpret_cast<FnPaFree>(syms.fn_pa_free_b)(vec.data);
+        }
+        vec.data = vec.inline_buf;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void collect_aggro_targets_locked(const ResolvedSpouseSymbols& syms, const uint8_t* aggro_comp,
+    uint32_t self_actor_key, uint32_t spouse_actor_key,
+    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt,
+    bool* out_has_any = nullptr) noexcept {
     if (!aggro_comp || !out_keys || io_cnt >= max_keys) {
         return;
     }
     auto push_enemy = [&](uint32_t ek) noexcept {
+        if (ek != 0 && out_has_any) {
+            *out_has_any = true;
+        }
         if (ek == 0 || ek == self_actor_key || ek == spouse_actor_key || io_cnt >= max_keys) {
             return;
         }
@@ -2535,19 +9930,43 @@ void collect_aggro_targets_locked(const uint8_t* aggro_comp, uint32_t self_actor
         out_keys[io_cnt++] = ek;
     };
 
-    // Primary aggro arrays (+0x120 and +0x130, stride 0x14, key at +0x00, verified at 0x0C8F32E0).
-    for (size_t vec_off = 0x120; vec_off <= 0x130; vec_off += 0x10) {
-        const auto* entries = *reinterpret_cast<const uint8_t* const*>(aggro_comp + vec_off);
-        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + vec_off + 0x08);
-        if (entries && reinterpret_cast<uintptr_t>(entries) >= 0x10000u && cnt > 0 && cnt <= 256u) {
-            const uint32_t take = std::min<uint32_t>(cnt, max_keys);
-            for (uint32_t i = 0; i < take && io_cnt < max_keys; ++i) {
-                push_enemy(*reinterpret_cast<const uint32_t*>(entries + static_cast<size_t>(i) * 0x14u));
+    // 1. Engine-native collectAggroList (0x02562670) called by fn_copy_aggro @ 0x02560B3E under actor read lock.
+    const bool can_use_native_collect =
+        syms.fn_collect_aggro_list != 0 &&
+        syms.fn_pa_pre_free != 0 &&
+        syms.fn_pa_free_a != 0 &&
+        syms.fn_pa_free_b != 0;
+    if (can_use_native_collect) {
+        EngineAggroSmallVec vec{};
+        vec.data = vec.inline_buf;
+        vec.count = 0;
+        vec.capacity = 32;
+        __try {
+            using FnCollectAggroList = void(__fastcall*)(const void* aggro_comp, EngineAggroSmallVec* out_vec);
+            reinterpret_cast<FnCollectAggroList>(syms.fn_collect_aggro_list)(aggro_comp, &vec);
+            if (vec.data && vec.count > 0 && vec.count <= 256u) {
+                for (uint32_t i = 0; i < vec.count && io_cnt < max_keys; ++i) {
+                    push_enemy(*reinterpret_cast<const uint32_t*>(vec.data + static_cast<size_t>(i) * 0x14u));
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        seh_free_engine_aggro_small_vec(syms, vec);
+    } else {
+        // Fallback direct vector read (+0x120 and +0x130, stride 0x14).
+        for (size_t vec_off = 0x120; vec_off <= 0x130; vec_off += 0x10) {
+            const auto* entries = *reinterpret_cast<const uint8_t* const*>(aggro_comp + vec_off);
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + vec_off + 0x08);
+            if (entries && reinterpret_cast<uintptr_t>(entries) >= 0x10000u && cnt > 0 && cnt <= 256u) {
+                const uint32_t take = std::min<uint32_t>(cnt, max_keys);
+                for (uint32_t i = 0; i < take && io_cnt < max_keys; ++i) {
+                    push_enemy(*reinterpret_cast<const uint32_t*>(entries + static_cast<size_t>(i) * 0x14u));
+                }
             }
         }
     }
 
-    // Secondary aggro array (+0x140/+0x148, stride 4).
+    // 2. Secondary aggro array (+0x140/+0x148, stride 4, also used as fallback by fn_copy_aggro @ 0x02560B48).
     const auto* keys_ptr = *reinterpret_cast<const uint32_t* const*>(aggro_comp + 0x140);
     const uint32_t raw_cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + 0x148);
     if (keys_ptr && reinterpret_cast<uintptr_t>(keys_ptr) >= 0x10000u && raw_cnt > 0 && raw_cnt <= 256u) {
@@ -2576,7 +9995,7 @@ bool seh_snapshot_actor_aggro_keys(const ResolvedSpouseSymbols& syms, const uint
                 is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
                 reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_obj, actor_lock);
                 if (lock_obj) {
-                    collect_aggro_targets_locked(aggro_comp, self_actor_key, spouse_actor_key, out_keys, max_keys, io_cnt);
+                    collect_aggro_targets_locked(syms, aggro_comp, self_actor_key, spouse_actor_key, out_keys, max_keys, io_cnt);
                     ok = true;
                 }
             }
@@ -2590,13 +10009,562 @@ bool seh_snapshot_actor_aggro_keys(const ResolvedSpouseSymbols& syms, const uint
     return ok;
 }
 
-// v1.7.0+: Casts the married Witch spouse's elemental combat spell onto engaged hostile enemies
-// (read from both player and spouse ServerAggroActorComponent +0x120/+0x130/+0x140 under read lock)
-// and optionally applies her elemental combat blessing to the player, using zero heap allocations on 0x080E.
+bool aggro_comp_contains_target_locked(const ResolvedSpouseSymbols& syms, const uint8_t* aggro_comp,
+    uint32_t target_a, uint32_t target_b, bool* out_has_any = nullptr) noexcept {
+    if (!aggro_comp) {
+        return false;
+    }
+    const bool can_use_native_collect =
+        syms.fn_collect_aggro_list != 0 &&
+        syms.fn_pa_pre_free != 0 &&
+        syms.fn_pa_free_a != 0 &&
+        syms.fn_pa_free_b != 0;
+    bool native_faulted = false;
+    if (can_use_native_collect) {
+        EngineAggroSmallVec vec{};
+        vec.data = vec.inline_buf;
+        vec.count = 0;
+        vec.capacity = 32;
+        bool matched = false;
+        __try {
+            using FnCollectAggroList = void(__fastcall*)(const void* aggro_comp, EngineAggroSmallVec* out_vec);
+            reinterpret_cast<FnCollectAggroList>(syms.fn_collect_aggro_list)(aggro_comp, &vec);
+            if (vec.data && vec.count > 0 && vec.count <= 256u) {
+                if (out_has_any) *out_has_any = true;
+                for (uint32_t i = 0; i < vec.count; ++i) {
+                    const uint32_t k = *reinterpret_cast<const uint32_t*>(vec.data + static_cast<size_t>(i) * 0x14u);
+                    if (k != 0 && (k == target_a || (target_b != 0 && k == target_b))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            matched = false;
+            native_faulted = true;
+        }
+        seh_free_engine_aggro_small_vec(syms, vec);
+        if (matched) return true;
+    }
+    if (!can_use_native_collect || native_faulted) {
+        __try {
+            for (size_t vec_off = 0x120; vec_off <= 0x130; vec_off += 0x10) {
+                const auto* entries = *reinterpret_cast<const uint8_t* const*>(aggro_comp + vec_off);
+                const uint32_t cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + vec_off + 0x08);
+                if (entries && reinterpret_cast<uintptr_t>(entries) >= 0x10000u && cnt > 0 && cnt <= 256u) {
+                    if (out_has_any) *out_has_any = true;
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        const uint32_t k = *reinterpret_cast<const uint32_t*>(entries + static_cast<size_t>(i) * 0x14u);
+                        if (k != 0 && (k == target_a || (target_b != 0 && k == target_b))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    __try {
+        const auto* keys_ptr = *reinterpret_cast<const uint32_t* const*>(aggro_comp + 0x140);
+        const uint32_t raw_cnt = *reinterpret_cast<const uint32_t*>(aggro_comp + 0x148);
+        if (keys_ptr && reinterpret_cast<uintptr_t>(keys_ptr) >= 0x10000u && raw_cnt > 0 && raw_cnt <= 256u) {
+            if (out_has_any) *out_has_any = true;
+            for (uint32_t i = 0; i < raw_cnt; ++i) {
+                const uint32_t k = keys_ptr[i];
+                if (k != 0 && (k == target_a || (target_b != 0 && k == target_b))) {
+                    return true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+bool seh_actor_aggro_contains_any(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint32_t target_a, uint32_t target_b,
+    bool* out_has_any_aggro = nullptr, bool* out_has_any_det = nullptr, uint8_t* out_det_react = nullptr) noexcept {
+    if (!actor || !syms.fn_actor_read_lock) {
+        return false;
+    }
+    void* lock_obj = nullptr;
+    bool hit = false;
+    __try {
+        void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+        const auto* aggro_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x90) : nullptr;
+        const auto* target78_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x78) : nullptr;
+        const auto* detect_target_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x170) : nullptr;
+        if (actor_lock && (aggro_comp || target78_comp || detect_target_comp)) {
+            const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+            if (lock_vt &&
+                is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_obj, actor_lock);
+                if (lock_obj) {
+                    if (aggro_comp) {
+                        if (aggro_comp_contains_target_locked(syms, aggro_comp, target_a, target_b, out_has_any_aggro)) {
+                            hit = true;
+                        }
+                    }
+                    if (!hit && target78_comp && reinterpret_cast<uintptr_t>(target78_comp) >= 0x10000u) {
+                        const uint32_t tgt78 = *reinterpret_cast<const uint32_t*>(target78_comp + 0x18);
+                        if (tgt78 != 0) {
+                            if (out_has_any_aggro) *out_has_any_aggro = true;
+                            if (tgt78 == target_a || (target_b != 0 && tgt78 == target_b)) {
+                                hit = true;
+                            }
+                        }
+                    }
+                    if (!hit && detect_target_comp) {
+                        const uint32_t focus_key = *reinterpret_cast<const uint32_t*>(detect_target_comp + 0x18);
+                        const uint8_t cur_react = *reinterpret_cast<const uint8_t*>(detect_target_comp + 0x6B);
+                        if (focus_key != 0) {
+                            if (out_has_any_det) *out_has_any_det = true;
+                            if (out_det_react) *out_det_react = cur_react;
+                            if ((focus_key == target_a || (target_b != 0 && focus_key == target_b)) &&
+                                is_hostile_combat_detect_reaction(cur_react)) {
+                                hit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hit = false;
+    }
+    if (lock_obj) {
+        seh_release_actor_read_lock(lock_obj);
+    }
+    return hit;
+}
+
+bool seh_read_actor_hp_ratio(const ResolvedSpouseSymbols& syms, const void* actor_ptr, float& out_ratio) noexcept;
+bool seh_resolve_actor_part_mgr(const void* client_actor, void*& out_part_mgr) noexcept;
+bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor, EngineWorldPosition& out_pos) noexcept;
+
+void seh_append_nearby_hostiles_targeting_pair(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
+    const uint32_t* candidate_keys, uint8_t candidate_count,
+    uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt,
+    bool record_diag) noexcept {
+    if (!candidate_keys || candidate_count == 0 || !out_keys || io_cnt >= max_keys ||
+        !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        if (record_diag && (!candidate_keys || candidate_count == 0)) {
+            g_observed_combat_probe_diag.store(0ull, std::memory_order_relaxed);
+        }
+        return;
+    }
+    float player_hp_ratio = 1.0f;
+    if (sp_ptr) {
+        seh_read_actor_hp_ratio(syms, sp_ptr, player_hp_ratio);
+    }
+    EngineWorldPosition self_pos{};
+    const bool has_self_pos = (sp_ptr != nullptr) && seh_read_actor_world_pos_locked(syms, sp_ptr, self_pos);
+    constexpr float kSectorSizeMeters = 1000.0f;
+
+    uint8_t d_found = 0;
+    uint8_t d_alive_valid = 0;
+    uint8_t d_any_aggro = 0;
+    uint8_t d_any_det = 0;
+    uint8_t d_sample_type = 0xFFu;
+    uint8_t d_sample_det_react = 0xFFu;
+    uint8_t d_sample_dead293 = 0xFFu;
+    const size_t limit = std::min<size_t>(candidate_count, kMaxNearbyCombatProbeKeys);
+    for (size_t i = 0; i < limit && io_cnt < max_keys; ++i) {
+        const uint32_t ck = candidate_keys[i];
+        if (ck == 0 || ck == self_actor_key || ck == spouse_actor_key) {
+            continue;
+        }
+        bool dup = false;
+        for (uint32_t j = 0; j < io_cnt; ++j) {
+            if (out_keys[j] == ck) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        alignas(16) uint8_t cand_ref[0x28] = {};
+        bool cand_acq = false;
+        bool hostile_hit = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, cand_ref, ck);
+                cand_acq = true;
+                if (cand_ref[0x10] != 0) {
+                    if (d_found < 255u) ++d_found;
+                    const auto* cand_actor = *reinterpret_cast<const uint8_t* const*>(cand_ref + 0x08);
+                    const auto* cinfo = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x88) : nullptr;
+                    const auto* ccomps = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x68) : nullptr;
+                    const auto* cstatus = ccomps ? *reinterpret_cast<const uint8_t* const*>(ccomps + 0x20) : nullptr;
+                    if (cinfo && d_sample_type == 0xFFu) d_sample_type = cinfo[1];
+                    if (cstatus && d_sample_dead293 == 0xFFu) d_sample_dead293 = cstatus[0x293];
+                    if (cand_actor && cand_actor != sp_ptr && cinfo &&
+                        is_valid_hostile_combat_actor_type(cinfo[1]) &&
+                        cstatus && cstatus[0x293] == 0) {
+                        if (d_alive_valid < 255u) ++d_alive_valid;
+                        bool has_ag = false;
+                        bool has_dt = false;
+                        uint8_t dt_r = 0xFFu;
+                        hostile_hit = seh_actor_aggro_contains_any(
+                            syms, cand_actor, self_actor_key, spouse_actor_key,
+                            &has_ag, &has_dt, &dt_r);
+                        if (!hostile_hit && cinfo[0x20] == 0 && has_self_pos) {
+                            EngineWorldPosition cpos{};
+                            if (seh_read_actor_world_pos_locked(syms, cand_actor, cpos)) {
+                                const int32_t dsx = static_cast<int32_t>(cpos.sector_x) - static_cast<int32_t>(self_pos.sector_x);
+                                const int32_t dsz = static_cast<int32_t>(cpos.sector_z) - static_cast<int32_t>(self_pos.sector_z);
+                                if (dsx >= -1 && dsx <= 1 && dsz >= -1 && dsz <= 1) {
+                                    const float dx = (cpos.x - self_pos.x) + static_cast<float>(dsx) * kSectorSizeMeters;
+                                    const float dy = cpos.y - self_pos.y;
+                                    const float dz = (cpos.z - self_pos.z) + static_cast<float>(dsz) * kSectorSizeMeters;
+                                    const float dsq = dx * dx + dy * dy + dz * dz;
+                                    if (dsq >= 0.0f && dsq <= 28.0f * 28.0f) {
+                                        float chp = 1.0f;
+                                        if (seh_read_actor_hp_ratio(syms, cand_actor, chp) && chp >= 0.0f && chp < 0.995f) {
+                                            hostile_hit = true;
+                                            has_ag = true;
+                                        } else if (cinfo[1] == 3u && dsq <= 18.0f * 18.0f &&
+                                            ((player_hp_ratio >= 0.0f && player_hp_ratio < 0.98f) || io_cnt > 0u)) {
+                                            hostile_hit = true;
+                                            has_ag = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (has_ag && d_any_aggro < 255u) {
+                            ++d_any_aggro;
+                            d_sample_type = cinfo[1];
+                        }
+                        if (has_dt && d_any_det < 255u) {
+                            ++d_any_det;
+                            if (d_sample_det_react == 0xFFu) d_sample_det_react = dt_r;
+                            d_sample_type = cinfo[1];
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            hostile_hit = false;
+        }
+        if (cand_acq) {
+            seh_release_actor_ref(syms, cand_ref);
+        }
+        if (hostile_hit && io_cnt < max_keys) {
+            out_keys[io_cnt++] = ck;
+        }
+    }
+    if (record_diag) {
+        const uint64_t packed =
+            static_cast<uint64_t>(d_found) |
+            (static_cast<uint64_t>(d_alive_valid) << 8) |
+            (static_cast<uint64_t>(d_any_aggro) << 16) |
+            (static_cast<uint64_t>(d_any_det) << 24) |
+            (static_cast<uint64_t>(d_sample_type) << 32) |
+            (static_cast<uint64_t>(d_sample_det_react) << 40) |
+            (static_cast<uint64_t>(d_sample_dead293) << 48);
+        g_observed_combat_probe_diag.store(packed, std::memory_order_relaxed);
+    }
+}
+
+void seh_append_recent_hostile_attackers_verified(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
+    uint64_t now_ms, uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept {
+    if (!out_keys || io_cnt >= max_keys || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    uint32_t recent[kMaxRecentHostileAttackers] = {};
+    const uint32_t rcnt = snapshot_fresh_hostile_attackers(
+        now_ms, self_actor_key, spouse_actor_key, recent, static_cast<uint32_t>(kMaxRecentHostileAttackers));
+    for (uint32_t i = 0; i < rcnt && io_cnt < max_keys; ++i) {
+        const uint32_t ck = recent[i];
+        if (ck == 0 || ck == self_actor_key || ck == spouse_actor_key) {
+            continue;
+        }
+        bool dup = false;
+        for (uint32_t j = 0; j < io_cnt; ++j) {
+            if (out_keys[j] == ck) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        alignas(16) uint8_t cand_ref[0x28] = {};
+        bool cand_acq = false;
+        bool valid_alive_hostile = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, cand_ref, ck);
+                cand_acq = true;
+                if (cand_ref[0x10] != 0) {
+                    const auto* cand_actor = *reinterpret_cast<const uint8_t* const*>(cand_ref + 0x08);
+                    const auto* cinfo = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x88) : nullptr;
+                    const auto* ccomps = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x68) : nullptr;
+                    const auto* cstatus = ccomps ? *reinterpret_cast<const uint8_t* const*>(ccomps + 0x20) : nullptr;
+                    if (cand_actor && cand_actor != sp_ptr && cinfo &&
+                        is_valid_hostile_combat_actor_type(cinfo[1]) &&
+                        cstatus && cstatus[0x293] == 0 &&
+                        seh_actor_aggro_contains_any(syms, cand_actor, self_actor_key, spouse_actor_key)) {
+                        valid_alive_hostile = true;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            valid_alive_hostile = false;
+        }
+        if (cand_acq) {
+            seh_release_actor_ref(syms, cand_ref);
+        }
+        if (valid_alive_hostile) {
+            if (io_cnt < max_keys) {
+                out_keys[io_cnt++] = ck;
+            }
+        } else {
+            // Immediately evict dead, despawned, or friendly/non-hostile actors (such as town guards or allied companions).
+            evict_recent_hostile_attacker(ck);
+        }
+    }
+}
+
+static uint8_t seh_read_buff_comp_count_safe(const void* buff_comp) noexcept {
+    if (!buff_comp || reinterpret_cast<uintptr_t>(buff_comp) < 0x10000u) {
+        return 0u;
+    }
+    __try {
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(buff_comp) + 0x60u);
+        return static_cast<uint8_t>(std::min<uint32_t>(cnt, 255u));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+static bool seh_invoke_b30_offense_buff(
+    const ResolvedSpouseSymbols& syms,
+    void* enemy_buff_comp,
+    void* caster_actor,
+    uint16_t skill_idx,
+    uint32_t skill_key,
+    uint32_t default_tag,
+    uint32_t& out_err) noexcept {
+    out_err = 0xFFFFFFFFu;
+    if (!enemy_buff_comp || !caster_actor || syms.fn_add_passive_skill_buff == 0 ||
+        skill_idx == kInvalidIndex16 || skill_key == 0u) {
+        return false;
+    }
+    __try {
+        using FnAddPassiveSkillBuff = uint32_t*(__fastcall*)(
+            void*, uint32_t*, const uint16_t*, int32_t, void*, const uint8_t*,
+            uint8_t, uint32_t, uint64_t, uint64_t, uint8_t, uint64_t);
+        alignas(16) uint8_t ctx16[16]{};
+        *reinterpret_cast<uint32_t*>(ctx16 + 0x00u) = skill_key;
+        ctx16[0x08u] = 0x24u;
+        uint32_t err = 0u;
+        const uint16_t sidx = skill_idx;
+        reinterpret_cast<FnAddPassiveSkillBuff>(syms.fn_add_passive_skill_buff)(
+            enemy_buff_comp, &err, &sidx, 1,
+            caster_actor, ctx16, 0u, default_tag, 0ull, 0ull, 0u, 0ull);
+        out_err = err;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_err = 0xDEADBEEFu;
+        return false;
+    }
+}
+
+static bool seh_invoke_apply_self_offense(
+    const ResolvedSpouseSymbols& syms,
+    void* enemy_buff_comp,
+    uint16_t skill_idx,
+    uint32_t& out_err) noexcept {
+    out_err = 0xFFFFFFFFu;
+    if (!enemy_buff_comp || syms.fn_apply_self_skill == 0 || skill_idx == kInvalidIndex16) {
+        return false;
+    }
+    __try {
+        uint32_t err = 0u;
+        const uint16_t sidx = skill_idx;
+        reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
+            enemy_buff_comp, &err, &sidx, 1u, 1u, 1u);
+        out_err = err;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_err = 0xDEADBEEFu;
+        return false;
+    }
+}
+
+static uint16_t pack_hp_permille(float ratio) noexcept {
+    if (!(ratio >= 0.0f) || ratio > 1.001f) {
+        return 0xFFFFu;
+    }
+    const float clamped = (ratio < 0.0f) ? 0.0f : ((ratio > 1.0f) ? 1.0f : ratio);
+    return static_cast<uint16_t>(clamped * 1000.0f + 0.5f);
+}
+
+static bool seh_cast_witch_offense_on_enemy(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* enemy_actor,
+    void* enemy_buff_comp,
+    const uint8_t* spouse_actor,
+    const uint8_t* player_actor,
+    uint16_t skill_idx,
+    uint32_t skill_key,
+    uint16_t damage_skill_idx,
+    uint32_t damage_skill_key,
+    uint8_t exec_flags,
+    uint8_t bonus_pulses,
+    uint32_t default_tag,
+    uint32_t& out_err,
+    uint64_t& out_diag) noexcept {
+    out_err = 0xFFFFFFFFu;
+    out_diag = 0ull;
+    if (!enemy_actor || !enemy_buff_comp || skill_idx == kInvalidIndex16) {
+        return false;
+    }
+
+    float hp_before = -1.0f;
+    seh_read_actor_hp_ratio(syms, enemy_actor, hp_before);
+    const uint8_t buf_before = seh_read_buff_comp_count_safe(enemy_buff_comp);
+
+    const bool has_b30 = (exec_flags & 1u) != 0u;
+    const bool can_b30 = (syms.fn_add_passive_skill_buff != 0 && skill_key != 0u);
+    const bool prefer_b30 = has_b30 && can_b30;
+
+    uint32_t err = 0xFFFFFFFFu;
+    uint8_t method = 0u; // 1=applySelf, 2=b30Spouse, 3=b30Player
+    bool attempted = false;
+    float hp_after = hp_before;
+    uint8_t buf_after = buf_before;
+
+    auto refresh_after = [&]() noexcept {
+        float h = -1.0f;
+        if (seh_read_actor_hp_ratio(syms, enemy_actor, h)) {
+            hp_after = h;
+        }
+        buf_after = seh_read_buff_comp_count_safe(enemy_buff_comp);
+    };
+    auto had_observable_effect = [&]() noexcept -> bool {
+        if (hp_before >= 0.0f && hp_after >= 0.0f && (hp_before - hp_after) >= 0.0005f) {
+            return true;
+        }
+        if (buf_after > buf_before) {
+            return true;
+        }
+        return false;
+    };
+
+    if (prefer_b30) {
+        // Prefer player_actor as b30 damage source so enemies keep aggro on Kliff instead of turning on
+        // the Witch's civilian store-NPC actor and triggering Fear/Runaway cowering.
+        void* primary_caster = player_actor
+            ? const_cast<uint8_t*>(player_actor)
+            : const_cast<uint8_t*>(spouse_actor);
+        if (primary_caster) {
+            attempted = true;
+            method = player_actor ? 3u : 2u;
+            seh_invoke_b30_offense_buff(syms, enemy_buff_comp, primary_caster, skill_idx, skill_key, default_tag, err);
+            refresh_after();
+        }
+        if ((err != 0u || !had_observable_effect()) && player_actor && spouse_actor && spouse_actor != player_actor) {
+            uint32_t sp_err = 0xFFFFFFFFu;
+            attempted = true;
+            seh_invoke_b30_offense_buff(
+                syms, enemy_buff_comp, const_cast<uint8_t*>(spouse_actor), skill_idx, skill_key, default_tag, sp_err);
+            refresh_after();
+            if (sp_err == 0u || err != 0u) {
+                err = sp_err;
+                method = 2u;
+            }
+        }
+        if ((err != 0u || !had_observable_effect()) && syms.fn_apply_self_skill != 0) {
+            uint32_t self_err = 0xFFFFFFFFu;
+            attempted = true;
+            seh_invoke_apply_self_offense(syms, enemy_buff_comp, skill_idx, self_err);
+            refresh_after();
+            if (self_err == 0u && (err != 0u || had_observable_effect())) {
+                err = self_err;
+                method = 1u;
+            }
+        }
+    } else {
+        if (syms.fn_apply_self_skill != 0) {
+            attempted = true;
+            method = 1u;
+            seh_invoke_apply_self_offense(syms, enemy_buff_comp, skill_idx, err);
+            refresh_after();
+        }
+        if ((err != 0u || !had_observable_effect()) && can_b30) {
+            void* caster = player_actor
+                ? const_cast<uint8_t*>(player_actor)
+                : const_cast<uint8_t*>(spouse_actor);
+            if (caster) {
+                uint32_t b30_err = 0xFFFFFFFFu;
+                attempted = true;
+                seh_invoke_b30_offense_buff(syms, enemy_buff_comp, caster, skill_idx, skill_key, default_tag, b30_err);
+                refresh_after();
+                if (b30_err == 0u && (err != 0u || had_observable_effect())) {
+                    err = b30_err;
+                    method = player_actor ? 3u : 2u;
+                }
+            }
+        }
+    }
+
+    // Follow up visible elemental CC/electrocution (Skill_JiJeongTa_*) with paired Lv9 Damage_* bursts so each cast chunks meaningful HP.
+    if (err == 0u && damage_skill_idx != kInvalidIndex16 && damage_skill_key != 0u &&
+        damage_skill_idx != skill_idx && syms.fn_add_passive_skill_buff != 0) {
+        void* dmg_caster = player_actor
+            ? const_cast<uint8_t*>(player_actor)
+            : const_cast<uint8_t*>(spouse_actor);
+        if (dmg_caster) {
+            const int total_bursts = 3 + static_cast<int>(std::min<uint8_t>(bonus_pulses, 3u));
+            for (int burst = 0; burst < total_bursts; ++burst) {
+                uint32_t dmg_err = 0u;
+                seh_invoke_b30_offense_buff(
+                    syms, enemy_buff_comp, dmg_caster, damage_skill_idx, damage_skill_key, default_tag, dmg_err);
+                if (dmg_err != 0u) {
+                    break;
+                }
+            }
+            refresh_after();
+        }
+    }
+
+    out_err = err;
+    out_diag =
+        static_cast<uint64_t>(pack_hp_permille(hp_before)) |
+        (static_cast<uint64_t>(pack_hp_permille(hp_after)) << 16) |
+        (static_cast<uint64_t>(buf_before) << 32) |
+        (static_cast<uint64_t>(buf_after) << 40) |
+        (static_cast<uint64_t>(method) << 48) |
+        (static_cast<uint64_t>(exec_flags) << 56);
+    return attempted;
+}
+
+// v1.7.0+ / v2.0.1: Executes the married Witch spouse's Companion-Mind-selected spell on the server shard:
+//   - SingleTarget (1): strikes 1 closest engaged enemy via addPassiveSkillBuff (b30) / applySelfSkill on enemy->comps[+0xF0].
+//   - AoE (2): strikes up to 4 engaged enemies via addPassiveSkillBuff (b30) / applySelfSkill on each enemy->comps[+0xF0].
+//   - Heal (3): heals Kliff via player_skill_comp (and optionally spouse via spouse_skill_comp).
+//   - Buff (4): applies the Witch's combat buff onto Kliff via player_skill_comp.
+// Zero heap allocations on 0x080E; every acquired ServerActorRef is released even on SEH faults.
 void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
+    if (cmd.session_epoch != 0 && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto spell_kind = static_cast<WitchSpellKind>(cmd.witch_spell_kind);
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::WitchMagic);
+    fb.extra_flags = cmd.witch_spell_kind;
     fb.primary_key = cmd.witch_offense_skill_idx;
     fb.new_count = cmd.witch_school;
     fb.status = 3; // not in combat / no target
@@ -2609,9 +10577,12 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
     const uint8_t* sp_ptr = nullptr;
 
     __try {
-        if (!server_self_player || !syms.fn_apply_self_skill || !syms.g_server_actor_mgr ||
+        if (!server_self_player ||
+            (!syms.fn_apply_self_skill && !syms.fn_add_passive_skill_buff) ||
+            !syms.g_server_actor_mgr ||
             !syms.fn_find_actor_by_key || !syms.fn_actor_read_lock ||
-            cmd.witch_offense_skill_idx == kInvalidIndex16) {
+            cmd.witch_offense_skill_idx == kInvalidIndex16 ||
+            spell_kind == WitchSpellKind::None) {
             return;
         }
         const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
@@ -2632,99 +10603,266 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
         bool married = false;
         uint32_t npc_id = 0;
         if (!seh_query_active_spouse_locked(syms, sp, misc_comp, self_char_idx, married, npc_id, spouse_spawned_key) ||
-            !married || spouse_spawned_key == 0) {
+            !married) {
             fb.status = 2;
             return;
         }
-        seh_snapshot_actor_aggro_keys(syms, sp, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+        if (spouse_spawned_key == 0u) {
+            spouse_spawned_key = g_active_witch_combat_ally_key.load(std::memory_order_acquire);
+        }
+        if (spouse_spawned_key == 0u) {
+            fb.status = 2;
+            return;
+        }
+        if (spell_kind == WitchSpellKind::SingleTarget || spell_kind == WitchSpellKind::AoE) {
+            seh_snapshot_actor_aggro_keys(syms, sp, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         fb.status = 4;
     }
 
-    if (fb.status != 2 && fb.status != 4 && enemy_cnt < 16u && spouse_spawned_key != 0) {
-        alignas(16) uint8_t spouse_ref[0x28] = {};
-        bool spouse_ref_acq = false;
-        __try {
-            void** sam_slot = *syms.g_server_actor_mgr;
-            if (sam_slot && *sam_slot) {
-                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spouse_spawned_key);
-                spouse_ref_acq = true;
-                if (spouse_ref[0x10] != 0) {
-                    const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
-                    seh_snapshot_actor_aggro_keys(
-                        syms, sp_actor, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
-        if (spouse_ref_acq) {
-            seh_release_actor_ref(syms, spouse_ref);
-        }
-    }
-
-    if (enemy_cnt == 0 || fb.status == 2 || fb.status == 4) {
+    if (fb.status == 2 || fb.status == 4) {
         if (fb.status == 4) {
             push_server_feedback(fb);
         }
         return;
     }
 
-    bool cast_ok = false;
+    // Support spells (Heal / Buff) target Kliff (and optionally the spouse on Heal) directly without requiring aggro.
+    if (spell_kind == WitchSpellKind::Heal || spell_kind == WitchSpellKind::Buff) {
+        uint32_t hits_ok = 0;
+        bool attempted = false;
+        if (player_skill_comp && syms.fn_apply_self_skill != 0) {
+            __try {
+                uint32_t err = 0;
+                const uint16_t sidx = cmd.witch_offense_skill_idx;
+                reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
+                    player_skill_comp, &err, &sidx, 1u, 1u, 1u);
+                attempted = true;
+                fb.actor_key = self_actor_key;
+                if (err == 0) {
+                    ++hits_ok;
+                    fb.status = 1u;
+                    fb.detail = hits_ok;
+                } else {
+                    fb.status = 4u;
+                    fb.detail = err;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                attempted = true;
+                fb.status = 4u;
+            }
+        }
+        if (spell_kind == WitchSpellKind::Heal && cmd.witch_heal_spouse != 0 &&
+            spouse_spawned_key != 0 && syms.fn_apply_self_skill != 0) {
+            alignas(16) uint8_t sp_ref[0x28] = {};
+            bool sp_acq = false;
+            __try {
+                void** sam_slot = *syms.g_server_actor_mgr;
+                if (sam_slot && *sam_slot) {
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, sp_ref, spouse_spawned_key);
+                    sp_acq = true;
+                    if (sp_ref[0x10] != 0) {
+                        const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(sp_ref + 0x08);
+                        const auto* scomps = sp_actor ? *reinterpret_cast<const uint8_t* const*>(sp_actor + 0x68) : nullptr;
+                        const auto* sstatus = scomps ? *reinterpret_cast<const uint8_t* const*>(scomps + 0x20) : nullptr;
+                        void* sp_skill_comp = scomps ? *reinterpret_cast<void* const*>(scomps + 0xF0) : nullptr;
+                        if (sp_skill_comp && sstatus && sstatus[0x293] == 0) {
+                            uint32_t serr = 0;
+                            const uint16_t sidx = cmd.witch_offense_skill_idx;
+                            reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
+                                sp_skill_comp, &serr, &sidx, 1u, 1u, 1u);
+                            attempted = true;
+                            if (serr == 0) {
+                                ++hits_ok;
+                                fb.status = 1u;
+                                fb.detail = hits_ok;
+                            }
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            if (sp_acq) {
+                seh_release_actor_ref(syms, sp_ref);
+            }
+        }
+        if (hits_ok > 0u && spouse_spawned_key != 0u && syms.fn_add_passive_skill_buff != 0 &&
+            !syms.can_spawn_client_vfx()) {
+            uint32_t default_tag = 0u;
+            __try {
+                if (syms.g_passive_buff_default_tag) {
+                    default_tag = *syms.g_passive_buff_default_tag;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                default_tag = 0u;
+            }
+            alignas(16) uint8_t sp_vfx_ref[0x28] = {};
+            bool sp_vfx_acq = false;
+            __try {
+                void** sam_slot = *syms.g_server_actor_mgr;
+                if (sam_slot && *sam_slot) {
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, sp_vfx_ref, spouse_spawned_key);
+                    sp_vfx_acq = true;
+                    if (sp_vfx_ref[0x10] != 0) {
+                        const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(sp_vfx_ref + 0x08);
+                        if (sp_actor) {
+                            seh_pulse_witch_cast_vfx_on_spouse(syms, sp_actor, spouse_spawned_key, cmd.witch_school, default_tag);
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            if (sp_vfx_acq) {
+                seh_release_actor_ref(syms, sp_vfx_ref);
+            }
+        }
+        if (hits_ok > 0 || attempted) {
+            push_server_feedback(fb);
+        }
+        return;
+    }
+
+    // Offensive spells (SingleTarget / AoE): keep spouse_ref alive as caster_actor for addPassiveSkillBuff.
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    bool spouse_ref_acq = false;
+    const uint8_t* spouse_actor_ptr = nullptr;
+    if (spouse_spawned_key != 0) {
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spouse_spawned_key);
+                spouse_ref_acq = true;
+                if (spouse_ref[0x10] != 0) {
+                    spouse_actor_ptr = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                    if (spouse_actor_ptr && enemy_cnt < 16u) {
+                        seh_snapshot_actor_aggro_keys(
+                            syms, spouse_actor_ptr, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            spouse_actor_ptr = nullptr;
+        }
+    }
+
+    if (enemy_cnt < 16u && cmd.nearby_actor_count > 0) {
+        seh_append_nearby_hostiles_targeting_pair(
+            syms, sp_ptr, self_actor_key, spouse_spawned_key,
+            cmd.nearby_actor_keys, cmd.nearby_actor_count,
+            enemy_keys, 16u, enemy_cnt);
+    }
+    if (enemy_cnt < 16u) {
+        seh_append_recent_hostile_attackers_verified(
+            syms, sp_ptr, self_actor_key, spouse_spawned_key, GetTickCount64(),
+            enemy_keys, 16u, enemy_cnt);
+    }
+
+    if (enemy_cnt == 0) {
+        if (spouse_ref_acq) {
+            seh_release_actor_ref(syms, spouse_ref);
+        }
+        return;
+    }
+
+    uint32_t default_tag = 0u;
+    __try {
+        if (syms.g_passive_buff_default_tag) {
+            default_tag = *syms.g_passive_buff_default_tag;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        default_tag = 0u;
+    }
+
+    const uint32_t max_targets = (spell_kind == WitchSpellKind::AoE)
+        ? std::clamp<uint32_t>(cmd.witch_max_aoe_targets, 4u, 8u)
+        : 1u;
+    uint32_t hits_ok = 0;
     bool cast_attempted = false;
-    for (uint32_t i = 0; i < enemy_cnt && !cast_ok; ++i) {
+    uint64_t first_diag = 0ull;
+    for (uint32_t i = 0; i < enemy_cnt && hits_ok < max_targets; ++i) {
         alignas(16) uint8_t enemy_ref[0x28] = {};
         bool enemy_ref_acq = false;
+        const uint8_t* enemy_actor = nullptr;
+        void* enemy_skill_comp = nullptr;
+        bool valid_target = false;
         __try {
             void** sam_slot = *syms.g_server_actor_mgr;
             if (sam_slot && *sam_slot) {
                 reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, enemy_ref, enemy_keys[i]);
                 enemy_ref_acq = true;
                 if (enemy_ref[0x10] != 0) {
-                    const auto* enemy_actor = *reinterpret_cast<const uint8_t* const*>(enemy_ref + 0x08);
+                    enemy_actor = *reinterpret_cast<const uint8_t* const*>(enemy_ref + 0x08);
                     const auto* einfo = enemy_actor ? *reinterpret_cast<const uint8_t* const*>(enemy_actor + 0x88) : nullptr;
                     const auto* ecomps = enemy_actor ? *reinterpret_cast<const uint8_t* const*>(enemy_actor + 0x68) : nullptr;
                     const auto* estatus = ecomps ? *reinterpret_cast<const uint8_t* const*>(ecomps + 0x20) : nullptr;
-                    void* enemy_skill_comp = ecomps ? *reinterpret_cast<void* const*>(ecomps + 0xF0) : nullptr;
+                    enemy_skill_comp = ecomps ? *reinterpret_cast<void* const*>(ecomps + 0xF0) : nullptr;
                     if (enemy_actor && enemy_actor != sp_ptr && einfo &&
-                        einfo[1] != 0 && einfo[1] != 1 && einfo[1] != kActorTypeGimmick &&
-                        enemy_actor[0x96] != 0 && estatus && estatus[0x293] == 0 && enemy_skill_comp) {
-                        uint32_t err = 0;
-                        const uint16_t sidx = cmd.witch_offense_skill_idx;
-                        reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
-                            enemy_skill_comp, &err, &sidx, 1u, 1u, 1u);
-                        cast_attempted = true;
-                        fb.actor_key = enemy_keys[i];
-                        fb.detail = err;
-                        if (err == 0) {
-                            fb.status = 1u;
-                            cast_ok = true;
-                        } else {
-                            fb.status = 4u;
-                        }
+                        is_valid_hostile_combat_actor_type(einfo[1]) &&
+                        estatus && estatus[0x293] == 0 && enemy_skill_comp) {
+                        valid_target = true;
                     }
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            cast_attempted = true;
-            fb.status = 4;
+            valid_target = false;
+        }
+        if (valid_target) {
+            uint32_t err = 0xFFFFFFFFu;
+            uint64_t diag = 0ull;
+            if (seh_cast_witch_offense_on_enemy(
+                    syms, enemy_actor, enemy_skill_comp, spouse_actor_ptr, sp_ptr,
+                    cmd.witch_offense_skill_idx, cmd.witch_offense_skill_key,
+                    cmd.witch_damage_skill_idx, cmd.witch_damage_skill_key,
+                    cmd.witch_offense_exec_flags, cmd.witch_bonus_pulses, default_tag, err, diag)) {
+                cast_attempted = true;
+                if (first_diag == 0ull) {
+                    first_diag = diag;
+                }
+                if (err == 0u) {
+                    if (hits_ok == 0) {
+                        fb.actor_key = enemy_keys[i];
+                        first_diag = diag;
+                    }
+                    ++hits_ok;
+                    fb.status = 1u;
+                    fb.detail = hits_ok;
+                } else if (hits_ok == 0) {
+                    fb.actor_key = enemy_keys[i];
+                    fb.detail = err;
+                    fb.status = 4u;
+                }
+            }
         }
         if (enemy_ref_acq) {
             seh_release_actor_ref(syms, enemy_ref);
         }
     }
 
-    if (enemy_cnt > 0 && cmd.witch_blessing_enabled != 0 &&
-        cmd.witch_blessing_skill_idx != kInvalidIndex16 && player_skill_comp) {
-        __try {
-            uint32_t berr = 0;
-            const uint16_t bidx = cmd.witch_blessing_skill_idx;
-            reinterpret_cast<FnApplySelfSkill>(syms.fn_apply_self_skill)(
-                player_skill_comp, &berr, &bidx, 1u, 1u, 1u);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+    uint32_t vfx_applied_flag = 0u;
+    if (hits_ok > 0u && spouse_actor_ptr != nullptr && spouse_spawned_key != 0u) {
+        if (cmd.witch_ward_kind >= 1u && cmd.witch_ward_kind <= 4u) {
+            // Map LoadoutWardKind (1=Frost->Wisdom(2), 2=Storm->Goodness(3), 3=Flame->Power(1), 4=Void->Modesty(4))
+            // to the verified native non-damaging server ward/aura skill on the spouse.
+            static constexpr uint8_t kWardToSchool[5] = {0u, 2u, 3u, 1u, 4u};
+            if (seh_pulse_witch_cast_vfx_on_spouse(
+                    syms, spouse_actor_ptr, spouse_spawned_key, kWardToSchool[cmd.witch_ward_kind], default_tag)) {
+                vfx_applied_flag = 1u;
+            }
+        } else if (!syms.can_spawn_client_vfx()) {
+            if (seh_pulse_witch_cast_vfx_on_spouse(syms, spouse_actor_ptr, spouse_spawned_key, cmd.witch_school, default_tag)) {
+                vfx_applied_flag = 1u;
+            }
         }
     }
-
-    if (cast_ok || cast_attempted) {
+    g_last_witch_vfx_applied_flag.store(vfx_applied_flag, std::memory_order_relaxed);
+    if (spouse_ref_acq) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+    if (first_diag != 0ull) {
+        g_observed_witch_cast_diag.store(first_diag, std::memory_order_relaxed);
+    }
+    if (hits_ok > 0 || cast_attempted) {
         push_server_feedback(fb);
     }
 }
@@ -2838,14 +10976,18 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
                                         }
                                     }
 
-                                    // 2. Sync physics scene by teleporting spouse beside the vehicle (+1.4m).
+                                    // 2. Sync physics scene by teleporting spouse beside the vehicle (+1.4m, sector-normalized).
                                     EngineWorldPosition veh_pos{};
                                     if (seh_read_actor_world_pos_locked(syms, vehicle_actor, veh_pos)) {
-                                        veh_pos.x += 1.4f;
+                                        normalize_sector_world_offset(
+                                            veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z,
+                                            1.4f, 0.0f, 0.0f,
+                                            veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z);
                                         void* sp_move = spouse_comps ? *reinterpret_cast<void* const*>(spouse_comps + 0x1A0) : nullptr;
                                         const auto* mvt = sp_move ? *reinterpret_cast<const uintptr_t* const*>(sp_move) : nullptr;
                                         if (mvt && is_in_range(mvt[0x198 / sizeof(uintptr_t)], syms.code_base, syms.code_size)) {
-                                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(sp_move, &veh_pos, 0.0f);
+                                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(
+                                                sp_move, &veh_pos, 0.0f, 4u, 5u, 0u);
                                         }
                                     }
 
@@ -3337,6 +11479,437 @@ void seh_restore_dostep_vtable_hook() noexcept {
     }
 }
 
+// Safely unspawns the living-together spouse so a subsequent delayed SummonSpouse recreates
+// ServerEquipActorComponent (comps[+0x38]) from the updated CharacterInfo +0x298/+0x84/+0x9E/+0x260.
+void seh_execute_server_despawn_for_gear_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        (cmd.session_epoch != 0u && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire))) {
+        return;
+    }
+    __try {
+        if (!server_self_player || !syms.can_summon_spouse() || cmd.self_char_idx == kInvalidIndex16) {
+            return;
+        }
+        const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+        const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        auto* misc_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x168) : nullptr;
+        if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !misc_comp) {
+            return;
+        }
+        bool married = false;
+        uint32_t npc_id = 0;
+        uint32_t spawned_key = 0;
+        if (!seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key) ||
+            !married || spawned_key == 0u) {
+            return;
+        }
+        seh_restore_suppressed_detect_by_key(syms, spawned_key);
+        seh_restore_live_witch_combat_by_key(syms, spawned_key);
+        seh_restore_spouse_able5_hook_global();
+        // Leave party cleanly before unspawning LivingTogether (CHECKLIST #10).
+        uint32_t perr = 0u;
+        seh_join_or_leave_spouse_party(syms, sp, spawned_key, false, perr);
+        uint32_t err = 0;
+        auto fn_spawn = reinterpret_cast<FnSpawnOrUnspawnLivingTogetherNpc>(syms.fn_spawn_or_unspawn_living_together_npc);
+        fn_spawn(misc_comp, &err, 0u, cmd.self_char_idx, 0u);
+        bool post_married = false;
+        uint32_t post_npc_id = 0u;
+        uint32_t post_key = spawned_key;
+        seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, post_married, post_npc_id, post_key);
+        nax::Logger::instance().info(
+            "SpouseGear: despawned spouse actor=0x%X (npcId=%u err=0x%X postKey=0x%X) for clean recovery respawn.",
+            spawned_key, npc_id, err, post_key);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Turns the spawned married spouse in-place on the server shard so her full body (feet, legs, torso, arms)
+// faces her spell target cleanly without twisting Bip01 inside IPoseModifier.
+void seh_execute_server_face_spouse_yaw_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        (cmd.session_epoch != 0u && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) ||
+        !server_self_player || cmd.target_actor_key == 0u || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key ||
+        !std::isfinite(cmd.kiss_spouse_yaw)) {
+        return;
+    }
+    alignas(16) uint8_t spouse_ref[0x28] = {};
+    bool ref_acquired = false;
+    __try {
+        void** sam_slot = *syms.g_server_actor_mgr;
+        if (sam_slot && *sam_slot) {
+            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, cmd.target_actor_key);
+            ref_acquired = true;
+            if (spouse_ref[0x10] != 0) {
+                const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
+                EngineWorldPosition cur_pos{};
+                if (sp_actor && seh_read_actor_world_pos_locked(syms, sp_actor, cur_pos)) {
+                    EngineWorldPosition dest_pos = cur_pos;
+                    if (cmd.kiss_teleport_needed != 0u &&
+                        std::isfinite(cmd.kiss_offset_x) &&
+                        std::isfinite(cmd.kiss_offset_z) &&
+                        std::fabs(cmd.kiss_offset_x) <= 14.0f &&
+                        std::fabs(cmd.kiss_offset_z) <= 14.0f) {
+                        const float dy = std::isfinite(cmd.combat_ally_pos[1])
+                            ? std::clamp(cmd.combat_ally_pos[1], -1.0f, 1.0f)
+                            : 0.0f;
+                        normalize_sector_world_offset(
+                            cur_pos.x, cur_pos.y, cur_pos.z,
+                            cur_pos.sector_x, cur_pos.sector_z,
+                            cmd.kiss_offset_x, dy, cmd.kiss_offset_z,
+                            dest_pos.x, dest_pos.y, dest_pos.z,
+                            dest_pos.sector_x, dest_pos.sector_z);
+                    }
+                    const auto* sp_comps = *reinterpret_cast<const uint8_t* const*>(sp_actor + 0x68);
+                    void* sp_move = sp_comps ? *reinterpret_cast<void* const*>(sp_comps + 0x1A0) : nullptr;
+                    if (sp_move) {
+                        const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(sp_move);
+                        if (mvt && is_in_range(mvt[0x198 / 8], syms.code_base, syms.code_size)) {
+                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
+                                sp_move, &dest_pos, cmd.kiss_spouse_yaw, 4u, 5u, 0u);
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (ref_acquired) {
+        seh_release_actor_ref(syms, spouse_ref);
+    }
+}
+
+// Option 2 Real Combat Witch Companion (SpawnType = 1 Mercenary Pipeline, zero savegame mutation).
+// Executes on the embedded server worker shard across separate server ticks:
+//   op 1 = DespawnLivingTogether (fn_spawn_or_unspawn_living_together_npc with spawn=0)
+//   op 2 = SpawnCombatWitch (ServerField::spawnActors with SpawnType = 1, Kliff as owner, PartyJoin, aggro injection)
+//   op 3 = DespawnCombatWitch (fn_server_actor_despawn with mode = 2, zero savegame mutation)
+void seh_execute_server_witch_combat_ally_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
+    const NaxServerSpouseCmd& cmd) noexcept {
+    if (cmd.session_epoch != 0 && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    ServerSpouseFeedback fb{};
+    fb.kind = static_cast<uint8_t>(FeedbackKind::WitchCombatAlly);
+    fb.primary_key = cmd.combat_ally_op;
+    fb.status = 4u;
+
+    alignas(16) uint8_t field_ref[0x40] = {};
+    bool field_ref_acquired = false;
+    void* owned_param = nullptr;
+    alignas(16) uint8_t out_actors_buf[0x120] = {};
+    bool out_actors_inited = false;
+    alignas(16) uint8_t ally_ref[0x28] = {};
+    bool ally_ref_acquired = false;
+
+    __try {
+        if (!server_self_player || cmd.self_char_idx == kInvalidIndex16) {
+            push_server_feedback(fb);
+            return;
+        }
+        const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
+        const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
+        const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        auto* misc_comp = comps ? *reinterpret_cast<uint8_t* const*>(comps + 0x168) : nullptr;
+        if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !misc_comp) {
+            push_server_feedback(fb);
+            return;
+        }
+        const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+
+        if (cmd.combat_ally_op == 1u) {
+            // Op 1: Despawn LivingTogether spouse cleanly before spawning SpawnType = 1 combat Witch on next tick.
+            if (!syms.can_summon_spouse()) {
+                push_server_feedback(fb);
+                return;
+            }
+            bool married = false;
+            uint32_t npc_id = 0;
+            uint32_t spawned_key = 0;
+            if (!seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, spawned_key) || !married) {
+                fb.status = 2u;
+            } else if (spawned_key == 0u) {
+                fb.status = 1u;
+            } else {
+                seh_restore_suppressed_detect_by_key(syms, spawned_key, true);
+                seh_restore_live_witch_combat_by_key(syms, spawned_key);
+                seh_restore_spouse_able5_hook_global();
+                // fn_spawn_or_unspawn_living_together_npc (0x02D07DCC) silently skips unspawn (returning err=0)
+                // while the spouse is still in the player's party (comps[+0x108] + 0xC8 != 0); leave party first.
+                uint32_t perr = 0u;
+                seh_join_or_leave_spouse_party(syms, sp, spawned_key, false, perr);
+                uint32_t err = 0;
+                auto fn_spawn = reinterpret_cast<FnSpawnOrUnspawnLivingTogetherNpc>(syms.fn_spawn_or_unspawn_living_together_npc);
+                fn_spawn(misc_comp, &err, 0u, cmd.self_char_idx, 0u);
+                bool post_married = false;
+                uint32_t post_npc_id = 0u;
+                uint32_t post_key = spawned_key;
+                seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, post_married, post_npc_id, post_key);
+                fb.actor_key = spawned_key;
+                fb.new_count = npc_id;
+                fb.detail = (err != 0u) ? err : post_key;
+                fb.status = (err == 0u && post_key == 0u) ? 1u : 4u;
+            }
+        } else if (cmd.combat_ally_op == 2u) {
+            // Op 2: Spawn native combat Witch (charIdx=9) via SpawnType = 1 (ServerField::spawnActors).
+            if (!syms.can_spawn_witch_combat_ally() || cmd.combat_ally_char_key == 0u ||
+                !std::isfinite(cmd.combat_ally_pos[0]) || !std::isfinite(cmd.combat_ally_pos[1]) ||
+                !std::isfinite(cmd.combat_ally_pos[2]) || !std::isfinite(cmd.combat_ally_yaw)) {
+                push_server_feedback(fb);
+                return;
+            }
+            // Verify player is still married, LivingTogether is despawned, and no combat ally is already active.
+            bool married = false;
+            uint32_t npc_id = 0u;
+            uint32_t lt_spawned_key = 0u;
+            if (!seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, married, npc_id, lt_spawned_key) ||
+                !married || lt_spawned_key != 0u ||
+                g_active_witch_combat_ally_key.load(std::memory_order_acquire) != 0u) {
+                fb.status = 2u;
+                fb.actor_key = lt_spawned_key;
+                push_server_feedback(fb);
+                return;
+            }
+            using FnGetServerField = void*(__fastcall*)(const void* player, void* out_field_ref);
+            using FnPaAlloc = void*(__fastcall*)(size_t size, size_t align);
+            using FnSpawnParamCtor = void*(__fastcall*)(void* param, uint64_t unused_rdx, uint8_t spawn_type);
+            using FnSpawnParamSetPos = void(__fastcall*)(void* param, const float* pos_xyz, const float* rot_euler);
+            using FnSpawnParamSetCharKey = void(__fastcall*)(void* param, uint32_t char_key);
+            using FnSpawnParamValidate = uint32_t*(__fastcall*)(void* param, uint32_t* out_err);
+            using FnSpawnParamDtor = void(__fastcall*)(void* param, uint32_t flags);
+            using FnOutActorVecInit = void(__fastcall*)(void* out_vec);
+            using FnServerFieldSpawnActors = uint32_t*(__fastcall*)(void* field, uint32_t* out_err, void* param_vec, void* out_actors);
+
+            reinterpret_cast<FnGetServerField>(syms.fn_get_server_field)(sp, field_ref);
+            field_ref_acquired = true;
+            void* server_field = (field_ref[0x10] != 0u) ? *reinterpret_cast<void* const*>(field_ref + 0x08) : nullptr;
+            if (!is_valid_ptr(server_field)) {
+                fb.detail = 0xE001u;
+            } else {
+                const auto* tls_arr = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58));
+                const uint8_t* tls0 = tls_arr ? tls_arr[0] : nullptr;
+                void* param = (tls0 && tls0[0x20Eu] != 0u)
+                    ? reinterpret_cast<FnPaAlloc>(syms.fn_pa_alloc_a)(0x518u, 0x10u)
+                    : reinterpret_cast<FnPaAlloc>(syms.fn_pa_alloc_b)(0x518u, 0x10u);
+                if (!is_valid_ptr(param)) {
+                    fb.detail = 0xE002u;
+                } else {
+                    reinterpret_cast<FnSpawnParamCtor>(syms.fn_spawn_param_ctor)(param, 0ull, 1u);
+                    owned_param = param;
+                    const float rot_euler[3] = {0.0f, cmd.combat_ally_yaw, 0.0f};
+                    reinterpret_cast<FnSpawnParamSetPos>(syms.fn_spawn_param_set_pos)(param, cmd.combat_ally_pos, rot_euler);
+                    reinterpret_cast<FnSpawnParamSetCharKey>(syms.fn_spawn_param_set_char_key)(param, cmd.combat_ally_char_key);
+                    auto* pb = reinterpret_cast<uint8_t*>(param);
+                    *reinterpret_cast<uint32_t*>(pb + 0x3F0u) = self_key;
+                    // Do NOT write raw ServerPlayer* into +0x3E8 without MercenaryManager registration;
+                    // leaving +0x3E8 null (matching LivingTogetherSpawnHelper) prevents ServerPlayer logout teardown deadlocks.
+
+                    uint32_t err = 0u;
+                    const auto* pvt = *reinterpret_cast<const uintptr_t* const*>(param);
+                    if (!pvt || !is_in_range(pvt[0x30u / 8u], syms.code_base, syms.code_size)) {
+                        fb.detail = 0xE003u;
+                    } else {
+                        reinterpret_cast<FnSpawnParamValidate>(pvt[0x30u / 8u])(param, &err);
+                        if (err != 0u) {
+                            fb.detail = err;
+                        } else {
+                            reinterpret_cast<FnOutActorVecInit>(syms.fn_out_actor_vec_init)(out_actors_buf);
+                            out_actors_inited = true;
+
+                            struct SpawnParamVec {
+                                void** data = nullptr;
+                                uint32_t count = 0;
+                                uint32_t cap = 0;
+                            };
+                            void* param_ptr = param;
+                            SpawnParamVec pvec{&param_ptr, 1u, 1u};
+                            const auto* fvt = *reinterpret_cast<const uintptr_t* const*>(server_field);
+                            if (!fvt || !is_in_range(fvt[0x88u / 8u], syms.code_base, syms.code_size)) {
+                                fb.detail = 0xE004u;
+                            } else {
+                                owned_param = nullptr; // Ownership transfers to ServerField::spawnActors.
+                                reinterpret_cast<FnServerFieldSpawnActors>(fvt[0x88u / 8u])(
+                                    server_field, &err, &pvec, out_actors_buf);
+                                fb.detail = err;
+                                if (err == 0u) {
+                                    void* const* out_ptr = *reinterpret_cast<void* const* const*>(out_actors_buf + 0x00u);
+                                    const uint32_t out_cnt = *reinterpret_cast<const uint32_t*>(out_actors_buf + 0x08u);
+                                    uint32_t spawned_ally_key = 0u;
+                                    if (is_valid_ptr(out_ptr) && out_cnt > 0u && out_cnt <= 16u) {
+                                        for (uint32_t oi = 0; oi < out_cnt; ++oi) {
+                                            const auto* res_param = reinterpret_cast<const uint8_t*>(out_ptr[oi]);
+                                            if (!is_valid_ptr(res_param)) continue;
+                                            const auto* spawned_actor = *reinterpret_cast<const uint8_t* const*>(res_param + 0x18u);
+                                            if (is_valid_ptr(spawned_actor)) {
+                                                spawned_ally_key = *reinterpret_cast<const uint32_t*>(spawned_actor + 0x60u);
+                                                if (spawned_ally_key != 0u) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (spawned_ally_key != 0u) {
+                                        g_active_witch_combat_ally_key.store(spawned_ally_key, std::memory_order_release);
+                                        uint32_t perr = 0u;
+                                        seh_join_or_leave_spouse_party(syms, sp, spawned_ally_key, true, perr);
+
+                                        // Seed live enemy aggro onto the freshly spawned combat Witch so she engages immediately.
+                                        uint32_t enemy_keys[16] = {};
+                                        uint32_t enemy_cnt = 0u;
+                                        seh_snapshot_actor_aggro_keys(syms, sp, self_key, spawned_ally_key, enemy_keys, 16u, enemy_cnt);
+                                        seh_append_nearby_hostiles_targeting_pair(
+                                            syms, sp, self_key, spawned_ally_key,
+                                            cmd.nearby_actor_keys, cmd.nearby_actor_count,
+                                            enemy_keys, 16u, enemy_cnt, true);
+                                        seh_append_recent_hostile_attackers_verified(
+                                            syms, sp, self_key, spawned_ally_key, GetTickCount64(),
+                                            enemy_keys, 16u, enemy_cnt);
+                                        if (syms.g_server_actor_mgr && syms.fn_find_actor_by_key) {
+                                            void** sam_slot = *syms.g_server_actor_mgr;
+                                            if (sam_slot && *sam_slot) {
+                                                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(
+                                                    *sam_slot, ally_ref, spawned_ally_key);
+                                                ally_ref_acquired = true;
+                                                if (ally_ref[0x10] != 0u) {
+                                                    const auto* ally_actor = *reinterpret_cast<const uint8_t* const*>(ally_ref + 0x08);
+                                                    const auto* ally_comps = ally_actor
+                                                        ? *reinterpret_cast<const uint8_t* const*>(ally_actor + 0x68) : nullptr;
+                                                    void* ally_aggro = ally_comps
+                                                        ? *reinterpret_cast<void* const*>(ally_comps + 0x90) : nullptr;
+                                                    if (ally_aggro) {
+                                                        if (syms.fn_copy_aggro != 0) {
+                                                            reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
+                                                                ally_aggro, const_cast<uint8_t*>(sp), 0x0Eu);
+                                                        }
+                                                        if (enemy_cnt > 0u && syms.fn_add_aggro_list_impl != 0) {
+                                                            struct alignas(4) SpawnAggroEntry {
+                                                                uint32_t actor_key = 0;
+                                                                uint16_t rel_word = 0;
+                                                                uint16_t unk_lo = 0xFFFFu;
+                                                                uint16_t unk_hi = 0xFFFFu;
+                                                                uint16_t pad_a = 0;
+                                                                uint32_t aggro_val = 100u;
+                                                                uint8_t flag_10 = 0;
+                                                                uint8_t pad_11[3] = {};
+                                                            };
+                                                            struct SpawnAggroSpan {
+                                                                const SpawnAggroEntry* data = nullptr;
+                                                                uint32_t count = 0;
+                                                                uint32_t pad = 0;
+                                                            };
+                                                            SpawnAggroEntry entries[8]{};
+                                                            const uint32_t inject_cnt = std::min<uint32_t>(enemy_cnt, 8u);
+                                                            for (uint32_t ei = 0; ei < inject_cnt; ++ei) {
+                                                                entries[ei].actor_key = enemy_keys[ei];
+                                                                entries[ei].aggro_val = 100u;
+                                                            }
+                                                            SpawnAggroSpan span{entries, inject_cnt, 0u};
+                                                            using FnAddAggroListImpl = void(__fastcall*)(
+                                                                void* aggro_comp, const SpawnAggroSpan* span,
+                                                                uint8_t flag, uint64_t unused_r9, uint8_t reason);
+                                                            reinterpret_cast<FnAddAggroListImpl>(syms.fn_add_aggro_list_impl)(
+                                                                ally_aggro, &span, 1u, 0ull, 3u);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        fb.actor_key = spawned_ally_key;
+                                        fb.new_count = enemy_cnt;
+                                        fb.detail = perr;
+                                        fb.status = 1u;
+                                    } else {
+                                        fb.detail = 0xE005u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (cmd.combat_ally_op == 3u) {
+            // Op 3: Despawn active SpawnType = 1 combat Witch via fn_server_actor_despawn (mode = 2, zero savegame mutation).
+            const uint32_t target_key = (cmd.target_actor_key != 0u)
+                ? cmd.target_actor_key
+                : g_active_witch_combat_ally_key.load(std::memory_order_acquire);
+            fb.actor_key = target_key;
+            if (target_key == 0u) {
+                g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+                fb.status = 1u;
+            } else if (syms.fn_server_actor_despawn != 0 && syms.g_unspawn_reason_ptr != nullptr &&
+                       syms.g_server_actor_mgr != nullptr && syms.fn_find_actor_by_key != 0) {
+                uint32_t perr = 0u;
+                seh_join_or_leave_spouse_party(syms, sp, target_key, false, perr);
+                void** sam_slot = *syms.g_server_actor_mgr;
+                uint32_t derr = 0u;
+                if (sam_slot && *sam_slot) {
+                    reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, ally_ref, target_key);
+                    ally_ref_acquired = true;
+                    if (ally_ref[0x10] != 0u) {
+                        void* ally_actor = *reinterpret_cast<void* const*>(ally_ref + 0x08);
+                        if (is_valid_ptr(ally_actor)) {
+                            using FnServerActorDespawn = void(__fastcall*)(void* actor, uint32_t* out_err, uint8_t mode, uint32_t reason);
+                            reinterpret_cast<FnServerActorDespawn>(syms.fn_server_actor_despawn)(
+                                ally_actor, &derr, 2u, *syms.g_unspawn_reason_ptr);
+                        }
+                    }
+                }
+                g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+                fb.detail = derr;
+                fb.status = (derr == 0u) ? 1u : 4u;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fb.status = 4u;
+    }
+
+    if (ally_ref_acquired) {
+        seh_release_actor_ref(syms, ally_ref);
+    }
+    if (owned_param != nullptr) {
+        __try {
+            const auto* pvt = *reinterpret_cast<const uintptr_t* const*>(owned_param);
+            if (is_valid_ptr(pvt) && is_in_range(pvt[0], syms.code_base, syms.code_size)) {
+                using FnSpawnParamDtor = void(__fastcall*)(void* param, uint32_t flags);
+                reinterpret_cast<FnSpawnParamDtor>(pvt[0])(owned_param, 1u);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (out_actors_inited && syms.fn_out_actor_vec_dtor != 0) {
+        __try {
+            using FnOutActorVecDtor = void(__fastcall*)(void* out_vec);
+            reinterpret_cast<FnOutActorVecDtor>(syms.fn_out_actor_vec_dtor)(out_actors_buf);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (field_ref_acquired && syms.fn_actor_ref_dtor != 0) {
+        __try {
+            // Verified at 0x02B629DC & 0x02BC2DF1: ServerField ref cleanup MUST invoke vt[0x148/8] on
+            // *(void**)(field_ref + 0x28) before fn_actor_ref_dtor, otherwise ServerField stays locked
+            // and ServerWorld::logout hangs forever on Quit to Desktop.
+            if (field_ref[0x10] != 0u) {
+                void* lock_obj = *reinterpret_cast<void* const*>(field_ref + 0x28u);
+                if (is_valid_ptr(lock_obj)) {
+                    const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(lock_obj);
+                    if (is_valid_ptr(lvt) && is_in_range(lvt[0x148u / 8u], syms.code_base, syms.code_size)) {
+                        using FnFieldUnlock = void(__fastcall*)(void* lock_obj);
+                        reinterpret_cast<FnFieldUnlock>(lvt[0x148u / 8u])(lock_obj);
+                    }
+                }
+            }
+            using FnActorRefDtor = void(__fastcall*)(void* ref_buf);
+            reinterpret_cast<FnActorRefDtor>(syms.fn_actor_ref_dtor)(field_ref);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    push_server_feedback(fb);
+}
+
 // Server worker shard handler callback (replaces slot +0x10 on cloned 0x080E Troc handler vtable).
 // Reads misaligned ctx ([rbp - 0x19]) via std::memcpy, returns out_err in rax, never allocates heap memory or throws.
 uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out_err, const void* ctx) noexcept {
@@ -3397,6 +11970,14 @@ uint32_t* __fastcall nax_server_spouse_callback(void* /*handler*/, uint32_t* out
             seh_execute_server_witch_magic_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::AlignSpouseForKiss)) {
             seh_execute_server_align_kiss_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::BridgeSpouseStoreStage)) {
+            seh_execute_server_store_stage_bridge_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::DespawnSpouseForGear)) {
+            seh_execute_server_despawn_for_gear_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::FaceSpouseYaw)) {
+            seh_execute_server_face_spouse_yaw_cmd(g_server_syms, server_self_player, cmd);
+        } else if (cmd.cmd_kind == static_cast<uint8_t>(ServerCmdKind::ManageWitchCombatAlly)) {
+            seh_execute_server_witch_combat_ally_cmd(g_server_syms, server_self_player, cmd);
         } else if (cmd.target_actor_key != 0 && cmd.expected_char_idx != kInvalidIndex16) {
             seh_execute_server_dynamic_cmd(g_server_syms, server_self_player, cmd);
         }
@@ -3490,6 +12071,11 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     syms_.image_size = code_sec.image_size;
     syms_.code_base = code_sec.base_va;
     syms_.code_size = code_sec.size;
+    nax::SectionSpan ecode_sec{};
+    if (nax::find_loaded_pe_section(module_base, ".ecode", ecode_sec)) {
+        syms_.ecode_base = ecode_sec.base_va;
+        syms_.ecode_size = ecode_sec.size;
+    }
 
     const auto* code_bytes = code_sec.data;
     const uintptr_t code_va = code_sec.base_va;
@@ -3698,16 +12284,80 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.fn_post_server_timer_packet = code_va + hit;
     }
 
-    // 10. Optional Summon Spouse symbols: fn_spawn_or_unspawn_living_together_npc + fn_get_active_living_together_entry.
+    // 10. Optional Summon Spouse symbols: fn_spawn_or_unspawn_living_together_npc + fn_get_active_living_together_entry
+    //     + Mercenary-pipeline Witch combat spawn/despawn helpers derived from it.
     if (find_unique_pat("fn_spawn_or_unspawn_living_together_npc",
             "48 89 5C 24 10 44 88 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 41 0F B7 F9 48 8B F2 4C 8B E9",
-            hit) && hit + 0x61 <= code_sec.size) {
+            hit) && hit + 0x3DC <= code_sec.size) {
         syms_.fn_spawn_or_unspawn_living_together_npc = code_va + hit;
         uintptr_t fn_active_lt = 0;
         if (seh_resolve_rip_checked(code_bytes + hit + 0x5C, code_va + hit + 0x5C, kCallOp, 1, 1, 5, fn_active_lt) &&
             is_in_range(fn_active_lt, code_va, code_sec.size)) {
             syms_.fn_get_active_living_together_entry = fn_active_lt;
         }
+    }
+    // In-place LivingTogether Witch combat: ServerAIActorComponent::initializeAI (0x02381310)
+    // and read-only active buff inspection helper ActiveBuffElem::getBuffObj (0x02527670).
+    if (find_unique_pat("fn_initialize_ai",
+            "48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 B0 FB FF FF",
+            hit)) {
+        syms_.fn_initialize_ai = code_va + hit;
+    }
+    if (find_unique_pat("fn_get_active_buff_entry",
+            "40 53 48 83 EC 20 0F B7 91 EA 00 00 00 48 8B D9 81 FA FF FF 00 00 74 32",
+            hit)) {
+        syms_.fn_get_active_buff_entry = code_va + hit;
+    }
+    // ServerBuffComponent::addPassiveSkillBuff (0x0252B4F0) + g_passive_buff_default_tag (0x07011CB8)
+    // resolved from call site at 0x0252D9DD.
+    if (find_unique_pat("fn_add_passive_skill_buff_site",
+            "E8 ?? ?? ?? ?? 84 C0 75 51 8B 05 ?? ?? ?? ?? 4C 8D 84 24 A8 00 00 00 48",
+            hit) && hit + 0x5Au <= code_sec.size) {
+        static constexpr uint8_t kMovEaxRip[2] = {0x8Bu, 0x05u};
+        uintptr_t tag_addr = 0;
+        uintptr_t fn_add = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x09u, code_va + hit + 0x09u, kMovEaxRip, 2, 2, 6, tag_addr) &&
+            is_in_module(tag_addr, module_base, image_size)) {
+            syms_.g_passive_buff_default_tag = reinterpret_cast<const uint32_t*>(tag_addr);
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x55u, code_va + hit + 0x55u, kCallOp, 1, 1, 5, fn_add) &&
+            is_in_range(fn_add, code_va, code_sec.size)) {
+            syms_.fn_add_passive_skill_buff = fn_add;
+        }
+    }
+    // ServerBuffComponent::removePassiveSkillBuff (0x0252B8D0) resolved from call site at 0x0252DC49.
+    if (find_unique_pat("fn_remove_passive_skill_buff_site",
+            "E8 ?? ?? ?? ?? 84 C0 74 15 4C 8D 4C 24 20 44 8B C5 48 8D 54 24 58 48 8B",
+            hit) && hit + 0x1Eu <= code_sec.size) {
+        uintptr_t fn_rem = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x19u, code_va + hit + 0x19u, kCallOp, 1, 1, 5, fn_rem) &&
+            is_in_range(fn_rem, code_va, code_sec.size)) {
+            syms_.fn_remove_passive_skill_buff = fn_rem;
+        }
+    }
+    // ServerAIActorComponent::updateShareValue (0x0238F870).
+    if (find_unique_pat("fn_update_share_value",
+            "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 70 49 8B D8 4C 8B",
+            hit)) {
+        syms_.fn_update_share_value = code_va + hit;
+    }
+    // ServerEquipActorComponent::isWeaponOut (0x023E6ED0).
+    if (find_unique_pat("fn_is_weapon_out",
+            "40 53 48 83 EC 20 33 DB 39 59 50 74 22 44 8B 41 50 8B D3 45 85 C0 74 17 4C 8B 49 48",
+            hit)) {
+        syms_.fn_is_weapon_out = code_va + hit;
+    }
+    // ServerEquipActorComponent::equipDefaultItems (0x02F3EB60).
+    if (find_unique_pat("fn_equip_default_items",
+            "48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 78 F7 FF FF 48 81 EC 88 09 00 00 4C 8B E9",
+            hit)) {
+        syms_.fn_equip_default_items = code_va + hit;
+    }
+    // BuffLevelManager::changeBuffLevel (0x021AD380).
+    if (find_unique_pat("fn_change_buff_level",
+            "48 89 5C 24 20 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 F0 FE FF FF 48 81 EC 10 02 00 00 49 8B F1 41 0F B7 D8 4C 8B E1 48 8B 01 48 8B 78 08 E8",
+            hit)) {
+        syms_.fn_change_buff_level = code_va + hit;
     }
 
     // 11. Optional Affection Buff symbols: fn_apply_self_skill + g_skill_info_mgr.
@@ -3799,7 +12449,7 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
-    // 17. Optional v1.5.0 CopyAggro helper (fn_copy_aggro 0x2560A70).
+    // 17. Optional v1.5.0 CopyAggro helper (fn_copy_aggro 0x2560A70) + native collectAggroList (0x2562670).
     if (find_unique_pat("fn_copy_aggro",
             "48 8B 07 48 8B 48 08 48 8B 49 68 41 B0 0E 48 8B 54 24 28 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??",
             hit) && hit + 0x1F <= code_sec.size) {
@@ -3807,6 +12457,61 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         if (seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_copy) &&
             is_in_range(fn_copy, code_va, code_sec.size)) {
             syms_.fn_copy_aggro = fn_copy;
+            const size_t copy_off = fn_copy - code_va;
+            if (copy_off + 0x330 <= code_sec.size) {
+                uintptr_t fn_coll = 0, fn_add = 0, fn_pre = 0, fn_fa = 0, fn_fb = 0;
+                if (seh_resolve_rip_checked(code_bytes + copy_off + 0xCE, fn_copy + 0xCE, kCallOp, 1, 1, 5, fn_coll) &&
+                    is_in_range(fn_coll, code_va, code_sec.size)) {
+                    syms_.fn_collect_aggro_list = fn_coll;
+                }
+                if (seh_resolve_rip_checked(code_bytes + copy_off + 0x2ED, fn_copy + 0x2ED, kCallOp, 1, 1, 5, fn_add) &&
+                    is_in_range(fn_add, code_va, code_sec.size)) {
+                    syms_.fn_add_aggro_list = fn_add;
+                    const size_t add_off = fn_add - code_va;
+                    if (add_off + 0xA0 <= code_sec.size) {
+                        uintptr_t fn_add_impl = 0;
+                        if (seh_resolve_rip_checked(code_bytes + add_off + 0x98, fn_add + 0x98, kCallOp, 1, 1, 5, fn_add_impl) &&
+                            is_in_range(fn_add_impl, code_va, code_sec.size)) {
+                            syms_.fn_add_aggro_list_impl = fn_add_impl;
+                        }
+                    }
+                }
+                if (seh_resolve_rip_checked(code_bytes + copy_off + 0x30A, fn_copy + 0x30A, kCallOp, 1, 1, 5, fn_pre) &&
+                    seh_resolve_rip_checked(code_bytes + copy_off + 0x324, fn_copy + 0x324, kCallOp, 1, 1, 5, fn_fa) &&
+                    seh_resolve_rip_checked(code_bytes + copy_off + 0x32B, fn_copy + 0x32B, kCallOp, 1, 1, 5, fn_fb) &&
+                    is_in_range(fn_pre, code_va, code_sec.size) &&
+                    is_in_range(fn_fa, code_va, code_sec.size) &&
+                    is_in_range(fn_fb, code_va, code_sec.size)) {
+                    syms_.fn_pa_pre_free = fn_pre;
+                    syms_.fn_pa_free_a = fn_fa;
+                    syms_.fn_pa_free_b = fn_fb;
+                }
+            }
+        }
+    }
+
+    // 17b. Optional ServerDetectTargetComponent::clearDetectTarget (0x023DA440) for clearing civilian Fear/Runaway reactions.
+    if (find_unique_pat("fn_clear_detect_target",
+            "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 C0 48 81 EC 40 01 00 00 "
+            "44 0F B6 FA 48 8B F1 48 8B 41 08 48 8D 50 08 33 FF 48 85 C0 48 0F 44 D7 41 B0 01 48 8B 12 "
+            "48 8D 4C 24 20 E8 ?? ?? ?? ?? 90 8B 5E 18 44 0F B6 6E 6B",
+            hit)) {
+        syms_.fn_clear_detect_target = code_va + hit;
+    }
+
+    // 17c. Optional DetectReactionInfoMgr (0x070B5748) + getByIndex (0x00B14EE0) from EvaluateDetectReaction (0x023D4145).
+    if (find_unique_pat("g_detect_reaction_info_mgr",
+            "0F B6 C0 41 0F A3 C7 0F 82 ?? ?? ?? ?? 0F B7 9D 20 01 00 00 8B D3 "
+            "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 3D",
+            hit) && hit + 0x25 <= code_sec.size) {
+        uintptr_t dr_mgr = 0;
+        uintptr_t fn_get_dr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x16, code_va + hit + 0x16, kMovRcxRip, 3, 3, 7, dr_mgr) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x1D, code_va + hit + 0x1D, kCallOp, 1, 1, 5, fn_get_dr) &&
+            is_in_module(dr_mgr, module_base, image_size) &&
+            is_in_range(fn_get_dr, code_va, code_sec.size)) {
+            syms_.g_detect_reaction_info_mgr = reinterpret_cast<void**>(dr_mgr);
+            syms_.fn_get_detect_reaction_info = fn_get_dr;
         }
     }
 
@@ -3878,6 +12583,109 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 19b. Optional v2.0.1 Fear/Runaway/Danger/Alarm AI event descriptor globals for ServerAIActorComponent blocker.
+    {
+        static constexpr uint8_t kLeaRcxRip[3] = {0x48, 0x8D, 0x0D};
+        static constexpr struct {
+            const char* name;
+            const char* pat;
+        } kFearAiEventPats[ResolvedSpouseSymbols::kMaxFearAiEventDescs] = {
+            {"ai_ev_enter_danger_area",           "8B 95 A4 0C 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_runaway",            "8B 95 7C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_warning_fear",       "8B 95 84 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_fear",               "8B 95 8C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_approach_fear",      "8B 95 AC 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_fear_indirect",      "8B 95 9C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_warn_fear_indirect", "8B 95 A4 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_runaway",             "8B 95 6C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_warning_fear",        "8B 95 74 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_fear",                "8B 95 7C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_approach_fear",       "8B 95 8C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_fear_indirect",       "8B 95 34 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_warn_fear_indirect",  "8B 95 3C 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_runaway",         "8B 95 04 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_warning_fear",    "8B 95 0C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_fear",            "8B 95 14 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_approach_fear",   "8B 95 24 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_fear_indirect",   "8B 95 CC 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_warn_fear_ind",   "8B 95 D4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_battle_alarm_start",          "8B 95 7C 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_area",                "8B 95 EC 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_warning",            "8B 95 24 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_attack",             "8B 95 44 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_attack_reaction",    "8B 95 4C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_projectile_react",   "8B 95 2C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_projectile_strong",  "8B 95 34 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_help_witness",       "8B 95 74 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_warning",             "8B 95 04 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_warning",         "8B 95 9C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_impact_around",               "8B 95 5C 10 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_evade_trigger",               "8B 95 D4 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_battle",             "8B 95 4C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_must_battle",        "8B 95 44 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_battle",          "8B 95 DC 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_must_battle",     "8B 95 D4 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_battle",              "8B 95 44 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_must_battle",         "8B 95 3C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning",                     "8B 95 84 0D 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_battle_damage",               "8B 95 EC 0A 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_battle_hit",                  "8B 95 F4 0A 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_battle_first_aggro",          "8B 95 5C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_relay_battle_start",          "8B 95 C4 18 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_search_deadbody",    "8B 95 BC 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_search_deadbody",     "8B 95 9C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_search_deadbody", "8B 95 34 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_help_ally",          "8B 95 94 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_help_ally",           "8B 95 84 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_help_ally",       "8B 95 1C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_battle_knockout",             "8B 95 2C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_assassination",      "8B 95 3C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_criminal",           "8B 95 5C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_criminal_once",      "8B 95 64 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_buff",               "8B 95 8C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detected_buff_strong",        "8B 95 94 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_buff",                "8B 95 24 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_warning_buff_strong",         "8B 95 2C 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_buff",            "8B 95 BC 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_buff_strong",     "8B 95 C4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_detect_done_attention",       "8B 95 F4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_focus_char_start",            "8B 95 4C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_platform_shaken",             "8B 95 34 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_evade_stable_posture",        "8B 95 74 10 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_evade_blocked_area",          "8B 95 E4 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+            {"ai_ev_reaction_try_evade_path",     "8B 95 34 08 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"},
+        };
+        syms_.fear_ai_event_desc_count = 0;
+        for (size_t i = 0; i < ResolvedSpouseSymbols::kMaxFearAiEventDescs; ++i) {
+            size_t ev_hit = 0;
+            uintptr_t ev_desc = 0;
+            if (find_unique_pat(kFearAiEventPats[i].name, kFearAiEventPats[i].pat, ev_hit) &&
+                ev_hit + 0x0D <= code_sec.size &&
+                seh_resolve_rip_checked(code_bytes + ev_hit + 0x06, code_va + ev_hit + 0x06, kLeaRcxRip, 3, 3, 7, ev_desc) &&
+                is_in_module(ev_desc, module_base, image_size)) {
+                syms_.g_fear_ai_event_descs[syms_.fear_ai_event_desc_count++] = ev_desc;
+            }
+        }
+
+        // Client ActionChart (comps[+0x30] vt[240] / +0x780) cower triggers: OnWeaponOut (0x7036344) & OnAttackShakeNearby (0x7036360).
+        size_t ac_hit = 0;
+        uintptr_t ac_ev = 0;
+        if (find_unique_pat("ac_ev_on_weapon_out",
+                "8B 95 D0 08 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 25",
+                ac_hit) && ac_hit + 0x0D <= code_sec.size &&
+            seh_resolve_rip_checked(code_bytes + ac_hit + 0x06, code_va + ac_hit + 0x06, kLeaRcxRip, 3, 3, 7, ac_ev) &&
+            is_in_module(ac_ev, module_base, image_size)) {
+            syms_.g_ac_ev_weapon_out = ac_ev;
+        }
+        if (find_unique_pat("ac_ev_on_attack_shake_nearby",
+                "8B 95 08 09 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 25",
+                ac_hit) && ac_hit + 0x0D <= code_sec.size &&
+            seh_resolve_rip_checked(code_bytes + ac_hit + 0x06, code_va + ac_hit + 0x06, kLeaRcxRip, 3, 3, 7, ac_ev) &&
+            is_in_module(ac_ev, module_base, image_size)) {
+            syms_.g_ac_ev_attack_shake_nearby = ac_ev;
+        }
+    }
+
     // 20. Optional v1.6.0 AppearanceTableLoader manager singleton (g_appearance_mgr 0x70A6A28 at 0x30FEA90).
     if (find_unique_pat("g_appearance_mgr",
             "40 56 41 56 48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 8B F2 4C 8B F1 4C 8B 00 48 8B 06 49 8B 90 68 00 04 00",
@@ -3908,24 +12716,35 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
-    // 22b. Optional v1.9.12 IconInfoManager (g_icon_info_mgr 0x70A7088) & ItemPartInfoManager (g_item_part_mgr 0x70AD228)
-    // for Wardrobe real localized English names & 2D DDS preview icons.
+    // 22b. Optional v1.9.12 IconInfoManager (g_icon_info_mgr 0x70A7088 + IconInfoMgr::get 0x3F15E0)
+    // & ItemPartInfoManager (g_item_part_mgr 0x70AD228 + ItemPartInfoMgr::get 0x751C60)
+    // for Wardrobe & Gear real localized English names & 2D DDS preview icons.
     if (find_unique_pat("g_icon_info_mgr",
             "80 78 08 00 75 ?? 0F B7 48 70 EB ?? 41 8B CC 0F B7 D1 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D",
-            hit) && hit + 0x19 <= code_sec.size) {
+            hit) && hit + 0x1E <= code_sec.size) {
         uintptr_t icon_mgr = 0;
         if (seh_resolve_rip_checked(code_bytes + hit + 0x12, code_va + hit + 0x12, kMovRcxRip, 3, 3, 7, icon_mgr) &&
             is_in_module(icon_mgr, module_base, image_size)) {
             syms_.g_icon_info_mgr = reinterpret_cast<void**>(icon_mgr);
         }
+        uintptr_t fn_icon_get = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x19, code_va + hit + 0x19, kCallOp, 1, 1, 5, fn_icon_get) &&
+            is_in_range(fn_icon_get, code_va, code_sec.size)) {
+            syms_.fn_get_icon_info = fn_icon_get;
+        }
     }
     if (find_unique_pat("g_item_part_mgr",
             "41 8B 1F 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 48 8B 41 10 44 38 70 19 0F 85",
-            hit) && hit + 0x0C <= code_sec.size) {
+            hit) && hit + 0x11 <= code_sec.size) {
         uintptr_t item_part_mgr = 0;
         if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kMovRcxRip, 3, 3, 7, item_part_mgr) &&
             is_in_module(item_part_mgr, module_base, image_size)) {
             syms_.g_item_part_mgr = reinterpret_cast<void**>(item_part_mgr);
+        }
+        uintptr_t fn_part_get = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x0C, code_va + hit + 0x0C, kCallOp, 1, 1, 5, fn_part_get) &&
+            is_in_range(fn_part_get, code_va, code_sec.size)) {
+            syms_.fn_get_item_part_info = fn_part_get;
         }
     }
 
@@ -3977,6 +12796,36 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             hit)) {
         syms_.fn_npc_sell_store_on_open = code_va + hit;
     }
+    if (find_unique_pat("npc_store_buy_sell_exec",
+            "48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 60 FE FF FF",
+            hit)) {
+        syms_.fn_npc_store_buy_sell_exec = code_va + hit;
+    }
+    if (find_unique_pat("store_validate",
+            "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 D9 48 81 EC A0 00 00 00 49 8B D9",
+            hit) && hit + 0x18C <= code_sec.size) {
+        syms_.fn_store_validate = code_va + hit;
+        static constexpr uint8_t kMovEaxRip[2] = {0x8B, 0x05};
+        uintptr_t err_field = 0, err_stage = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x46, code_va + hit + 0x46, kMovEaxRip, 2, 2, 6, err_field) &&
+            is_in_module(err_field, module_base, image_size)) {
+            syms_.g_store_err_field = err_field;
+        }
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x186, code_va + hit + 0x186, kMovEaxRip, 2, 2, 6, err_stage) &&
+            is_in_module(err_stage, module_base, image_size)) {
+            syms_.g_store_err_stage = err_stage;
+        }
+    }
+    if (find_unique_pat("get_stage_type_info_call",
+            "48 8B 89 80 00 00 00 48 85 C9 74 4A 48 8B 01 FF 50 08 48 8B D8 E8 ?? ?? ?? ??",
+            hit) && hit + 0x1A <= code_sec.size) {
+        uintptr_t fn_ti = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x15, code_va + hit + 0x15, kCallOp, 1, 1, 5, fn_ti) &&
+            is_in_range(fn_ti, code_va, code_sec.size)) {
+            syms_.fn_get_stage_type_info = fn_ti;
+            g_store_hook_get_stage_type_info.store(fn_ti, std::memory_order_release);
+        }
+    }
     if (find_unique_pat("item_socket_on_open",
             "48 89 5C 24 08 57 48 83 EC 50 48 8B F9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84 ?? ?? ?? ?? 48 8B 1A 48 8B 43 08 48 8B 50 68 48 8B 42 20 0F B7 50 30 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 43 08 8B 58 60 48 8B 40 68 48 8B 48 20 0F B7 41 30 66 89 87 18 04 00 00",
             hit)) {
@@ -4010,6 +12859,15 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             "48 89 5C 24 08 57 48 81 EC 90 00 00 00 48 8B FA 48 8B D9 48 85 D2 0F 84",
             hit)) {
         syms_.fn_is_ui_view_open = code_va + hit;
+    }
+    if (find_unique_pat("fn_region_to_warehouse_key",
+            "0F B7 95 F0 01 00 00 48 8D 4C 24 60 E8 ?? ?? ?? ?? B8 FF FF 00 00 0F B7 5C 24 60 66 3B C3",
+            hit) && hit + 0x11 <= code_sec.size) {
+        uintptr_t fn_r2w = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x0C, code_va + hit + 0x0C, kCallOp, 1, 1, 5, fn_r2w) &&
+            is_in_engine_code(syms_, fn_r2w)) {
+            syms_.fn_region_to_warehouse_key = fn_r2w;
+        }
     }
 
     // 25. Optional v1.9.3 LoadingManager load_state offset + terminal state (0x254, term=25 on v2.07.01).
@@ -4079,12 +12937,16 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         const uintptr_t t_off = nax::resolve_rip_relative(code_bytes + hit + 0x25, code_va + hit + 0x25, 3, 7);
         const uintptr_t fn_tick = nax::resolve_rip_relative(code_bytes + hit + 0x37, code_va + hit + 0x37, 1, 5);
         const uintptr_t stat_cfg = nax::resolve_rip_relative(code_bytes + hit + 0x3F, code_va + hit + 0x3F, 3, 7);
+        const uintptr_t stat_cfg_alt = nax::resolve_rip_relative(code_bytes + hit + 0x4A, code_va + hit + 0x4A, 4, 8);
         if (is_in_range(t_off, module_base, image_size) &&
             is_in_range(fn_tick, code_va, code_sec.size) &&
             is_in_range(stat_cfg, module_base, image_size)) {
             syms_.g_time_offset = t_off;
             syms_.fn_get_tick_time = fn_tick;
             syms_.g_stat_config = reinterpret_cast<void**>(stat_cfg);
+            if (is_in_range(stat_cfg_alt, module_base, image_size)) {
+                syms_.g_stat_config_alt = reinterpret_cast<void**>(stat_cfg_alt);
+            }
         }
     }
     if (find_unique_pat("hp_stat_calls",
@@ -4137,8 +12999,206 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         }
     }
 
+    // 31. Optional v2.0.1 Native Client VFX Spawner (EffectInfoManager + ClientSceneEffectCtrl, zero code patches).
+    if (find_unique_pat("witch_client_vfx_builder",
+            "48 8D 8D B0 01 00 00 E8 ?? ?? ?? ?? 90 41 0F B7 17 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "4C 8B 0D ?? ?? ?? ?? 48 85 C0 4C 0F 45 C8 4C 8B C7 48 8D 8D B0 01 00 00 E8 ?? ?? ?? ?? "
+            "48 8D 44 24 48 48 89 44 24 20 4C 8D 0D ?? ?? ?? ?? 4C 8D 44 24 58 48 8D 54 24 48 "
+            "48 8D 8D B0 01 00 00 E8 ?? ?? ?? ??",
+            hit) && hit + 0x61 <= code_sec.size) {
+        uintptr_t fn_ctor = 0, eff_mgr = 0, fn_get_eff = 0, fn_init = 0, fn_set_xf = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x07, code_va + hit + 0x07, kCallOp, 1, 1, 5, fn_ctor) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x11, code_va + hit + 0x11, kMovRcxRip, 3, 3, 7, eff_mgr) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x18, code_va + hit + 0x18, kCallOp, 1, 1, 5, fn_get_eff) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x35, code_va + hit + 0x35, kCallOp, 1, 1, 5, fn_init) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x5C, code_va + hit + 0x5C, kCallOp, 1, 1, 5, fn_set_xf) &&
+            is_in_range(fn_ctor, code_va, code_sec.size) &&
+            is_in_module(eff_mgr, module_base, image_size) &&
+            is_in_range(fn_get_eff, code_va, code_sec.size) &&
+            is_in_range(fn_init, code_va, code_sec.size) &&
+            is_in_range(fn_set_xf, code_va, code_sec.size)) {
+            syms_.fn_effect_desc_ctor = fn_ctor;
+            syms_.g_effect_info_mgr = reinterpret_cast<void**>(eff_mgr);
+            syms_.fn_get_effect_info_by_idx = fn_get_eff;
+            syms_.fn_effect_desc_init_from_info = fn_init;
+            syms_.fn_effect_desc_set_transform = fn_set_xf;
+        }
+    }
+    if (find_unique_pat("witch_client_vfx_add",
+            "E8 ?? ?? ?? ?? C6 85 10 02 00 00 00 8B 03 89 45 10 33 DB 89 5D 14 "
+            "48 8B 44 24 50 48 8B 08 48 8D 55 10 48 8B 49 60 E8 ?? ?? ?? ??",
+            hit) && hit + 0x2B <= code_sec.size) {
+        uintptr_t fn_add = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x26, code_va + hit + 0x26, kCallOp, 1, 1, 5, fn_add) &&
+            is_in_range(fn_add, code_va, code_sec.size)) {
+            syms_.fn_client_add_effect_entry = fn_add;
+        }
+    }
+    if (find_unique_pat("witch_client_vfx_dtor_remove",
+            "48 8D 4D 28 E8 ?? ?? ?? ?? EB 46 49 8D 42 08 48 85 C0 0F 84 0D FF FF FF "
+            "BA FF FF 00 00 0F B7 CA 66 3B 10 66 0F 45 08 E9 ?? ?? ?? ?? "
+            "48 8B 44 24 50 48 8B 00 48 8B 48 60 48 85 C9 74 12 "
+            "48 8D 53 0C 48 03 D6 41 B1 01 45 33 C0 E8 ?? ?? ?? ??",
+            hit) && hit + 0x4F <= code_sec.size) {
+        uintptr_t fn_dtor = 0, fn_rem = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x04, code_va + hit + 0x04, kCallOp, 1, 1, 5, fn_dtor) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x4A, code_va + hit + 0x4A, kCallOp, 1, 1, 5, fn_rem) &&
+            is_in_range(fn_dtor, code_va, code_sec.size) &&
+            is_in_range(fn_rem, code_va, code_sec.size)) {
+            syms_.fn_effect_desc_dtor = fn_dtor;
+            syms_.fn_client_remove_effect = fn_rem;
+        }
+    }
+    if (find_unique_pat("witch_client_vfx_push50",
+            "49 8B 46 68 4C 8B 60 60 41 8B 54 24 58 41 39 54 24 5C 77 0A 49 8D 4C 24 50 E8 ?? ?? ?? ?? "
+            "41 8B 44 24 58 48 69 C8 E8 01 00 00 49 03 4C 24 50 48 8D 95 F0 05 00 00 E8 ?? ?? ?? ?? "
+            "41 FF 44 24 58 49 8B 4C 24 08 48 8B 01 41 B0 01 B2 05 FF 90 B0 01 00 00",
+            hit) && hit + 0x53 <= code_sec.size) {
+        uintptr_t fn_grow = 0, fn_move = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x19, code_va + hit + 0x19, kCallOp, 1, 1, 5, fn_grow) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x36, code_va + hit + 0x36, kCallOp, 1, 1, 5, fn_move) &&
+            is_in_range(fn_grow, code_va, code_sec.size) &&
+            is_in_range(fn_move, code_va, code_sec.size)) {
+            syms_.fn_effect_vec_grow_50 = fn_grow;
+            syms_.fn_effect_desc_move_ctor = fn_move;
+        }
+    }
+    if (find_unique_pat("native_anim_mgr_load",
+            "48 8B 05 ?? ?? ?? ?? 48 8B 48 18 48 8B 99 18 10 00 00 48 8D 55 30 48 8D 4D 48 "
+            "E8 ?? ?? ?? ?? 90 C6 44 24 28 01 44 88 7C 24 20 45 0F B6 CC 4C 8D 45 48 "
+            "48 8D 55 E0 48 8B CB E8 ?? ?? ?? ?? 90 48 8D 45 48 48 89 45 E8 48 8D 4D 48 "
+            "E8 ?? ?? ?? ?? 45 0F B6 7E 38 48 8B 5D E0 48 85 DB 74 12 41 80 FF 02 7D 0C "
+            "41 0F B6 D7 48 8B CB E8 ?? ?? ?? ?? "
+            "49 8B 4E 30 48 85 C9 74 0F 41 0F B6 56 38 80 FA 02 7D 05 E8 ?? ?? ?? ??",
+            hit) && hit + 0x88 <= code_sec.size) {
+        uintptr_t g_res = 0, fn_path = 0, fn_load = 0, fn_pdtor = 0, fn_addref = 0, fn_remref = 0;
+        const uint8_t kMovRax[3] = {0x48, 0x8B, 0x05};
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x00, code_va + hit + 0x00, kMovRax, 3, 3, 7, g_res) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_path) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x39, code_va + hit + 0x39, kCallOp, 1, 1, 5, fn_load) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x4B, code_va + hit + 0x4B, kCallOp, 1, 1, 5, fn_pdtor) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x6B, code_va + hit + 0x6B, kCallOp, 1, 1, 5, fn_addref) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x83, code_va + hit + 0x83, kCallOp, 1, 1, 5, fn_remref) &&
+            is_in_range(g_res, module_base, image_size) &&
+            is_in_range(fn_path, code_va, code_sec.size) &&
+            is_in_range(fn_load, code_va, code_sec.size) &&
+            is_in_range(fn_pdtor, code_va, code_sec.size) &&
+            is_in_range(fn_addref, code_va, code_sec.size) &&
+            is_in_range(fn_remref, code_va, code_sec.size)) {
+            syms_.g_resource_root = reinterpret_cast<void**>(g_res);
+            syms_.fn_make_pa_path = fn_path;
+            syms_.fn_anim_mgr_load = fn_load;
+            syms_.fn_pa_path_dtor = fn_pdtor;
+            syms_.fn_anim_res_add_load_ref = fn_addref;
+            syms_.fn_anim_res_remove_load_ref = fn_remref;
+        }
+    }
+    if (find_unique_pat("native_anim_ctrl_play",
+            "48 8D 4C 24 70 E8 ?? ?? ?? ?? 90 C6 44 24 70 00 48 8B 87 10 02 00 00 48 85 C0 74 06 "
+            "80 78 15 01 75 39 48 8B 8F A8 00 00 00 48 8B 41 18 48 89 44 24 30 48 8B 41 20 48 89 44 24 38 "
+            "0F B6 41 28 48 8B 4C C4 30 48 8B 41 68 48 85 C0 74 23 80 78 15 01 74 1D 48 8B CF E8 ?? ?? ?? ?? "
+            "41 B0 01 48 8D 54 24 70 48 8B 8F 10 02 00 00 E8 ?? ?? ?? ?? 90 48 8D 45 F8 48 89 85 E0 00 00 00 "
+            "48 8D 4D F8 E8 ?? ?? ?? ??",
+            hit) && hit + 0x84 <= code_sec.size) {
+        uintptr_t fn_dctor = 0, fn_ensure = 0, fn_play = 0, fn_rel = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x05, code_va + hit + 0x05, kCallOp, 1, 1, 5, fn_dctor) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x56, code_va + hit + 0x56, kCallOp, 1, 1, 5, fn_ensure) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x6A, code_va + hit + 0x6A, kCallOp, 1, 1, 5, fn_play) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x7F, code_va + hit + 0x7F, kCallOp, 1, 1, 5, fn_rel) &&
+            is_in_range(fn_dctor, code_va, code_sec.size) &&
+            is_in_range(fn_ensure, code_va, code_sec.size) &&
+            is_in_range(fn_play, code_va, code_sec.size) &&
+            is_in_range(fn_rel, code_va, code_sec.size)) {
+            syms_.fn_play_anim_desc_ctor = fn_dctor;
+            syms_.fn_char_scene_ensure_anim_ctrl = fn_ensure;
+            syms_.fn_anim_ctrl_play = fn_play;
+            syms_.fn_counted_ptr_release = fn_rel;
+        }
+    }
+    if (find_unique_pat("native_anim_sub210_play",
+            "48 8B 89 10 02 00 00 45 0F B6 4F 18 45 8B C2 48 8D 55 80 48 8B 89 10 02 00 00 E8 ?? ?? ?? ??",
+            hit) && hit + 0x1F <= code_sec.size) {
+        uintptr_t fn_sub210 = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_sub210) &&
+            is_in_range(fn_sub210, code_va, code_sec.size)) {
+            syms_.fn_anim_sub210_play = fn_sub210;
+        }
+    }
+
+    // 32. Optional v2.1.0 SpawnType = 1 Mercenary / Combat Witch Companion Pipeline (zero code patches).
+    if (find_unique_pat("merc_alloc_ctor",
+            "BA 10 00 00 00 B9 18 05 00 00 41 80 7D 00 00 74 07 E8 ?? ?? ?? ?? EB 05 E8 ?? ?? ?? ?? 48 8B D8 48 85 C0",
+            hit) && hit + 0x20 <= code_sec.size) {
+        uintptr_t fn_a = 0, fn_b = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x11, code_va + hit + 0x11, kCallOp, 1, 1, 5, fn_a) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x18, code_va + hit + 0x18, kCallOp, 1, 1, 5, fn_b) &&
+            is_in_range(fn_a, code_va, code_sec.size) &&
+            is_in_range(fn_b, code_va, code_sec.size)) {
+            syms_.fn_pa_alloc_a = fn_a;
+            syms_.fn_pa_alloc_b = fn_b;
+        }
+    }
+    if (find_unique_pat("merc_param_set_pos_char",
+            "4C 8D 85 04 01 00 00 48 8D 95 14 01 00 00 48 8B CB E8 ?? ?? ?? ?? 41 8B 16 48 8B CB E8 ?? ?? ?? ?? "
+            "48 8B 4D 38 8B 41 60 89 83 F0 03 00 00",
+            hit) && hit + 0x28 <= code_sec.size) {
+        uintptr_t fn_pos = 0, fn_chr = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x11, code_va + hit + 0x11, kCallOp, 1, 1, 5, fn_pos) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x1C, code_va + hit + 0x1C, kCallOp, 1, 1, 5, fn_chr) &&
+            is_in_range(fn_pos, code_va, code_sec.size) &&
+            is_in_range(fn_chr, code_va, code_sec.size)) {
+            syms_.fn_spawn_param_set_pos = fn_pos;
+            syms_.fn_spawn_param_set_char_key = fn_chr;
+        }
+    }
+    if (find_unique_pat("fn_spawn_param_ctor",
+            "4C 8B DC 49 89 5B 18 49 89 53 10 49 89 4B 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B F9 "
+            "48 8D 05 ?? ?? ?? ?? 48 89 01 41 BE FF FF 00 00",
+            hit)) {
+        syms_.fn_spawn_param_ctor = code_va + hit;
+    }
+    if (find_unique_pat("fn_get_server_field",
+            "48 89 54 24 10 53 48 83 EC 30 48 8B DA C7 44 24 20 00 00 00 00 48 8B 41 68 48 8B 88 A0 01 00 00 "
+            "48 81 C1 18 05 00 00 E8 ?? ?? ?? ??",
+            hit)) {
+        syms_.fn_get_server_field = code_va + hit;
+    }
+    if (find_unique_pat("fn_actor_ref_dtor",
+            "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B F1 80 79 10 00 74 74 48 8B 79 08 80 79 11 00 "
+            "75 0E 48 8B 07 48 8B CF FF 50 08",
+            hit)) {
+        syms_.fn_actor_ref_dtor = code_va + hit;
+    }
+    if (find_unique_pat("lt_out_actor_vec",
+            "48 8D 4D 30 E8 ?? ?? ?? ?? 90 48 89 7D 20 48 8D 45 20 48 89 45 E0 44 89 65 E8 48 8B 4D 10 48 8B 01 "
+            "4C 8D 4D 30 4C 8D 45 E0 48 8D 54 24 60 FF 90 88 00 00 00 8B 00 85 C0 74 0F 41 89 45 00 "
+            "48 8D 4D 30 E8 ?? ?? ?? ??",
+            hit) && hit + 0x47 <= code_sec.size) {
+        uintptr_t fn_init = 0, fn_dtor = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x04, code_va + hit + 0x04, kCallOp, 1, 1, 5, fn_init) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x42, code_va + hit + 0x42, kCallOp, 1, 1, 5, fn_dtor) &&
+            is_in_range(fn_init, code_va, code_sec.size) &&
+            is_in_range(fn_dtor, code_va, code_sec.size)) {
+            syms_.fn_out_actor_vec_init = fn_init;
+            syms_.fn_out_actor_vec_dtor = fn_dtor;
+        }
+    }
+    if (find_unique_pat("lt_unspawn_despawn",
+            "44 8B 0D ?? ?? ?? ?? 41 B0 02 48 8D 94 24 10 01 00 00 48 8B CD E8 ?? ?? ?? ?? 44 89 3E",
+            hit) && hit + 0x1A <= code_sec.size) {
+        uintptr_t g_reason = 0, fn_desp = 0;
+        const uint8_t kMovR9dRip[3] = {0x44, 0x8B, 0x0D};
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x00, code_va + hit + 0x00, kMovR9dRip, 3, 3, 7, g_reason) &&
+            seh_resolve_rip_checked(code_bytes + hit + 0x15, code_va + hit + 0x15, kCallOp, 1, 1, 5, fn_desp) &&
+            is_in_module(g_reason, module_base, image_size) &&
+            is_in_range(fn_desp, code_va, code_sec.size)) {
+            syms_.g_unspawn_reason_ptr = reinterpret_cast<const uint32_t*>(g_reason);
+            syms_.fn_server_actor_despawn = fn_desp;
+        }
+    }
+
     nax::Logger::instance().info(
-        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d lipKiss=%d hpSensor=%d weatherSensor=%d timeSensor=%d cutsceneSensor=%d (section='%s' rva=0x%X size=0x%zX)",
+        "Capabilities: charTables=%d liveDynamicGuard=%d serverMirror=%d summonSpouse=%d affectionBuff=%d nativeBarks=%d equipWeapon=%d combatCtrl=%d rideTogether=%d wardrobe=%d openShop=%d sellShop=%d workshop=%d lipKiss=%d hpSensor=%d weatherSensor=%d timeSensor=%d cutsceneSensor=%d clientVfx=%d nativeAnim=%d witchCombatAlly=%d (section='%s' rva=0x%X size=0x%zX)",
         syms_.can_patch_char_tables() ? 1 : 0,
         syms_.can_run_live_dynamic_guard() ? 1 : 0,
         syms_.can_dispatch_server_dynamic_guard() ? 1 : 0,
@@ -4157,6 +13217,9 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
         syms_.can_read_actor_weather() ? 1 : 0,
         syms_.can_read_ingame_time() ? 1 : 0,
         syms_.can_detect_cutscene() ? 1 : 0,
+        syms_.can_spawn_client_vfx() ? 1 : 0,
+        syms_.can_play_native_witch_anims() ? 1 : 0,
+        syms_.can_spawn_witch_combat_ally() ? 1 : 0,
         code_sec.name,
         code_sec.rva,
         code_sec.size);
@@ -4171,11 +13234,63 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
     return true;
 }
 
-void SpouseJobsBridge::notify_shutdown() noexcept {
-    exit_spouse_shop_session(false);
-    stop_lip_kiss_and_restore_hooks();
-    spouse_voice_player().stop();
+void SpouseJobsBridge::notify_process_detach_lockfree() noexcept {
+    // Pure lock-free atomic disarms safe under Windows Loader Lock (DLL_PROCESS_DETACH with lpv_reserved != nullptr).
     g_server_shutdown.store(true, std::memory_order_release);
+    g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+    g_spouse_shop_server_bridge_wanted.store(false, std::memory_order_release);
+    g_spouse_shop_server_bridge_target_key.store(0u, std::memory_order_release);
+    g_live_witch_combat_active_key.store(0u, std::memory_order_release);
+    g_ac_self_player_key.store(0u, std::memory_order_release);
+    g_affection_buff_enabled.store(false, std::memory_order_release);
+    g_spouse_speak_hook_enabled.store(false, std::memory_order_release);
+    g_real_lip_kiss_enabled.store(false, std::memory_order_release);
+}
+
+void SpouseJobsBridge::notify_shutdown() noexcept {
+    g_server_shutdown.store(true, std::memory_order_release);
+    g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+    g_spouse_shop_server_bridge_wanted.store(false, std::memory_order_release);
+    g_spouse_shop_server_bridge_target_key.store(0u, std::memory_order_release);
+    exit_spouse_shop_session(false, false);
+    seh_bind_or_restore_workshop_region_key(syms_, false);
+    seh_bind_or_restore_workshop_add_socket_flag(syms_, kInvalidIndex16, false);
+    // Never acquire server actor locks or call server buff removal from bootstrap_thread during shutdown.
+    seh_restore_server_store_stage_bridge(syms_, 0u, false);
+    seh_restore_suppressed_detect_by_key(syms_, 0u, false);
+    seh_restore_spouse_able5_hook_global();
+    lock_live_witch_combat();
+    g_live_witch_combat_state = LiveWitchCombatBackup{};
+    g_live_witch_combat_active_key.store(0u, std::memory_order_release);
+    unlock_live_witch_combat();
+    g_observed_live_witch_diag.store(0u, std::memory_order_relaxed);
+    g_observed_live_witch_equip_diag.store(0ull, std::memory_order_relaxed);
+    g_observed_live_witch_sv_vals_diag.store(0ull, std::memory_order_relaxed);
+    // Lock-free, loader-lock-safe restore of all patched Witch CharacterInfo fields (+0x78/+0x7A/+0x8C/+0x98/+0xD8/+0xE0/+0x228/+0x298) on direct shutdown.
+    force_abort_witch_combat_swap(false, 0u);
+    const size_t wcnt = witch_patched_count_.load(std::memory_order_acquire);
+    for (size_t wi = 0; wi < wcnt && wi < witch_patched_ptrs_.size(); ++wi) {
+        if (witch_patched_ptrs_[wi] != nullptr) {
+            seh_apply_witch_brave_combat_fields(*witch_patched_ptrs_[wi], false, nullptr);
+        }
+    }
+    pending_gear_resummon_after_ms_ = 0;
+    pending_gear_resummon_auto_follow_ = false;
+    was_married_for_combat_ = false;
+    g_ac_self_player_key.store(0u, std::memory_order_release);
+    seh_restore_store_buy_sell_vtable_hooks();
+    seh_restore_detect_target_vtable_hook();
+    seh_restore_ai_actor_fear_vtable_hook();
+    seh_restore_all_ai_state_ignore_lists(true);
+    seh_restore_all_action_chart_fear_vtable_hooks();
+    for (size_t i = 0; i < kWitchNativeAnimCount; ++i) {
+        g_witch_native_anim_res[i] = nullptr;
+        g_witch_native_anim_requested[i] = false;
+    }
+    g_witch_native_anim_logged = false;
+    // Disarm PoseModifier hooks lock-free without traversing potentially torn-down client actor tables under Loader Lock.
+    stop_lip_kiss_and_restore_hooks(false);
+    spouse_voice_player().stop();
     g_affection_buff_enabled.store(false, std::memory_order_release);
     g_spouse_speak_hook_enabled.store(false, std::memory_order_release);
     g_real_lip_kiss_enabled.store(false, std::memory_order_release);
@@ -4192,7 +13307,42 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
     wardrobe_overlay_.set_visible(false);
-    exit_spouse_shop_session(false);
+    g_server_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_spouse_shop_server_bridge_wanted.store(false, std::memory_order_release);
+    g_spouse_shop_server_bridge_target_key.store(0u, std::memory_order_release);
+    exit_spouse_shop_session(false, false);
+    seh_bind_or_restore_workshop_region_key(syms_, false);
+    seh_bind_or_restore_workshop_add_socket_flag(syms_, kInvalidIndex16, false);
+    // Never look up or write-lock ServerActors from the client simulation thread during world exit/logout,
+    // which deadlocks the embedded server shard teardown on the Exit loading screen.
+    seh_restore_server_store_stage_bridge(syms_, 0u, false);
+    seh_restore_suppressed_detect_by_key(syms_, 0u, false);
+    seh_restore_spouse_able5_hook_global();
+    seh_release_witch_native_anims(syms_);
+    lock_live_witch_combat();
+    g_live_witch_combat_state = LiveWitchCombatBackup{};
+    g_live_witch_combat_active_key.store(0u, std::memory_order_release);
+    unlock_live_witch_combat();
+    g_observed_live_witch_diag.store(0u, std::memory_order_relaxed);
+    g_observed_live_witch_equip_diag.store(0ull, std::memory_order_relaxed);
+    g_observed_live_witch_sv_vals_diag.store(0ull, std::memory_order_relaxed);
+    // Lock-free, loader-lock-safe restore of all patched Witch CharacterInfo fields (+0x78/+0x7A/+0x8C/+0x98/+0xD8/+0xE0/+0x228/+0x298) on direct shutdown.
+    force_abort_witch_combat_swap(false, 0u);
+    const size_t wcnt = witch_patched_count_.load(std::memory_order_acquire);
+    for (size_t wi = 0; wi < wcnt && wi < witch_patched_ptrs_.size(); ++wi) {
+        if (witch_patched_ptrs_[wi] != nullptr) {
+            seh_apply_witch_brave_combat_fields(*witch_patched_ptrs_[wi], false, nullptr);
+        }
+    }
+    pending_gear_resummon_after_ms_ = 0;
+    pending_gear_resummon_auto_follow_ = false;
+    was_married_for_combat_ = false;
+    g_ac_self_player_key.store(0u, std::memory_order_release);
+    seh_restore_store_buy_sell_vtable_hooks();
+    seh_restore_detect_target_vtable_hook();
+    seh_restore_ai_actor_fear_vtable_hook();
+    seh_restore_all_ai_state_ignore_lists(true);
+    seh_restore_all_action_chart_fear_vtable_hooks();
     stop_lip_kiss_and_restore_hooks();
     for (auto& t : service_ui_targets_) {
         t.discovered = false;
@@ -4224,17 +13374,50 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     last_mind_decision_reason_.clear();
     last_mind_hud_push_ms_ = 0;
     last_mind_aggro_probe_ms_ = 0;
+    last_panic_clear_log_ms_ = 0;
+    last_fear_detect_log_ms_ = 0;
+    last_logged_unblocked_ai_seen_ = 0;
+    last_unblocked_ai_seen_actor_key_ = 0;
+    last_combat_probe_diag_log_ms_ = 0;
+    last_fear_restore_req_ms_ = 0;
+    witch_spells_verified_with_hp_id_ = false;
+    last_witch_magic_ms_ = 0;
+    last_witch_magic_attempt_ms_ = 0;
+    last_witch_heal_ms_ = 0;
+    last_witch_buff_ms_ = 0;
+    clear_witch_combat_anim_state();
+    g_observed_primary_enemy_key.store(0u, std::memory_order_relaxed);
     mind_hold_back_until_ms_ = 0;
     has_seen_combat_mode_ = false;
     last_seen_combat_mode_ = SpouseCombatMode::Fight;
     logged_mind_sensors_once_ = false;
     cutscene_suppressed_ = false;
+    pause_menu_active_ = false;
     cutscene_ended_ms_ = 0;
     last_ui_mode_ = 0xFFu;
     last_cutscene_id_ = 0;
     last_quest_dialog_idx_ = kInvalidIndex16;
     g_observed_enemy_count.store(0u, std::memory_order_relaxed);
     g_observed_enemy_count_ms.store(0u, std::memory_order_relaxed);
+    g_last_calm_follow_ai_ms.store(0u, std::memory_order_relaxed);
+    g_observed_combat_candidates.store(0u, std::memory_order_relaxed);
+    g_observed_actor_vec_counts.store(0ull, std::memory_order_relaxed);
+    g_observed_spouse_detect_diag.store(0ull, std::memory_order_relaxed);
+    g_observed_combat_probe_diag.store(0ull, std::memory_order_relaxed);
+    g_observed_stage_diag_player.store(0ull, std::memory_order_relaxed);
+    g_observed_stage_diag_spouse.store(0ull, std::memory_order_relaxed);
+    g_ac_total_calls.store(0u, std::memory_order_relaxed);
+    g_ac_seen_event_count.store(0u, std::memory_order_release);
+    for (size_t i = 0; i < kMaxAcSeenEvents; ++i) {
+        g_ac_seen_events[i].store(0ull, std::memory_order_relaxed);
+    }
+    write_spouse_fear_diag(SpouseFearDiagSnap{});
+    calm_detect_reaction_idx_ = kInvalidIndex16;
+    calm_detect_reaction_key_ = kInvalidIndex16;
+    calm_detect_probed_ = false;
+    spouse_shop_bound_actor_key_ = 0;
+    spouse_shop_server_stage_bridged_ = false;
+    last_shop_server_bridge_refresh_ms_ = 0;
     native_dialog_pool_ = NativeDialogTypePool{};
     spouse_was_near_for_greeting_ = false;
     pending_summon_banter_ = false;
@@ -4256,6 +13439,14 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     last_summon_ms_ = 0;
     last_follow_toggle_ms_ = 0;
     spouse_following_ = false;
+    spouse_far_since_ms_ = 0u;
+    last_auto_warp_ms_ = 0u;
+    auto_catchup_consecutive_warps_ = 0u;
+    auto_catchup_respawn_due_ms_ = 0u;
+    g_gear_icon_pending_count.store(0u, std::memory_order_release);
+    g_gear_icon_pending_cursor.store(0u, std::memory_order_release);
+    g_gear_icons_ready_refresh.store(false, std::memory_order_release);
+    g_gear_icon_tid_logged.store(false, std::memory_order_release);
     cached_weapon_item_key_ = 0;
     cached_weapon_item_idx_ = kInvalidIndex16;
     last_equipped_actor_key_ = 0;
@@ -4328,6 +13519,57 @@ bool SpouseJobsBridge::update_world_readiness(uint64_t now_ms, bool& out_world_r
     }
     out_world_ready = ((now_ms - world_ready_since_ms_) >= kPostLoadSettleMs);
     return true;
+}
+
+struct PathACharInfoRow {
+    uint8_t actor_type = 0;
+    uint8_t is_marriageable = 0;
+    uint8_t battle_order = 0;
+    uint8_t gender = 0;
+    uint16_t det60 = 0xFFFFu;
+    uint16_t ac78 = 0xFFFFu;
+    uint16_t ac7a = 0xFFFFu;
+    uint16_t fac80 = 0xFFFFu;
+    uint16_t sock84 = 0xFFFFu;
+    uint16_t ac8c = 0xFFFFu;
+    uint16_t ac98 = 0xFFFFu;
+    uint16_t eq9e = 0xFFFFu;
+    uint32_t cc = 0;
+    uint32_t d8 = 0;
+    uint32_t e0 = 0;
+    uint32_t fc = 0;
+    uint32_t sv230_cnt = 0;
+    uint16_t w260 = 0xFFFFu;
+    uint32_t eq2a0_cnt = 0;
+};
+
+static bool seh_read_path_a_char_row(const uint8_t* cp, PathACharInfoRow& out) noexcept {
+    out = PathACharInfoRow{};
+    if (!cp || reinterpret_cast<uintptr_t>(cp) < 0x10000u) return false;
+    __try {
+        out.actor_type = cp[0x01u];
+        out.is_marriageable = cp[0x20u];
+        out.battle_order = cp[0x23u];
+        out.gender = cp[0x53u];
+        out.det60 = *reinterpret_cast<const uint16_t*>(cp + 0x60u);
+        out.ac78 = *reinterpret_cast<const uint16_t*>(cp + 0x78u);
+        out.ac7a = *reinterpret_cast<const uint16_t*>(cp + 0x7Au);
+        out.fac80 = *reinterpret_cast<const uint16_t*>(cp + 0x80u);
+        out.sock84 = *reinterpret_cast<const uint16_t*>(cp + 0x84u);
+        out.ac8c = *reinterpret_cast<const uint16_t*>(cp + 0x8Cu);
+        out.ac98 = *reinterpret_cast<const uint16_t*>(cp + 0x98u);
+        out.eq9e = *reinterpret_cast<const uint16_t*>(cp + 0x9Eu);
+        out.cc = *reinterpret_cast<const uint32_t*>(cp + 0xCCu);
+        out.d8 = *reinterpret_cast<const uint32_t*>(cp + 0xD8u);
+        out.e0 = *reinterpret_cast<const uint32_t*>(cp + 0xE0u);
+        out.fc = *reinterpret_cast<const uint32_t*>(cp + 0xFCu);
+        out.sv230_cnt = *reinterpret_cast<const uint32_t*>(cp + 0x230u);
+        out.w260 = *reinterpret_cast<const uint16_t*>(cp + 0x260u);
+        out.eq2a0_cnt = *reinterpret_cast<const uint32_t*>(cp + 0x2A0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool SpouseJobsBridge::build_static_catalog_once() {
@@ -4472,15 +13714,101 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     // Scan CharacterInfoManager for all marriageable NPCs carrying an NpcInfo job or store.
     catalog_.clear();
     catalog_by_char_idx_.clear();
+    witch_patched_count_.store(0u, std::memory_order_release);
+    witch_patched_ptrs_.fill(nullptr);
     patched_entries_.clear();
 
     const uint32_t char_limit = std::min<uint32_t>(char_view.count, 0xFFFEu);
+    witch_combat_patch_ = {};
+    combat_witch_char_info_ptr_ = nullptr;
+    combat_witch_char_idx_ = kInvalidIndex16;
+    combat_witch_char_key_ = 0u;
+    combat_witch_orig_appearance_8e_ = kInvalidIndex16;
+    combat_witch_orig_faction_80_ = kInvalidIndex16;
+    combat_witch_orig_name_110_ = nullptr;
+    graymane_faction_80_ = kInvalidIndex16;
+    combat_witch_donor_name_.clear();
+    int combat_donor_prio = 0;
+    uint16_t ally_faction_80 = kInvalidIndex16;
+    int witch_ref_priority = 0;
+    uint32_t witch_ref_idx = 0u;
+    std::string witch_ref_name;
     size_t witch_count = 0;
     for (uint32_t i = 0; i < char_limit; ++i) {
         uint32_t ckey = 0;
         const uint8_t* nm_obj = nullptr;
         uint8_t* cp = nullptr;
         if (!seh_read_info_entry(char_view, i, ckey, nm_obj, cp)) continue;
+
+        if (cp && nm_obj) {
+            const std::string ref_name = read_pa_str(nm_obj);
+            if (ally_faction_80 == kInvalidIndex16 && (ref_name == "Witch" || ref_name == "Kliff")) {
+                WitchCombatRuntimePatch fac_probe{};
+                if (seh_read_witch_combat_source_fields(cp, fac_probe) && fac_probe.has_faction) {
+                    ally_faction_80 = fac_probe.faction_80;
+                    graymane_faction_80_ = fac_probe.faction_80;
+                }
+            }
+            int donor_rank = 0;
+            if (ref_name == "NHW_WhiteCrow_Witch_6622") donor_rank = 10;
+            else if (ref_name == "NHW_Unique_TarivSorcerer") donor_rank = 9;
+            else if (ref_name == "NHW_Witch_3611" || ref_name == "NHW_Witch_3624" || ref_name == "NHW_Witch_3758") donor_rank = 8;
+            else if (ref_name == "NHW_Unique_Damian_OneHandRapier_404") donor_rank = 7;
+            else if (ref_name == "NHW_Wandering_Mercenary_OneHandSword_50811") donor_rank = 6;
+            else if (ref_name == "NHW_Wandering_Mercenary_DualDagger_50819") donor_rank = 5;
+            else if (ref_name == "NHW_Wandering_Mercenary_OneHandBow_54611") donor_rank = 4;
+            else if (ref_name == "NHW_Wandering_Mercenary_TwoHandSpear_50823") donor_rank = 3;
+            else if (ref_name == "Witch") donor_rank = 1;
+            if (donor_rank > 0) {
+                PathACharInfoRow drow{};
+                if (seh_read_path_a_char_row(cp, drow)) {
+                    const bool is_real_combat_npc =
+                        (drow.actor_type != 1u) && (drow.battle_order < 3u) &&
+                        (drow.ac78 != kInvalidIndex16) && (drow.eq2a0_cnt > 0u);
+                    const int eff_prio = is_real_combat_npc ? (donor_rank + 100) : donor_rank;
+                    nax::Logger::instance().info(
+                        "WitchCombatDonor candidate: '%s' idx=%u key=%u type=%u bo=%u fac=%u ac78=0x%X eqCnt=%u realCombat=%d",
+                        ref_name.c_str(), i, ckey,
+                        static_cast<unsigned>(drow.actor_type),
+                        static_cast<unsigned>(drow.battle_order),
+                        static_cast<unsigned>(drow.fac80),
+                        static_cast<unsigned>(drow.ac78),
+                        drow.eq2a0_cnt,
+                        is_real_combat_npc ? 1 : 0);
+                    if (eff_prio > combat_donor_prio) {
+                        uint16_t app8e = kInvalidIndex16;
+                        seh_read_u16_at_offset(cp, 0x8Eu, app8e);
+                        void* name110 = nullptr;
+                        seh_read_ptr_at_offset(cp, 0x110u, name110);
+                        combat_donor_prio = eff_prio;
+                        combat_witch_char_info_ptr_ = cp;
+                        combat_witch_char_idx_ = static_cast<uint16_t>(i);
+                        combat_witch_char_key_ = ckey;
+                        combat_witch_orig_appearance_8e_ = app8e;
+                        combat_witch_orig_faction_80_ = drow.fac80;
+                        combat_witch_orig_name_110_ = name110;
+                        combat_witch_donor_name_ = ref_name;
+                    }
+                }
+            }
+            int cand_prio = 0;
+            if (ref_name == "NHM_Antumbra_Wizard_1") {
+                cand_prio = 3; // Grounded humanoid Wizard: ac=(0x4D,0x4C,0x4E,0xFFFF), w260=6995, eq2a0=5, fc=0xBDD59AC5, sv=3
+            } else if (ref_name == "NHM_Hymns_of_Dusk_TwohandLightningThrower_1" || ref_name == "NHM_Pirate_TwohandIceThrower_1") {
+                cand_prio = 2; // Grounded ranged elemental caster fallback (ac=0x4D/0x4C/0x4E, eq2a0=6..7, fc=0xBDD59AC5)
+            } else if (ref_name == "Witch") {
+                cand_prio = 1; // Last-resort fallback
+            }
+            if (cand_prio > witch_ref_priority) {
+                WitchCombatRuntimePatch cand{};
+                if (seh_read_witch_combat_source_fields(cp, cand) && cand.has_witch_action_charts) {
+                    witch_combat_patch_ = cand;
+                    witch_ref_priority = cand_prio;
+                    witch_ref_idx = i;
+                    witch_ref_name = ref_name;
+                }
+            }
+        }
 
         bool is_m = false;
         uint16_t npc_idx = kInvalidIndex16;
@@ -4536,13 +13864,44 @@ bool SpouseJobsBridge::build_static_catalog_once() {
             entry.ext_vec.orig_count = ext_orig_cnt;
             entry.ext_vec.orig_cap = ext_orig_cap;
         }
-        patched_entries_.emplace(rec.char_idx, entry);
+        if (rec.is_witch_store) {
+            uint16_t sp_app8e = kInvalidIndex16;
+            seh_read_u16_at_offset(cp, 0x8Eu, sp_app8e);
+            entry.orig_appearance_8e = sp_app8e;
+            seh_read_ptr_at_offset(cp, 0x110u, entry.orig_display_name_110);
+        }
+        auto emp = patched_entries_.emplace(rec.char_idx, entry);
+        if (rec.is_witch_store) {
+            const size_t widx = witch_patched_count_.load(std::memory_order_relaxed);
+            if (widx < witch_patched_ptrs_.size()) {
+                witch_patched_ptrs_[widx] = &emp.first->second;
+                witch_patched_count_.store(widx + 1u, std::memory_order_release);
+            }
+        }
 
         catalog_by_char_idx_[rec.char_idx] = catalog_.size();
         catalog_.push_back(std::move(rec));
     }
 
     catalog_built_ = true;
+    if (ally_faction_80 != kInvalidIndex16) {
+        witch_combat_patch_.faction_80 = ally_faction_80;
+        witch_combat_patch_.has_faction = true;
+    }
+    if (combat_witch_char_info_ptr_ != nullptr) {
+        nax::Logger::instance().info(
+            "WitchCombatDonor selected: '%s' (charIdx=%u key=%u origApp8E=0x%X origFac80=%u graymaneFac80=%u).",
+            combat_witch_donor_name_.c_str(),
+            static_cast<unsigned>(combat_witch_char_idx_),
+            combat_witch_char_key_,
+            static_cast<unsigned>(combat_witch_orig_appearance_8e_),
+            static_cast<unsigned>(combat_witch_orig_faction_80_),
+            static_cast<unsigned>(graymane_faction_80_));
+    }
+    (void)witch_ref_priority;
+    (void)witch_ref_idx;
+    (void)witch_ref_name;
+
     nax::Logger::instance().info(
         "Catalog built: %zu marriageable job NPCs (%zu Witch stores), %zu vanilla romance interactions. Job interactions: Npc_Shop_360=%u Npc_Shop_120=%u Npc_FuncNpcTalk_360=%u",
         catalog_.size(),
@@ -4554,6 +13913,148 @@ bool SpouseJobsBridge::build_static_catalog_once() {
     for (const auto& re : vanilla_romance_interactions_) {
         nax::Logger::instance().info("  Vanilla romance interaction: idx=%u key=%u name='%s'",
             static_cast<unsigned>(re.index), re.key, re.name.c_str());
+    }
+
+    // One-shot PathACasterCharAudit (v8): scan all 0..char_limit entries without peaceful-townsfolk cap cutoff.
+    static bool s_logged_path_a_caster_chars = true; // v10: startup audit already captured
+    if (!s_logged_path_a_caster_chars) {
+        s_logged_path_a_caster_chars = true;
+        uint32_t logged_witch = 0u;
+        uint32_t logged_caster = 0u;
+        uint32_t logged_fem_combat = 0u;
+        uint32_t logged_other_bo = 0u;
+        std::unordered_set<uint64_t> seen_fem_ac;
+        std::unordered_set<uint64_t> seen_other_bo_ac;
+        uint32_t bo_counts[256]{};
+        std::string bo_samples[256];
+        uint8_t bo_sample_cnt[256]{};
+        const uint16_t ref_witch_ac78 = witch_combat_patch_.action_chart_78;
+        auto has_ci = [](const std::string& hay, const char* needle) -> bool {
+            const size_t nlen = std::strlen(needle);
+            if (nlen == 0u || hay.size() < nlen) return false;
+            for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+                bool m = true;
+                for (size_t j = 0; j < nlen; ++j) {
+                    char a = hay[i + j];
+                    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                    if (a != needle[j]) { m = false; break; }
+                }
+                if (m) return true;
+            }
+            return false;
+        };
+        auto pack_ac_tuple = [](const PathACharInfoRow& r) -> uint64_t {
+            return (static_cast<uint64_t>(r.ac78) << 48) |
+                   (static_cast<uint64_t>(r.ac7a) << 32) |
+                   (static_cast<uint64_t>(r.ac8c) << 16) |
+                   static_cast<uint64_t>(r.ac98);
+        };
+        for (uint32_t i = 0; i < char_limit; ++i) {
+            uint32_t ckey = 0;
+            const uint8_t* nm_obj = nullptr;
+            uint8_t* cp = nullptr;
+            if (!seh_read_info_entry(char_view, i, ckey, nm_obj, cp) || !cp) continue;
+            PathACharInfoRow r{};
+            if (!seh_read_path_a_char_row(cp, r)) continue;
+            const std::string cname = nm_obj ? read_pa_str(nm_obj) : std::string();
+
+            ++bo_counts[r.battle_order];
+            if (bo_sample_cnt[r.battle_order] < 4u && !cname.empty()) {
+                if (bo_sample_cnt[r.battle_order] > 0u) bo_samples[r.battle_order] += ", ";
+                bo_samples[r.battle_order] += cname;
+                ++bo_sample_cnt[r.battle_order];
+            }
+
+            const bool is_witch_any =
+                has_ci(cname, "witch") || has_ci(cname, "manyeo") || has_ci(cname, "hexe") ||
+                (i == 3096u) || (ref_witch_ac78 != kInvalidIndex16 && r.ac78 == ref_witch_ac78);
+            if (is_witch_any && logged_witch < 40u) {
+                ++logged_witch;
+                nax::Logger::instance().info(
+                    "PathAWitchChar: idx=%u key=%u name='%s' ty=%u m=%u bo=%u g=%u det=%u ac=(0x%X,0x%X,0x%X,0x%X) fac=%u sock=0x%X eq9e=0x%X cc=0x%08X d8=0x%08X e0=0x%08X fc=0x%08X sv=%u w260=%u eq2a0=%u",
+                    i, ckey, cname.c_str(),
+                    static_cast<unsigned>(r.actor_type), static_cast<unsigned>(r.is_marriageable),
+                    static_cast<unsigned>(r.battle_order), static_cast<unsigned>(r.gender),
+                    static_cast<unsigned>(r.det60),
+                    static_cast<unsigned>(r.ac78), static_cast<unsigned>(r.ac7a),
+                    static_cast<unsigned>(r.ac8c), static_cast<unsigned>(r.ac98),
+                    static_cast<unsigned>(r.fac80), static_cast<unsigned>(r.sock84),
+                    static_cast<unsigned>(r.eq9e), r.cc, r.d8, r.e0, r.fc,
+                    r.sv230_cnt, static_cast<unsigned>(r.w260), r.eq2a0_cnt);
+            }
+
+            const bool name_caster =
+                has_ci(cname, "witch") || has_ci(cname, "mage") || has_ci(cname, "wizard") ||
+                has_ci(cname, "sorc") || has_ci(cname, "magic") || has_ci(cname, "shaman") ||
+                has_ci(cname, "priest") || has_ci(cname, "alchem") || has_ci(cname, "warlock") ||
+                has_ci(cname, "caster") || has_ci(cname, "druid") || has_ci(cname, "element") ||
+                has_ci(cname, "abyss") || has_ci(cname, "tristar") || has_ci(cname, "manyeo") ||
+                has_ci(cname, "jijeong") || has_ci(cname, "hexe") || has_ci(cname, "mystic") ||
+                has_ci(cname, "arcane") || has_ci(cname, "cult") || has_ci(cname, "necro") ||
+                has_ci(cname, "cleric") || has_ci(cname, "healer") || has_ci(cname, "staff") ||
+                has_ci(cname, "wand") || has_ci(cname, "pyro") || has_ci(cname, "cryo") ||
+                has_ci(cname, "electro") || has_ci(cname, "sage") || has_ci(cname, "fire") ||
+                has_ci(cname, "ice") || has_ci(cname, "lightning") || has_ci(cname, "frost") ||
+                has_ci(cname, "thunder") || has_ci(cname, "orb") || has_ci(cname, "spell") ||
+                has_ci(cname, "rune") || has_ci(cname, "enchant");
+            if (!is_witch_any && name_caster && r.battle_order != 3u && logged_caster < 120u) {
+                ++logged_caster;
+                nax::Logger::instance().info(
+                    "PathACasterChar: idx=%u key=%u name='%s' ty=%u m=%u bo=%u g=%u det=%u ac=(0x%X,0x%X,0x%X,0x%X) fac=%u sock=0x%X eq9e=0x%X cc=0x%08X d8=0x%08X e0=0x%08X fc=0x%08X sv=%u w260=%u eq2a0=%u",
+                    i, ckey, cname.c_str(),
+                    static_cast<unsigned>(r.actor_type), static_cast<unsigned>(r.is_marriageable),
+                    static_cast<unsigned>(r.battle_order), static_cast<unsigned>(r.gender),
+                    static_cast<unsigned>(r.det60),
+                    static_cast<unsigned>(r.ac78), static_cast<unsigned>(r.ac7a),
+                    static_cast<unsigned>(r.ac8c), static_cast<unsigned>(r.ac98),
+                    static_cast<unsigned>(r.fac80), static_cast<unsigned>(r.sock84),
+                    static_cast<unsigned>(r.eq9e), r.cc, r.d8, r.e0, r.fc,
+                    r.sv230_cnt, static_cast<unsigned>(r.w260), r.eq2a0_cnt);
+            }
+
+            if (r.gender == 2u && r.battle_order != 3u && r.actor_type != 0u &&
+                r.ac78 != kInvalidIndex16 && logged_fem_combat < 60u) {
+                if (seen_fem_ac.insert(pack_ac_tuple(r)).second) {
+                    ++logged_fem_combat;
+                    nax::Logger::instance().info(
+                        "PathAFemCombatChar: idx=%u key=%u name='%s' ty=%u bo=%u det=%u ac=(0x%X,0x%X,0x%X,0x%X) fac=%u sock=0x%X eq9e=0x%X cc=0x%08X d8=0x%08X e0=0x%08X sv=%u w260=%u eq2a0=%u",
+                        i, ckey, cname.c_str(),
+                        static_cast<unsigned>(r.actor_type), static_cast<unsigned>(r.battle_order),
+                        static_cast<unsigned>(r.det60),
+                        static_cast<unsigned>(r.ac78), static_cast<unsigned>(r.ac7a),
+                        static_cast<unsigned>(r.ac8c), static_cast<unsigned>(r.ac98),
+                        static_cast<unsigned>(r.fac80), static_cast<unsigned>(r.sock84),
+                        static_cast<unsigned>(r.eq9e), r.cc, r.d8, r.e0,
+                        r.sv230_cnt, static_cast<unsigned>(r.w260), r.eq2a0_cnt);
+                }
+            }
+
+            if (r.battle_order != 0u && r.battle_order != 3u && r.ac78 != kInvalidIndex16 && logged_other_bo < 40u) {
+                if (seen_other_bo_ac.insert(pack_ac_tuple(r)).second) {
+                    ++logged_other_bo;
+                    nax::Logger::instance().info(
+                        "PathAOtherBoChar: idx=%u key=%u name='%s' ty=%u bo=%u g=%u det=%u ac=(0x%X,0x%X,0x%X,0x%X) fac=%u sock=0x%X eq9e=0x%X cc=0x%08X d8=0x%08X e0=0x%08X sv=%u w260=%u eq2a0=%u",
+                        i, ckey, cname.c_str(),
+                        static_cast<unsigned>(r.actor_type), static_cast<unsigned>(r.battle_order),
+                        static_cast<unsigned>(r.gender), static_cast<unsigned>(r.det60),
+                        static_cast<unsigned>(r.ac78), static_cast<unsigned>(r.ac7a),
+                        static_cast<unsigned>(r.ac8c), static_cast<unsigned>(r.ac98),
+                        static_cast<unsigned>(r.fac80), static_cast<unsigned>(r.sock84),
+                        static_cast<unsigned>(r.eq9e), r.cc, r.d8, r.e0,
+                        r.sv230_cnt, static_cast<unsigned>(r.w260), r.eq2a0_cnt);
+                }
+            }
+        }
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            if (bo_counts[b] > 0u) {
+                nax::Logger::instance().info(
+                    "PathABoHist: bo=%u count=%u samples=[%s]",
+                    b, bo_counts[b], bo_samples[b].c_str());
+            }
+        }
+        nax::Logger::instance().info(
+            "PathACasterCharAudit complete: totalChars=%u witch=%u combatCasters=%u femCombatArch=%u otherBoArch=%u.",
+            char_limit, logged_witch, logged_caster, logged_fem_combat, logged_other_bo);
     }
     return true;
 }
@@ -5157,6 +14658,13 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
     }
 
     out_summary.total_marriageable_job_npcs = catalog_.size();
+    // Apply proven minimal anti-cowering flags (+0x23=0 Brave/Fighter, +0x1B0=0) on Witch spouses in Fight mode,
+    // leaving vanilla female ActionCharts, faction, detect, ShareValues, weapon type, and equip lists intact.
+    const bool want_brave_witches = cfg.enabled && cfg.enable_spouse_combat &&
+        (cfg.spouse_combat_mode == SpouseCombatMode::Fight);
+    sync_spouse_gear_char_info(cfg);
+    size_t brave_witch_patched = 0;
+    size_t brave_witch_restored = 0;
     size_t ext_patched_count = 0;
     for (const auto& rec : catalog_) {
         if (rec.is_witch_store) {
@@ -5165,6 +14673,17 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
         auto it = patched_entries_.find(rec.char_idx);
         if (it == patched_entries_.end()) continue;
         auto& entry = it->second;
+
+        if (rec.is_witch_store) {
+            const WitchSchool rec_school = classify_witch_school(rec.char_name, rec.store_name);
+            if (seh_apply_witch_brave_combat_fields(entry, want_brave_witches, &witch_combat_patch_, rec_school)) {
+                if (want_brave_witches) {
+                    ++brave_witch_patched;
+                } else {
+                    ++brave_witch_restored;
+                }
+            }
+        }
 
         const bool want_patch = should_preserve_character_job(rec, cfg);
         if (!want_patch) {
@@ -5244,6 +14763,11 @@ bool SpouseJobsBridge::reconcile_character_tables(const SpouseJobsConfig& cfg, b
     reconcile_marital_shop_conditions(cfg);
     reconcile_radial_kiss_interaction(cfg, allow_pointer_restore);
     reconcile_vehicle_seats(cfg, allow_pointer_restore);
+    if (brave_witch_patched > 0 || brave_witch_restored > 0) {
+        nax::Logger::instance().info(
+            "WitchCombatProfile: reconciled anti-cower CharacterInfo (+0x23=0, +0x1B0=0; vanilla ActionCharts, faction, detect, ShareValues, and equip lists preserved) on Witch spouses (wantBrave=%d patched=%zu restored=%zu).",
+            want_brave_witches ? 1 : 0, brave_witch_patched, brave_witch_restored);
+    }
     return true;
 }
 
@@ -5581,7 +15105,14 @@ bool seh_copy_vehicle_seat_bytes(const uint8_t* src_ptr, uint8_t* dst_buf) noexc
 uint32_t seh_read_skill_effect_count(const uint8_t* skill_info) noexcept {
     if (!skill_info) return 0;
     __try {
-        return *reinterpret_cast<const uint32_t*>(skill_info + 0xA8);
+        // fn_apply_self_skill (0x0306E520) executes BuffInfo lists at SkillInfo+0xA0 (count +0xA8)
+        // and SkillInfo+0xC0 (count +0xC8); a skill with both counts == 0 is a pure no-op under fn_apply_self_skill.
+        const uint32_t c_a8 = *reinterpret_cast<const uint32_t*>(skill_info + 0xA8);
+        const uint32_t c_c8 = *reinterpret_cast<const uint32_t*>(skill_info + 0xC8);
+        uint32_t total = 0;
+        if (c_a8 > 0 && c_a8 <= 64u) total += c_a8;
+        if (c_c8 > 0 && c_c8 <= 64u) total += c_c8;
+        return total;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
@@ -5931,10 +15462,13 @@ uint16_t SpouseJobsBridge::resolve_vehicle_idx_for_actor(const uint8_t* vehicle_
 }
 
 void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
-    exit_spouse_shop_session(false);
+    // In-world disable/toggle/divorce restoration of ServerDetectActorComponent runs via update_spouse_combat_and_mount();
+    // on world exit, reset_world_session_state() already cleared the tracked key before the server actor shard tore down.
+    exit_spouse_shop_session(false, false);
     size_t restored = 0;
     for (auto& kv : patched_entries_) {
         auto& entry = kv.second;
+        seh_apply_witch_brave_combat_fields(entry, false, nullptr);
         const bool r_base = restore_char_vec(entry.char_info_ptr, kCharInfoInteractionsPtrOffset, entry.base_vec, true);
         const bool r_ext = entry.has_ext_vec
             ? restore_char_vec(entry.char_info_ptr, kCharInfoExtInteractionsPtrOffset, entry.ext_vec, true)
@@ -5951,6 +15485,7 @@ void SpouseJobsBridge::restore_all_character_tables_quiesced() noexcept {
     restore_all_marital_conditions();
     restore_radial_kiss_group_quiesced();
     restore_all_vehicle_seats_quiesced();
+    restore_combat_witch_appearance();
 }
 
 bool SpouseJobsBridge::init_server_handler_once() noexcept {
@@ -6063,6 +15598,40 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
         InfoMgrView sk_view{};
         if (seh_get_info_mgr_view(syms_.g_skill_info_mgr, sk_view)) {
             const uint32_t sk_limit = std::min<uint32_t>(sk_view.count, 0xFFFEu);
+    // Step 2.2 read-only diagnostic: scan g_skill_info_mgr once for vanilla skills carrying BuffType 0x2A, 0x46, or 0x47
+    // (SkillInfo +0x20 level_count, +0x30 level_array[stride 16] -> BuffObj** arr, uint32_t cnt -> BuffObj[+0x08] = BuffType, verified at 0x025276E3..0x0252770B).
+    static bool s_resolved_combat_buff_skills = false;
+    if (!s_resolved_combat_buff_skills) {
+        s_resolved_combat_buff_skills = true;
+        for (uint32_t si = 0; si < sk_limit; ++si) {
+            uint32_t sk_key = 0;
+            const uint8_t* sk_nm = nullptr;
+            uint8_t* sk_ptr = nullptr;
+            if (!seh_read_info_entry(sk_view, si, sk_key, sk_nm, sk_ptr) || !sk_ptr) continue;
+            uint32_t b_cnt_out = 0;
+            uint8_t b_types[8]{};
+            uint32_t b_p90[8]{};
+            uint32_t b_p94[8]{};
+            const uint8_t hit_mask = seh_probe_skill_combat_buff_types(sk_ptr, b_cnt_out, b_types, b_p90, b_p94);
+            if (hit_mask != 0u) {
+                const std::string sname = sk_nm ? read_pa_str(sk_nm) : std::string();
+                if (sname == "Passive_AllyGroup_NPCAlly") {
+                    ally_combat_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    ally_combat_buff_skill_key_ = sk_key;
+                } else if (ally_combat_buff_skill_idx_ == kInvalidIndex16 && sname == "Passive_TamedAnimal_Battle") {
+                    ally_combat_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    ally_combat_buff_skill_key_ = sk_key;
+                }
+                if (sname == "Passive_PlayerAlly") {
+                    player_ally_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    player_ally_buff_skill_key_ = sk_key;
+                } else if (player_ally_buff_skill_idx_ == kInvalidIndex16 && sname == "Passive_Faction_PlayerAlly") {
+                    player_ally_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    player_ally_buff_skill_key_ = sk_key;
+                }
+            }
+        }
+    }
             for (uint32_t i = 0; i < sk_limit; ++i) {
                 uint32_t skey = 0;
                 const uint8_t* nm_obj = nullptr;
@@ -6107,10 +15676,395 @@ void SpouseJobsBridge::sync_romance_settings(const SpouseJobsConfig& cfg) {
     }
 
     resolve_witch_magic_skills(cfg);
+    resolve_calm_detect_reaction_idx();
 }
+
+namespace {
+
+bool seh_probe_calm_detect_reaction_idx(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t& out_idx,
+    uint16_t& out_key,
+    uint32_t& out_active_reactions,
+    uint32_t& out_scanned,
+    uint32_t& out_total,
+    float& out_idx0_fear_max) noexcept {
+    out_idx = kInvalidIndex16;
+    out_key = kInvalidIndex16;
+    out_active_reactions = 0;
+    out_scanned = 0;
+    out_total = 0;
+    out_idx0_fear_max = 0.0f;
+    if (!syms.g_detect_reaction_info_mgr || !syms.fn_get_detect_reaction_info) {
+        return false;
+    }
+    __try {
+        void* mgr = *syms.g_detect_reaction_info_mgr;
+        if (!mgr) {
+            return false;
+        }
+        const uint32_t total = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(mgr) + 0x20);
+        out_total = total;
+        const uint32_t limit = std::min<uint32_t>(total, 4096u);
+        uint32_t best_score = 0u;
+        uint16_t best_idx = kInvalidIndex16;
+        uint16_t best_key = kInvalidIndex16;
+        uint32_t best_active = 0u;
+        auto* fn_get = reinterpret_cast<FnGetDetectReactionInfo>(syms.fn_get_detect_reaction_info);
+
+        for (uint32_t i = 0; i < limit; ++i) {
+            const uint8_t* info = fn_get(mgr, i);
+            if (!info) {
+                continue;
+            }
+            ++out_scanned;
+            const uint16_t key = *reinterpret_cast<const uint16_t*>(info);
+            const auto* entries = *reinterpret_cast<const uint8_t* const*>(info + 0x50);
+            bool has_fear = false;
+            uint32_t active_cnt = 0u;
+            float fear_max = 0.0f;
+            if (entries && reinterpret_cast<uintptr_t>(entries) >= 0x10000u) {
+                for (uint8_t r = 0; r < 64u; ++r) {
+                    const uint8_t* e = entries + static_cast<size_t>(r) * 0x38u;
+                    // All 4 verified DetectReactionEntry range fields (@ 0x023D1D20 & 0x023D41D8):
+                    // +0x00 vision, +0x0C mid/hearing, +0x10 far/peripheral, +0x20 indirect propagation radius.
+                    const float r00 = *reinterpret_cast<const float*>(e + 0x00u);
+                    const float r0c = *reinterpret_cast<const float*>(e + 0x0Cu);
+                    const float r10 = *reinterpret_cast<const float*>(e + 0x10u);
+                    const float r20 = *reinterpret_cast<const float*>(e + 0x20u);
+                    if (detect_reaction_entry_has_range(r00, r0c, r10, r20)) {
+                        ++active_cnt;
+                        if (is_fear_or_runaway_detect_reaction(r)) {
+                            has_fear = true;
+                            const float m = std::max(std::max(r00, r0c), std::max(r10, r20));
+                            if (m > fear_max) fear_max = m;
+                        }
+                    }
+                }
+            } else {
+                // Default DetectReactionEntry sits inline at info + 0x18 (verified @ 0x023D3E60 & 0x023D4175).
+                const uint8_t* def_e = info + 0x18u;
+                const float r00 = *reinterpret_cast<const float*>(def_e + 0x00u);
+                const float r0c = *reinterpret_cast<const float*>(def_e + 0x0Cu);
+                const float r10 = *reinterpret_cast<const float*>(def_e + 0x10u);
+                const float r20 = *reinterpret_cast<const float*>(def_e + 0x20u);
+                if (detect_reaction_entry_has_range(r00, r0c, r10, r20)) {
+                    has_fear = true;
+                    active_cnt = 64u;
+                    fear_max = std::max(std::max(r00, r0c), std::max(r10, r20));
+                }
+            }
+            if (i == 0u) {
+                out_idx0_fear_max = fear_max;
+            }
+            const uint32_t sc = score_calm_detect_reaction_candidate(key, has_fear, active_cnt);
+            if (sc > best_score || (sc > 0u && sc == best_score && best_idx == 0u && i > 0u)) {
+                best_score = sc;
+                best_idx = static_cast<uint16_t>(i);
+                best_key = key;
+                best_active = active_cnt;
+                if (best_score == 1000u && i > 0u) {
+                    break; // Found a verified non-default pure zero-reaction calm/ignore entry.
+                }
+            }
+        }
+        if (best_idx != kInvalidIndex16) {
+            out_idx = best_idx;
+            out_key = best_key;
+            out_active_reactions = best_active;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_idx = kInvalidIndex16;
+        out_key = kInvalidIndex16;
+        return false;
+    }
+}
+
+} // namespace
+
+void SpouseJobsBridge::resolve_calm_detect_reaction_idx() {
+    calm_detect_reaction_idx_ = kInvalidIndex16;
+    calm_detect_reaction_key_ = kInvalidIndex16;
+    if (!syms_.g_detect_reaction_info_mgr || !syms_.fn_get_detect_reaction_info) {
+        calm_detect_probed_ = true;
+        return;
+    }
+    uint16_t idx = kInvalidIndex16;
+    uint16_t key = kInvalidIndex16;
+    uint32_t active_cnt = 0;
+    uint32_t scanned = 0;
+    uint32_t total = 0;
+    float idx0_fear_max = 0.0f;
+    if (seh_probe_calm_detect_reaction_idx(syms_, idx, key, active_cnt, scanned, total, idx0_fear_max)) {
+        calm_detect_reaction_idx_ = idx;
+        calm_detect_reaction_key_ = key;
+        calm_detect_probed_ = true;
+        nax::Logger::instance().info(
+            "CalmDetectReaction: resolved calm override idx=%u key=%u activeReactions=%u (idx0FearMax=%.1f scanned=%u/%u).",
+            static_cast<unsigned>(idx),
+            static_cast<unsigned>(key),
+            active_cnt,
+            static_cast<double>(idx0_fear_max),
+            scanned,
+            total);
+    } else if (scanned > 0) {
+        // Verified @ 0x0C55AAB0..0x0C55AB95 (GetActiveDetectReactionKey) & 0x00B14EE0 (fn_get_detect_reaction_info):
+        // detect_comp + 0x114 == 0xFFFF falls through to ActionInfo + 0xEC (civilian Fear), whereas any index != 0xFFFF
+        // and >= mgr->count (such as 0xFFFE when total < 0xFFFE) causes 0x00B14EE0 to return nullptr in 3 instructions
+        // and 0x0C55AB74 to return the engine's own immortal zero-range DetectReactionInfo sentinel (0x0701C490).
+        static constexpr uint16_t kCalmDetectZeroSentinelIdx = 0xFFFEu;
+        calm_detect_probed_ = true;
+        if (total < kCalmDetectZeroSentinelIdx) {
+            calm_detect_reaction_idx_ = kCalmDetectZeroSentinelIdx;
+            nax::Logger::instance().info(
+                "CalmDetectReaction: all %u/%u table entries carry non-zero stimuli (idx0FearMax=%.1f); using 0xFFFE engine zero-range sentinel override.",
+                scanned,
+                total,
+                static_cast<double>(idx0_fear_max));
+        } else {
+            nax::Logger::instance().warn(
+                "CalmDetectReaction: no zero-Fear entry found in DetectReactionInfoMgr (idx0FearMax=%.1f scanned=%u/%u); using 0xFFFF fallback.",
+                static_cast<double>(idx0_fear_max),
+                scanned,
+                total);
+        }
+    }
+}
+
+namespace {
+
+struct SkillStatEffectSummary {
+    uint32_t actor_effect_count = 0;   // SkillInfo + 0xA8 (unmounted actor BuffList count)
+    uint32_t trigger_effect_count = 0; // SkillInfo + 0xB8 (action/effect trigger list count)
+    uint32_t c8_effect_count = 0;      // SkillInfo + 0xC8 (secondary skill effect list, e.g. Skill_TriStar_*)
+    uint32_t b30_buff_count = 0;       // SkillInfo + 0x30 level 0 BuffObj count (executed by addPassiveSkillBuff)
+    bool deals_hp_damage = false;
+    bool has_b30_direct_damage = false; // b30 BuffType 0x00 (direct HP damage)
+    bool has_b30_repeat_damage = false; // b30 BuffType 0x5E (repeat elemental damage / DoT)
+    bool has_b30_status_damage = false; // b30 BuffType 0x15 (active elemental burn/poison)
+    bool heals_hp = false;
+    bool has_positive_non_hp_buff = false;
+    bool has_extreme_instakill = false; // A0 delta <= -10M OR b30 BuffType 0x32 (InstantDeath)
+    int64_t total_hp_damage = 0;
+    int64_t total_hp_heal = 0;
+};
+
+bool seh_read_hp_stat_id(const ResolvedSpouseSymbols& syms, uint16_t& out_hp_stat_id) noexcept {
+    out_hp_stat_id = kInvalidIndex16;
+    if (!syms.g_stat_config) {
+        return false;
+    }
+    __try {
+        const uint8_t* cfg_sub = seh_resolve_active_stat_config_sub(syms);
+        if (!cfg_sub) {
+            void** slots[2] = {syms.g_stat_config, syms.g_stat_config_alt};
+            for (void** slot : slots) {
+                if (!slot) continue;
+                const auto* cfg_ptr = reinterpret_cast<const uint8_t*>(*slot);
+                if (!cfg_ptr || reinterpret_cast<uintptr_t>(cfg_ptr) < 0x10000u) continue;
+                const auto* cfg_obj = *reinterpret_cast<const uint8_t* const*>(cfg_ptr);
+                if (!cfg_obj || reinterpret_cast<uintptr_t>(cfg_obj) < 0x10000u) continue;
+                const auto* sub = *reinterpret_cast<const uint8_t* const*>(cfg_obj + 0x08u);
+                if (sub && reinterpret_cast<uintptr_t>(sub) >= 0x10000u) {
+                    cfg_sub = sub;
+                    break;
+                }
+            }
+        }
+        if (!cfg_sub) {
+            return false;
+        }
+        const auto* cfg_tbl = *reinterpret_cast<const uint8_t* const*>(cfg_sub + 0x10u);
+        if (!cfg_tbl || reinterpret_cast<uintptr_t>(cfg_tbl) < 0x10000u) {
+            return false;
+        }
+        const uint16_t hp_id = *reinterpret_cast<const uint16_t*>(cfg_tbl + 0x80u);
+        if (hp_id == kInvalidIndex16) {
+            return false;
+        }
+        out_hp_stat_id = hp_id;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_hp_stat_id = kInvalidIndex16;
+        return false;
+    }
+}
+
+// Decodes SkillInfo + 0xA0 (count at +0xA8, stride 0x18) verified in applyBuffList (0x01A10C50..0x01A112AA):
+//   entry + 0x02: uint16_t stat_id (compared against hp_stat_id @ 0x01A11111)
+//   entry + 0x04: uint8_t  mode_04 (0 = instant delta via 0x01A0B090, non-zero = timed modifier via 0x01A0EDB0)
+//   entry + 0x08: int64_t  delta   (< 0 on hp_stat_id = direct HP damage; > 0 on hp_stat_id = direct HP heal)
+bool seh_classify_skill_stat_effects(
+    const uint8_t* skill_info,
+    uint16_t hp_stat_id,
+    bool has_hp_id,
+    SkillStatEffectSummary& out) noexcept {
+    out = {};
+    if (!skill_info || reinterpret_cast<uintptr_t>(skill_info) < 0x10000u) {
+        return false;
+    }
+    __try {
+        const auto* arr = *reinterpret_cast<const uint8_t* const*>(skill_info + 0xA0u);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(skill_info + 0xA8u);
+        const uint32_t trig_cnt = *reinterpret_cast<const uint32_t*>(skill_info + 0xB8u);
+        const uint32_t c8_cnt = *reinterpret_cast<const uint32_t*>(skill_info + 0xC8u);
+        out.trigger_effect_count = (trig_cnt <= 256u) ? trig_cnt : 0u;
+        out.c8_effect_count = (c8_cnt <= 64u) ? c8_cnt : 0u;
+        if (arr && reinterpret_cast<uintptr_t>(arr) >= 0x10000u && cnt > 0u && cnt <= 64u) {
+            out.actor_effect_count = cnt;
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                const uint8_t* e = arr + static_cast<size_t>(k) * 0x18u;
+                const uint16_t stat_id = *reinterpret_cast<const uint16_t*>(e + 0x02u);
+                const int64_t delta = *reinterpret_cast<const int64_t*>(e + 0x08u);
+                if (has_hp_id && stat_id == hp_stat_id) {
+                    if (delta < 0) {
+                        out.deals_hp_damage = true;
+                        if (delta <= -10000000ll) {
+                            out.has_extreme_instakill = true;
+                        }
+                        const int64_t mag = (delta <= -100000000ll) ? 100000000ll : -delta;
+                        out.total_hp_damage += mag;
+                    } else if (delta > 0) {
+                        out.heals_hp = true;
+                        const int64_t mag = (delta >= 100000000ll) ? 100000000ll : delta;
+                        out.total_hp_heal += mag;
+                    }
+                } else if (delta > 0) {
+                    out.has_positive_non_hp_buff = true;
+                }
+            }
+        }
+        const uint32_t lv20 = *reinterpret_cast<const uint32_t*>(skill_info + 0x20u);
+        const auto* lvls = *reinterpret_cast<const uint8_t* const*>(skill_info + 0x30u);
+        if (lv20 >= 1u && lv20 <= 64u && lvls && reinterpret_cast<uintptr_t>(lvls) >= 0x10000u) {
+            const auto* const* barr = *reinterpret_cast<const uint8_t* const* const*>(lvls + 0x00u);
+            const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(lvls + 0x08u);
+            if (barr && reinterpret_cast<uintptr_t>(barr) >= 0x10000u && bcnt >= 1u && bcnt <= 32u) {
+                out.b30_buff_count = bcnt;
+                for (uint32_t bj = 0u; bj < bcnt; ++bj) {
+                    const uint8_t* bo = barr[bj];
+                    if (!bo || reinterpret_cast<uintptr_t>(bo) < 0x10000u) continue;
+                    const uint8_t bt = bo[0x08u];
+                    if (bt == 0x00u) out.has_b30_direct_damage = true;
+                    else if (bt == 0x5Eu) out.has_b30_repeat_damage = true;
+                    else if (bt == 0x15u) out.has_b30_status_damage = true;
+                    else if (bt == 0x32u) out.has_extreme_instakill = true;
+                }
+            }
+        }
+        return (out.actor_effect_count > 0u || out.trigger_effect_count > 0u ||
+                out.c8_effect_count > 0u || out.b30_buff_count > 0u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = {};
+        return false;
+    }
+}
+
+int sane_hp_magnitude_bonus(int64_t mag) noexcept {
+    if (mag >= 200 && mag <= 50000) return 12;
+    if (mag >= 50 && mag <= 250000) return 8;
+    if (mag > 0) return 3;
+    return 0;
+}
+
+struct SkillAuditProbe {
+    uint32_t a8 = 0;
+    uint32_t b8 = 0;
+    uint32_t c8 = 0;
+    uint32_t lv20 = 0;
+    uint32_t a0_n = 0;
+    uint16_t a0_stat[4]{};
+    uint8_t a0_mode[4]{};
+    int64_t a0_delta[4]{};
+    bool has_neg_a0 = false;
+    bool has_pos_a0 = false;
+    bool has_hp_neg = false;
+    bool has_hp_pos = false;
+    uint32_t b30_n = 0;
+    uint8_t b30_type[6]{};
+    uint32_t b30_p90[6]{};
+    uint32_t b30_p94[6]{};
+};
+
+bool seh_probe_skill_audit(const uint8_t* sp, uint16_t hp_stat_id, SkillAuditProbe& out) noexcept {
+    out = SkillAuditProbe{};
+    if (!sp || reinterpret_cast<uintptr_t>(sp) < 0x10000u) return false;
+    __try {
+        out.a8 = *reinterpret_cast<const uint32_t*>(sp + 0xA8u);
+        out.b8 = *reinterpret_cast<const uint32_t*>(sp + 0xB8u);
+        out.c8 = *reinterpret_cast<const uint32_t*>(sp + 0xC8u);
+        out.lv20 = *reinterpret_cast<const uint32_t*>(sp + 0x20u);
+
+        const auto* a0 = *reinterpret_cast<const uint8_t* const*>(sp + 0xA0u);
+        if (a0 && reinterpret_cast<uintptr_t>(a0) >= 0x10000u && out.a8 > 0u && out.a8 <= 64u) {
+            for (uint32_t k = 0; k < out.a8; ++k) {
+                const uint8_t* e = a0 + static_cast<size_t>(k) * 0x18u;
+                const uint16_t sid = *reinterpret_cast<const uint16_t*>(e + 0x02u);
+                const uint8_t mode = e[0x04u];
+                const int64_t delta = *reinterpret_cast<const int64_t*>(e + 0x08u);
+                if (delta < 0) out.has_neg_a0 = true;
+                if (delta > 0) out.has_pos_a0 = true;
+                if (sid == hp_stat_id) {
+                    if (delta < 0) out.has_hp_neg = true;
+                    if (delta > 0) out.has_hp_pos = true;
+                }
+                if (out.a0_n < 4u) {
+                    out.a0_stat[out.a0_n] = sid;
+                    out.a0_mode[out.a0_n] = mode;
+                    out.a0_delta[out.a0_n] = delta;
+                    ++out.a0_n;
+                }
+            }
+        }
+
+        const auto* lvls = *reinterpret_cast<const uint8_t* const*>(sp + 0x30u);
+        if (out.lv20 >= 1u && out.lv20 <= 64u && lvls && reinterpret_cast<uintptr_t>(lvls) >= 0x10000u) {
+            const auto* const* barr = *reinterpret_cast<const uint8_t* const* const*>(lvls + 0x00u);
+            const uint32_t bcnt = *reinterpret_cast<const uint32_t*>(lvls + 0x08u);
+            if (barr && reinterpret_cast<uintptr_t>(barr) >= 0x10000u && bcnt >= 1u && bcnt <= 32u) {
+                for (uint32_t bj = 0; bj < bcnt && out.b30_n < 6u; ++bj) {
+                    const uint8_t* bo = barr[bj];
+                    if (!bo || reinterpret_cast<uintptr_t>(bo) < 0x10000u) continue;
+                    out.b30_type[out.b30_n] = bo[0x08u];
+                    out.b30_p90[out.b30_n] = *reinterpret_cast<const uint32_t*>(bo + 0x90u);
+                    out.b30_p94[out.b30_n] = *reinterpret_cast<const uint32_t*>(bo + 0x94u);
+                    ++out.b30_n;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = SkillAuditProbe{};
+        return false;
+    }
+}
+
+bool contains_ci_ascii(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || hay.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+} // namespace
 
 void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
     witch_spells_ = {};
+    witch_spells_verified_with_hp_id_ = false;
     if (!cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic || !syms_.g_skill_info_mgr) {
         return;
     }
@@ -6118,7 +16072,50 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
     if (!seh_get_info_mgr_view(syms_.g_skill_info_mgr, sk_view)) {
         return;
     }
+    uint16_t hp_stat_id = kInvalidIndex16;
+    const bool has_hp_id = seh_read_hp_stat_id(syms_, hp_stat_id);
+    witch_spells_verified_with_hp_id_ = has_hp_id;
+
     const uint32_t sk_limit = std::min<uint32_t>(sk_view.count, 0xFFFEu);
+    // Step 2.2 read-only diagnostic: scan g_skill_info_mgr once for vanilla skills carrying BuffType 0x2A, 0x46, or 0x47
+    // (SkillInfo +0x20 level_count, +0x30 level_array[stride 16] -> BuffObj** arr, uint32_t cnt -> BuffObj[+0x08] = BuffType, verified at 0x025276E3..0x0252770B).
+    static bool s_logged_step2_combat_buff_skills = false;
+    if (!s_logged_step2_combat_buff_skills) {
+        s_logged_step2_combat_buff_skills = true;
+        uint32_t logged_cnt = 0;
+        uint32_t total_matches = 0;
+        for (uint32_t si = 0; si < sk_limit; ++si) {
+            uint32_t sk_key = 0;
+            const uint8_t* sk_nm = nullptr;
+            uint8_t* sk_ptr = nullptr;
+            if (!seh_read_info_entry(sk_view, si, sk_key, sk_nm, sk_ptr) || !sk_ptr) continue;
+            uint32_t b_cnt_out = 0;
+            uint8_t b_types[8]{};
+            uint32_t b_p90[8]{};
+            uint32_t b_p94[8]{};
+            const uint8_t hit_mask = seh_probe_skill_combat_buff_types(sk_ptr, b_cnt_out, b_types, b_p90, b_p94);
+            if (hit_mask != 0u) {
+                ++total_matches;
+                const std::string sname = sk_nm ? read_pa_str(sk_nm) : std::string();
+                if (sname == "Passive_AllyGroup_NPCAlly") {
+                    ally_combat_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    ally_combat_buff_skill_key_ = sk_key;
+                } else if (ally_combat_buff_skill_idx_ == kInvalidIndex16 && sname == "Passive_TamedAnimal_Battle") {
+                    ally_combat_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    ally_combat_buff_skill_key_ = sk_key;
+                }
+                if (sname == "Passive_PlayerAlly") {
+                    player_ally_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    player_ally_buff_skill_key_ = sk_key;
+                } else if (player_ally_buff_skill_idx_ == kInvalidIndex16 && sname == "Passive_Faction_PlayerAlly") {
+                    player_ally_buff_skill_idx_ = static_cast<uint16_t>(si);
+                    player_ally_buff_skill_key_ = sk_key;
+                }
+                (void)logged_cnt;
+            }
+        }
+        (void)total_matches; (void)logged_cnt;
+    }
     const uint32_t override_keys[5] = {
         0u,
         cfg.witch_power_spell_key,
@@ -6126,8 +16123,23 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
         cfg.witch_goodness_spell_key,
         cfg.witch_modesty_spell_key,
     };
-    int best_off_score[5] = {};
-    int best_bl_score[5] = {};
+    struct CandSkill {
+        int score = 0;
+        uint16_t idx = kInvalidIndex16;
+        uint32_t key = 0;
+        int64_t hp_mag = 0;
+        uint8_t exec_flags = 0;
+        std::string name;
+    };
+    int best_single_score[5] = {};
+    int64_t best_single_dmg[5] = {};
+    CandSkill aoe_top1[5]{};
+    CandSkill aoe_top2[5]{};
+    int best_heal_score[5] = {};
+    int64_t best_heal_amt[5] = {};
+    CandSkill buff_top1[5]{};
+    CandSkill buff_top2[5]{};
+    CandSkill fallback_blessing[5]{};
 
     for (uint32_t i = 0; i < sk_limit; ++i) {
         uint32_t skey = 0;
@@ -6137,49 +16149,464 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
         const std::string sname = read_pa_str(nm_obj);
         if (sname.empty()) continue;
 
+        if (sname == "Damage_Fire") {
+            witch_spells_[static_cast<int>(WitchSchool::Power)].damage_skill_idx = static_cast<uint16_t>(i);
+            witch_spells_[static_cast<int>(WitchSchool::Power)].damage_skill_key = skey;
+            witch_spells_[static_cast<int>(WitchSchool::Power)].damage_skill_name = sname;
+        } else if (sname == "Damage_Lightning") {
+            witch_spells_[static_cast<int>(WitchSchool::Wisdom)].damage_skill_idx = static_cast<uint16_t>(i);
+            witch_spells_[static_cast<int>(WitchSchool::Wisdom)].damage_skill_key = skey;
+            witch_spells_[static_cast<int>(WitchSchool::Wisdom)].damage_skill_name = sname;
+            witch_spells_[static_cast<int>(WitchSchool::Goodness)].damage_skill_idx = static_cast<uint16_t>(i);
+            witch_spells_[static_cast<int>(WitchSchool::Goodness)].damage_skill_key = skey;
+            witch_spells_[static_cast<int>(WitchSchool::Goodness)].damage_skill_name = sname;
+        } else if (sname == "Damage_Ice") {
+            witch_spells_[static_cast<int>(WitchSchool::Modesty)].damage_skill_idx = static_cast<uint16_t>(i);
+            witch_spells_[static_cast<int>(WitchSchool::Modesty)].damage_skill_key = skey;
+            witch_spells_[static_cast<int>(WitchSchool::Modesty)].damage_skill_name = sname;
+        }
+
+        SkillStatEffectSummary eff{};
+        const bool has_usable_effects = has_hp_id && (sp != nullptr) &&
+            seh_classify_skill_stat_effects(sp, hp_stat_id, true, eff);
+        const bool safe_name = is_safe_witch_combat_skill_name(sname);
+        const bool has_b30_offense =
+            eff.has_b30_direct_damage || eff.has_b30_repeat_damage || eff.has_b30_status_damage;
+        const uint8_t exec_flags =
+            static_cast<uint8_t>((has_b30_offense ? 1u : 0u) |
+                                 ((eff.actor_effect_count > 0u || eff.c8_effect_count > 0u) ? 2u : 0u));
+        int64_t effective_offense_dmg = 0;
+        int offense_tier_bonus = 0;
+        if (eff.deals_hp_damage) {
+            effective_offense_dmg = eff.total_hp_damage;
+            offense_tier_bonus = 300 + sane_hp_magnitude_bonus(eff.total_hp_damage);
+        } else if (eff.has_b30_direct_damage) {
+            effective_offense_dmg = 100;
+            offense_tier_bonus = 240;
+        } else if (eff.has_b30_repeat_damage) {
+            effective_offense_dmg = 75;
+            offense_tier_bonus = 210;
+        } else if (eff.c8_effect_count > 0u) {
+            effective_offense_dmg = 60;
+            offense_tier_bonus = 180;
+        } else if (eff.has_b30_status_damage) {
+            effective_offense_dmg = 40;
+            offense_tier_bonus = 140;
+        } else if (eff.trigger_effect_count > 0u) {
+            offense_tier_bonus = 10;
+        }
+
+        const bool valid_offense_effect = has_usable_effects && !eff.has_extreme_instakill && !eff.heals_hp;
+        const bool valid_heal_effect = has_usable_effects && !eff.deals_hp_damage &&
+            !has_b30_offense && !eff.has_extreme_instakill;
+        const bool valid_buff_effect = has_usable_effects && (eff.actor_effect_count > 0u) &&
+            !eff.deals_hp_damage && !has_b30_offense && !eff.has_extreme_instakill;
+
         for (int s = 1; s <= 4; ++s) {
             const auto school = static_cast<WitchSchool>(s);
+
+            // 1. Single-Target burst spell (honors INI per-school override key; prefers verified HP / b30 / c8 damage).
             if (override_keys[s] != 0u && skey == override_keys[s]) {
-                witch_spells_[s].offense_skill_idx = static_cast<uint16_t>(i);
-                witch_spells_[s].offense_skill_key = skey;
-                witch_spells_[s].offense_skill_name = sname;
-                best_off_score[s] = 10000;
-            } else if (best_off_score[s] < 10000) {
+                witch_spells_[s].single_skill_idx = static_cast<uint16_t>(i);
+                witch_spells_[s].single_skill_key = skey;
+                witch_spells_[s].single_skill_dmg = effective_offense_dmg;
+                witch_spells_[s].single_exec_flags = exec_flags;
+                witch_spells_[s].single_skill_is_override = true;
+                witch_spells_[s].single_skill_name = sname;
+                best_single_score[s] = 10000;
+                best_single_dmg[s] = effective_offense_dmg;
+            } else if (valid_offense_effect && safe_name && best_single_score[s] < 10000) {
                 int sc = score_witch_offense_skill(school, sname);
-                if (sc > 0 && sp != nullptr && seh_read_skill_effect_count(sp) > 0u) {
-                    sc += 25;
+                if (sc == 0 && effective_offense_dmg > 0) {
+                    if (contains_ci_ascii(sname, "magic") || contains_ci_ascii(sname, "spell") ||
+                        contains_ci_ascii(sname, "fire") || contains_ci_ascii(sname, "ice") ||
+                        contains_ci_ascii(sname, "lightning") || contains_ci_ascii(sname, "wind") ||
+                        contains_ci_ascii(sname, "abyss") || contains_ci_ascii(sname, "dark") ||
+                        contains_ci_ascii(sname, "shock") || contains_ci_ascii(sname, "bolt") ||
+                        contains_ci_ascii(sname, "arrow") || contains_ci_ascii(sname, "emp")) {
+                        sc = 35;
+                    } else if (sname == "Damage_Percent") {
+                        sc = 25;
+                    } else if (sname == "Damage_Fixed") {
+                        sc = 22;
+                    } else if (sname == "Attack_DamageOnly") {
+                        sc = 20;
+                    } else if (eff.deals_hp_damage && eff.total_hp_damage >= 50 && eff.total_hp_damage <= 100000) {
+                        sc = 20;
+                    }
                 }
-                if (sc > best_off_score[s]) {
-                    best_off_score[s] = sc;
-                    witch_spells_[s].offense_skill_idx = static_cast<uint16_t>(i);
-                    witch_spells_[s].offense_skill_key = skey;
-                    witch_spells_[s].offense_skill_name = sname;
+                if (sc > 0) {
+                    sc += offense_tier_bonus;
+                    if (sc > best_single_score[s] ||
+                        (sc == best_single_score[s] && effective_offense_dmg > best_single_dmg[s] && effective_offense_dmg <= 50000)) {
+                        best_single_score[s] = sc;
+                        best_single_dmg[s] = effective_offense_dmg;
+                        witch_spells_[s].single_skill_idx = static_cast<uint16_t>(i);
+                        witch_spells_[s].single_skill_key = skey;
+                        witch_spells_[s].single_skill_dmg = effective_offense_dmg;
+                        witch_spells_[s].single_exec_flags = exec_flags;
+                        witch_spells_[s].single_skill_is_override = false;
+                        witch_spells_[s].single_skill_name = sname;
+                    }
                 }
             }
-            const int bsc = score_witch_blessing_skill(school, sname);
-            if (bsc > best_bl_score[s]) {
-                best_bl_score[s] = bsc;
-                witch_spells_[s].blessing_skill_idx = static_cast<uint16_t>(i);
-                witch_spells_[s].blessing_skill_key = skey;
-                witch_spells_[s].blessing_skill_name = sname;
+
+            if (!has_usable_effects || !safe_name) {
+                continue;
             }
+
+            // 2. AoE spell (prefers verified HP / b30 / c8 damage; track top 2 so we prefer a distinct AoE spell from Single-Target).
+            if (valid_offense_effect) {
+                int asc = score_witch_aoe_skill(school, sname);
+                if (asc == 0 && effective_offense_dmg > 0) {
+                    if (contains_ci_ascii(sname, "area") || contains_ci_ascii(sname, "tornado") ||
+                        contains_ci_ascii(sname, "pillar") || contains_ci_ascii(sname, "storm") ||
+                        contains_ci_ascii(sname, "wave") || contains_ci_ascii(sname, "explosion") ||
+                        contains_ci_ascii(sname, "blast") || contains_ci_ascii(sname, "nova") ||
+                        contains_ci_ascii(sname, "rain") || contains_ci_ascii(sname, "aoe") ||
+                        contains_ci_ascii(sname, "breath")) {
+                        asc = 28;
+                    } else if (sname == "Damage_Percent") {
+                        asc = 20;
+                    } else if (sname == "Damage_Fixed") {
+                        asc = 18;
+                    }
+                }
+                if (asc > 0) {
+                    asc += offense_tier_bonus;
+                    if (asc > aoe_top1[s].score) {
+                        aoe_top2[s] = aoe_top1[s];
+                        aoe_top1[s] = {asc, static_cast<uint16_t>(i), skey, effective_offense_dmg, exec_flags, sname};
+                    } else if (asc > aoe_top2[s].score) {
+                        aoe_top2[s] = {asc, static_cast<uint16_t>(i), skey, effective_offense_dmg, exec_flags, sname};
+                    }
+                }
+            }
+
+            // 3. Heal spell (prefers verified positive HP delta; also accepts named heal/recovery skills with +0xA8/+0xB8 effects).
+            if (valid_heal_effect) {
+                int hsc = score_witch_heal_skill(school, sname);
+                if (hsc == 0 && eff.heals_hp) {
+                    hsc = 25;
+                    if (contains_ci_ascii(sname, "hp") || contains_ci_ascii(sname, "potion") ||
+                        contains_ci_ascii(sname, "regen") || contains_ci_ascii(sname, "cure") ||
+                        contains_ci_ascii(sname, "restore") || contains_ci_ascii(sname, "life")) {
+                        hsc = 45;
+                    }
+                }
+                if (hsc > 0) {
+                    if (eff.heals_hp) hsc += 200 + sane_hp_magnitude_bonus(eff.total_hp_heal);
+                    if (hsc > best_heal_score[s] ||
+                        (hsc == best_heal_score[s] && eff.total_hp_heal > best_heal_amt[s] && eff.total_hp_heal <= 50000)) {
+                        best_heal_score[s] = hsc;
+                        best_heal_amt[s] = eff.total_hp_heal;
+                        witch_spells_[s].heal_skill_idx = static_cast<uint16_t>(i);
+                        witch_spells_[s].heal_skill_key = skey;
+                        witch_spells_[s].heal_skill_name = sname;
+                    }
+                }
+            }
+
+            // 4. Buff spell (requires zero HP damage; track top 2 so Buff stays distinct from Heal).
+            if (valid_buff_effect) {
+                int bsc = score_witch_buff_skill(school, sname);
+                if (bsc > 0) {
+                    if (eff.has_positive_non_hp_buff) bsc += 15;
+                    if (!eff.heals_hp) bsc += 10;
+                    if (bsc > buff_top1[s].score) {
+                        buff_top2[s] = buff_top1[s];
+                        buff_top1[s] = {bsc, static_cast<uint16_t>(i), skey, 0, 2u, sname};
+                    } else if (bsc > buff_top2[s].score) {
+                        buff_top2[s] = {bsc, static_cast<uint16_t>(i), skey, 0, 2u, sname};
+                    }
+                }
+                int fbsc = score_witch_blessing_skill(school, sname);
+                if (fbsc > 0) {
+                    if (eff.has_positive_non_hp_buff) fbsc += 15;
+                    if (!eff.heals_hp) fbsc += 10;
+                    if (fbsc > fallback_blessing[s].score) {
+                        fallback_blessing[s] = {fbsc, static_cast<uint16_t>(i), skey, 0, 2u, sname};
+                    }
+                }
+            }
+        }
+    }
+
+    if (!has_hp_id) {
+        nax::Logger::instance().info("WitchMagic: g_stat_config HP stat ID not yet initialized; deferring auto-discovery to first gameplay tick.");
+        return;
+    }
+
+    static bool s_logged_witch_magic_audit = true;
+    if (!s_logged_witch_magic_audit) {
+        s_logged_witch_magic_audit = true;
+        uint32_t n_a8 = 0, n_b8 = 0, n_c8 = 0, n_lv30 = 0, n_neg_a0 = 0, n_pos_a0 = 0, n_hp_neg = 0, n_hp_pos = 0;
+        uint32_t logged_a0 = 0, logged_c8 = 0, logged_elem = 0;
+        for (uint32_t si = 0; si < sk_limit; ++si) {
+            uint32_t skey = 0;
+            const uint8_t* nm_obj = nullptr;
+            uint8_t* sp = nullptr;
+            if (!seh_read_info_entry(sk_view, si, skey, nm_obj, sp) || !sp) continue;
+            SkillAuditProbe ap{};
+            if (!seh_probe_skill_audit(sp, hp_stat_id, ap)) continue;
+            if (ap.a8 > 0u && ap.a8 <= 64u) ++n_a8;
+            if (ap.b8 > 0u && ap.b8 <= 256u) ++n_b8;
+            if (ap.c8 > 0u && ap.c8 <= 64u) ++n_c8;
+            if (ap.b30_n > 0u) ++n_lv30;
+            if (ap.has_neg_a0) ++n_neg_a0;
+            if (ap.has_pos_a0) ++n_pos_a0;
+            if (ap.has_hp_neg) ++n_hp_neg;
+            if (ap.has_hp_pos) ++n_hp_pos;
+
+            const std::string sname = nm_obj ? read_pa_str(nm_obj) : std::string();
+            const bool is_interesting_name =
+                contains_ci_ascii(sname, "witch") || contains_ci_ascii(sname, "fire") ||
+                contains_ci_ascii(sname, "flame") || contains_ci_ascii(sname, "burn") ||
+                contains_ci_ascii(sname, "ice") || contains_ci_ascii(sname, "frost") ||
+                contains_ci_ascii(sname, "freeze") || contains_ci_ascii(sname, "lightning") ||
+                contains_ci_ascii(sname, "shock") || contains_ci_ascii(sname, "wind") ||
+                contains_ci_ascii(sname, "abyss") || contains_ci_ascii(sname, "heal") ||
+                contains_ci_ascii(sname, "cure") || contains_ci_ascii(sname, "dot") ||
+                contains_ci_ascii(sname, "damage") || contains_ci_ascii(sname, "poison") ||
+                contains_ci_ascii(sname, "bleed") || contains_ci_ascii(sname, "magic");
+
+            auto fmt_a0_and_b30 = [&](std::string& out_a0, std::string& out_b30) {
+                char buf[64]{};
+                for (uint32_t k = 0; k < ap.a0_n; ++k) {
+                    std::snprintf(buf, sizeof(buf), "%s(st=%u,m=%u,d=%lld)", k ? "," : "",
+                        static_cast<unsigned>(ap.a0_stat[k]), static_cast<unsigned>(ap.a0_mode[k]),
+                        static_cast<long long>(ap.a0_delta[k]));
+                    out_a0 += buf;
+                }
+                for (uint32_t k = 0; k < ap.b30_n; ++k) {
+                    std::snprintf(buf, sizeof(buf), "%s0x%02X(p90=0x%X,p94=0x%X)", k ? "," : "",
+                        static_cast<unsigned>(ap.b30_type[k]), ap.b30_p90[k], ap.b30_p94[k]);
+                    out_b30 += buf;
+                }
+            };
+
+            bool logged_here = false;
+            if (ap.a0_n > 0u && (ap.has_neg_a0 || ap.has_hp_neg || ap.has_hp_pos || is_interesting_name) && logged_a0 < 25u) {
+                std::string s_a0, s_b30;
+                fmt_a0_and_b30(s_a0, s_b30);
+                nax::Logger::instance().info(
+                    "WitchMagicAudit A0: idx=%u key=%u name='%s' a8=%u b8=%u c8=%u lv=%u a0=[%s] b30=[%s]",
+                    si, skey, sname.c_str(), ap.a8, ap.b8, ap.c8, ap.lv20, s_a0.c_str(), s_b30.c_str());
+                ++logged_a0;
+                logged_here = true;
+            }
+            if (!logged_here && ap.c8 > 0u && ap.c8 <= 64u && logged_c8 < 10u) {
+                std::string s_a0, s_b30;
+                fmt_a0_and_b30(s_a0, s_b30);
+                nax::Logger::instance().info(
+                    "WitchMagicAudit C8: idx=%u key=%u name='%s' a8=%u b8=%u c8=%u lv=%u b30=[%s]",
+                    si, skey, sname.c_str(), ap.a8, ap.b8, ap.c8, ap.lv20, s_b30.c_str());
+                ++logged_c8;
+                logged_here = true;
+            }
+            bool has_b30_dmg_type = false;
+            for (uint32_t bk = 0; bk < ap.b30_n; ++bk) {
+                if (ap.b30_type[bk] == 0x00u || ap.b30_type[bk] == 0x5Eu || ap.b30_type[bk] == 0x15u) {
+                    has_b30_dmg_type = true;
+                    break;
+                }
+            }
+            if (!logged_here && is_interesting_name && ap.b30_n > 0u &&
+                (logged_elem < 35u || (has_b30_dmg_type && is_safe_witch_combat_skill_name(sname) && logged_elem < 65u))) {
+                std::string s_a0, s_b30;
+                fmt_a0_and_b30(s_a0, s_b30);
+                nax::Logger::instance().info(
+                    "WitchMagicAudit B30: idx=%u key=%u name='%s' a8=%u b8=%u c8=%u lv=%u b30=[%s]",
+                    si, skey, sname.c_str(), ap.a8, ap.b8, ap.c8, ap.lv20, s_b30.c_str());
+                ++logged_elem;
+            }
+        }
+        nax::Logger::instance().info(
+            "WitchMagicAudit Summary (total=%u hpStatId=%u): a8>0:%u b8>0:%u c8>0:%u b30>0:%u anyNegA0:%u anyPosA0:%u hpNeg:%u hpPos:%u.",
+            sk_limit, static_cast<unsigned>(hp_stat_id),
+            n_a8, n_b8, n_c8, n_lv30, n_neg_a0, n_pos_a0, n_hp_neg, n_hp_pos);
+
+        // One-shot WitchVfxAudit: find safe non-damaging visual aura/cast/shield/elemental-self skills for Elowen's own body VFX.
+        uint32_t vfx_logged = 0u;
+        for (uint32_t si = 0; si < sk_limit && vfx_logged < 45u; ++si) {
+            uint32_t skey = 0;
+            const uint8_t* nm_obj = nullptr;
+            uint8_t* sp = nullptr;
+            if (!seh_read_info_entry(sk_view, si, skey, nm_obj, sp) || !sp || !nm_obj) continue;
+            const std::string sname = read_pa_str(nm_obj);
+            if (sname.empty()) continue;
+            const bool vfx_name =
+                contains_ci_ascii(sname, "aura") || contains_ci_ascii(sname, "cast") ||
+                contains_ci_ascii(sname, "glow") || contains_ci_ascii(sname, "effect") ||
+                contains_ci_ascii(sname, "vfx") || contains_ci_ascii(sname, "shield") ||
+                contains_ci_ascii(sname, "guard") || contains_ci_ascii(sname, "barrier") ||
+                contains_ci_ascii(sname, "enchant") || contains_ci_ascii(sname, "charge") ||
+                contains_ci_ascii(sname, "witch") || contains_ci_ascii(sname, "rune") ||
+                contains_ci_ascii(sname, "orb") || contains_ci_ascii(sname, "halo") ||
+                contains_ci_ascii(sname, "buff_fire") || contains_ci_ascii(sname, "buff_ice") ||
+                contains_ci_ascii(sname, "buff_lightning") || contains_ci_ascii(sname, "magic");
+            if (!vfx_name) continue;
+            SkillAuditProbe ap{};
+            if (!seh_probe_skill_audit(sp, hp_stat_id, ap) || ap.b30_n == 0u) continue;
+            bool unsafe_dmg = false;
+            for (uint32_t bk = 0; bk < ap.b30_n; ++bk) {
+                const uint8_t bt = ap.b30_type[bk];
+                if (bt == 0x00u || bt == 0x5Eu || bt == 0x32u) {
+                    unsafe_dmg = true;
+                    break;
+                }
+            }
+            if (unsafe_dmg) continue;
+            std::string bstr;
+            for (uint32_t k = 0; k < ap.b30_n; ++k) {
+                char bb[16]{};
+                std::snprintf(bb, sizeof(bb), "%s0x%02X", k ? "," : "", static_cast<unsigned>(ap.b30_type[k]));
+                bstr += bb;
+            }
+            nax::Logger::instance().info(
+                "WitchVfxAudit: idx=%u key=%u name='%s' a8=%u c8=%u lv=%u b30=[%s]",
+                si, skey, sname.c_str(), ap.a8, ap.c8, ap.lv20, bstr.c_str());
+            ++vfx_logged;
+        }
+    }
+
+    // v10: Resolve safe, verified non-damaging caster body VFX skills per Witch school (0x4F shield / 0x11 visual glow).
+    {
+        for (int s = 0; s < 5; ++s) {
+            g_witch_cast_vfx_primary_idx[s].store(kInvalidIndex16, std::memory_order_relaxed);
+            g_witch_cast_vfx_primary_key[s].store(0u, std::memory_order_relaxed);
+            g_witch_cast_vfx_secondary_idx[s].store(kInvalidIndex16, std::memory_order_relaxed);
+            g_witch_cast_vfx_secondary_key[s].store(0u, std::memory_order_relaxed);
+        }
+        uint16_t idx_ice_shield = kInvalidIndex16, idx_burn_vfx = kInvalidIndex16;
+        uint16_t idx_elec_aura = kInvalidIndex16, idx_void_vfx = kInvalidIndex16;
+        uint32_t key_ice_shield = 0u, key_burn_vfx = 0u, key_elec_aura = 0u, key_void_vfx = 0u;
+        for (uint32_t si = 0; si < sk_limit; ++si) {
+            uint32_t skey = 0;
+            const uint8_t* nm_obj = nullptr;
+            uint8_t* sp = nullptr;
+            if (!seh_read_info_entry(sk_view, si, skey, nm_obj, sp) || !sp || !nm_obj) continue;
+            const std::string sname = read_pa_str(nm_obj);
+            if (sname == "Active_IceShield") { idx_ice_shield = static_cast<uint16_t>(si); key_ice_shield = skey; }
+            else if (sname == "Passive_Effect_Burn") { idx_burn_vfx = static_cast<uint16_t>(si); key_burn_vfx = skey; }
+            else if (sname == "Passive_Aura_ElectricityArea") { idx_elec_aura = static_cast<uint16_t>(si); key_elec_aura = skey; }
+            else if (sname == "Passive_Effect_VoidKnight_Effect") { idx_void_vfx = static_cast<uint16_t>(si); key_void_vfx = skey; }
+            else if (sname == "Passive_Immune_Damage") {
+                g_immune_dmg_skill_idx.store(static_cast<uint16_t>(si), std::memory_order_release);
+                g_immune_dmg_skill_key.store(skey, std::memory_order_release);
+            }
+        }
+        auto bind_vfx = [](int s, uint16_t p_i, uint32_t p_k) {
+            g_witch_cast_vfx_primary_idx[s].store(p_i, std::memory_order_release);
+            g_witch_cast_vfx_primary_key[s].store(p_k, std::memory_order_release);
+            g_witch_cast_vfx_secondary_idx[s].store(kInvalidIndex16, std::memory_order_release);
+            g_witch_cast_vfx_secondary_key[s].store(0u, std::memory_order_release);
+        };
+        // v11: Single crisp non-ghostly elemental barrier/aura per school (no EffectGhost_* body transparency).
+        bind_vfx(1, idx_burn_vfx != kInvalidIndex16 ? idx_burn_vfx : idx_ice_shield,
+                    idx_burn_vfx != kInvalidIndex16 ? key_burn_vfx : key_ice_shield);
+        bind_vfx(2, idx_ice_shield, key_ice_shield);
+        bind_vfx(3, idx_elec_aura != kInvalidIndex16 ? idx_elec_aura : idx_ice_shield,
+                    idx_elec_aura != kInvalidIndex16 ? key_elec_aura : key_ice_shield);
+        bind_vfx(4, idx_void_vfx != kInvalidIndex16 ? idx_void_vfx : idx_ice_shield,
+                    idx_void_vfx != kInvalidIndex16 ? key_void_vfx : key_ice_shield);
+        static bool s_logged_vfx_bind = false;
+        if (!s_logged_vfx_bind) {
+            s_logged_vfx_bind = true;
+            nax::Logger::instance().info(
+                "WitchCastVfx ready: Power=(%u,%u) Wisdom=(%u,%u) Goodness=(%u,%u) Modesty=(%u,%u).",
+                g_witch_cast_vfx_primary_key[1].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_secondary_key[1].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_primary_key[2].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_secondary_key[2].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_primary_key[3].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_secondary_key[3].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_primary_key[4].load(std::memory_order_relaxed),
+                g_witch_cast_vfx_secondary_key[4].load(std::memory_order_relaxed));
         }
     }
 
     size_t ready_cnt = 0;
     for (int s = 1; s <= 4; ++s) {
-        const auto& ws = witch_spells_[s];
-        if (ws.offense_skill_idx != kInvalidIndex16) {
+        auto& ws = witch_spells_[s];
+        int64_t chosen_aoe_dmg = 0;
+        // Pick a distinct AoE spell when available; otherwise fall back to top1 / Single-Target.
+        if (aoe_top1[s].idx != kInvalidIndex16 && aoe_top1[s].idx != ws.single_skill_idx) {
+            ws.aoe_skill_idx = aoe_top1[s].idx;
+            ws.aoe_skill_key = aoe_top1[s].key;
+            ws.aoe_skill_dmg = aoe_top1[s].hp_mag;
+            ws.aoe_exec_flags = aoe_top1[s].exec_flags;
+            ws.aoe_skill_is_override = false;
+            ws.aoe_skill_name = aoe_top1[s].name;
+            chosen_aoe_dmg = aoe_top1[s].hp_mag;
+        } else if (aoe_top2[s].idx != kInvalidIndex16 && aoe_top2[s].idx != ws.single_skill_idx) {
+            ws.aoe_skill_idx = aoe_top2[s].idx;
+            ws.aoe_skill_key = aoe_top2[s].key;
+            ws.aoe_skill_dmg = aoe_top2[s].hp_mag;
+            ws.aoe_exec_flags = aoe_top2[s].exec_flags;
+            ws.aoe_skill_is_override = false;
+            ws.aoe_skill_name = aoe_top2[s].name;
+            chosen_aoe_dmg = aoe_top2[s].hp_mag;
+        } else if (aoe_top1[s].idx != kInvalidIndex16) {
+            ws.aoe_skill_idx = aoe_top1[s].idx;
+            ws.aoe_skill_key = aoe_top1[s].key;
+            ws.aoe_skill_dmg = aoe_top1[s].hp_mag;
+            ws.aoe_exec_flags = aoe_top1[s].exec_flags;
+            ws.aoe_skill_is_override = false;
+            ws.aoe_skill_name = aoe_top1[s].name;
+            chosen_aoe_dmg = aoe_top1[s].hp_mag;
+        } else if (ws.single_skill_idx != kInvalidIndex16) {
+            ws.aoe_skill_idx = ws.single_skill_idx;
+            ws.aoe_skill_key = ws.single_skill_key;
+            ws.aoe_skill_dmg = ws.single_skill_dmg;
+            ws.aoe_exec_flags = ws.single_exec_flags;
+            ws.aoe_skill_is_override = ws.single_skill_is_override;
+            ws.aoe_skill_name = ws.single_skill_name;
+            chosen_aoe_dmg = best_single_dmg[s];
+        }
+
+        if (buff_top1[s].idx != kInvalidIndex16 && buff_top1[s].idx != ws.heal_skill_idx) {
+            ws.buff_skill_idx = buff_top1[s].idx;
+            ws.buff_skill_key = buff_top1[s].key;
+            ws.buff_skill_name = buff_top1[s].name;
+        } else if (buff_top2[s].idx != kInvalidIndex16 && buff_top2[s].idx != ws.heal_skill_idx) {
+            ws.buff_skill_idx = buff_top2[s].idx;
+            ws.buff_skill_key = buff_top2[s].key;
+            ws.buff_skill_name = buff_top2[s].name;
+        } else if (fallback_blessing[s].idx != kInvalidIndex16 && fallback_blessing[s].idx != ws.heal_skill_idx) {
+            ws.buff_skill_idx = fallback_blessing[s].idx;
+            ws.buff_skill_key = fallback_blessing[s].key;
+            ws.buff_skill_name = fallback_blessing[s].name;
+        } else if (buff_top1[s].idx != kInvalidIndex16) {
+            ws.buff_skill_idx = buff_top1[s].idx;
+            ws.buff_skill_key = buff_top1[s].key;
+            ws.buff_skill_name = buff_top1[s].name;
+        } else if (fallback_blessing[s].idx != kInvalidIndex16) {
+            ws.buff_skill_idx = fallback_blessing[s].idx;
+            ws.buff_skill_key = fallback_blessing[s].key;
+            ws.buff_skill_name = fallback_blessing[s].name;
+        }
+
+        if (ws.single_skill_idx != kInvalidIndex16 || ws.aoe_skill_idx != kInvalidIndex16 ||
+            ws.heal_skill_idx != kInvalidIndex16 || ws.buff_skill_idx != kInvalidIndex16) {
             ++ready_cnt;
             nax::Logger::instance().info(
-                "WitchMagic [%s]: spell='%s' (idx=%u key=%u) blessing='%s' (idx=%u key=%u)",
+                "WitchMagic [%s] (hpStatId=%u): single='%s'(%u,dmg=%lld,ex=0x%X) aoe='%s'(%u,dmg=%lld,ex=0x%X) heal='%s'(%u,heal=%lld) buff='%s'(%u)",
                 witch_school_name(static_cast<WitchSchool>(s)),
-                ws.offense_skill_name.c_str(),
-                static_cast<unsigned>(ws.offense_skill_idx),
-                ws.offense_skill_key,
-                ws.blessing_skill_name.empty() ? "none" : ws.blessing_skill_name.c_str(),
-                static_cast<unsigned>(ws.blessing_skill_idx),
-                ws.blessing_skill_key);
+                static_cast<unsigned>(hp_stat_id),
+                ws.single_skill_name.empty() ? "none" : ws.single_skill_name.c_str(),
+                ws.single_skill_key,
+                static_cast<long long>(best_single_dmg[s]),
+                static_cast<unsigned>(ws.single_exec_flags),
+                ws.aoe_skill_name.empty() ? "none" : ws.aoe_skill_name.c_str(),
+                ws.aoe_skill_key,
+                static_cast<long long>(chosen_aoe_dmg),
+                static_cast<unsigned>(ws.aoe_exec_flags),
+                ws.heal_skill_name.empty() ? "none" : ws.heal_skill_name.c_str(),
+                ws.heal_skill_key,
+                static_cast<long long>(best_heal_amt[s]),
+                ws.buff_skill_name.empty() ? "none" : ws.buff_skill_name.c_str(),
+                ws.buff_skill_key);
         }
     }
     if (ready_cnt == 0) {
@@ -6187,23 +16614,656 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
     }
 }
 
-bool SpouseJobsBridge::request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms) {
+namespace {
+
+bool seh_read_actor_hp_ratio(const ResolvedSpouseSymbols& syms, const void* actor_ptr, float& out_ratio) noexcept;
+bool seh_resolve_actor_part_mgr(const void* client_actor, void*& out_part_mgr) noexcept;
+
+uint8_t seh_collect_nearby_combat_candidates(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint32_t spouse_actor_key,
+    float max_dist_sq,
+    uint32_t* out_keys,
+    size_t max_keys) noexcept {
+    if (!out_keys || max_keys == 0) {
+        return 0;
+    }
+    const size_t cap = std::min<size_t>(max_keys, kMaxNearbyCombatProbeKeys);
+    uint8_t best_tier[kMaxNearbyCombatProbeKeys]{};
+    float best_dist_sq[kMaxNearbyCombatProbeKeys]{};
+    uint32_t best_keys[kMaxNearbyCombatProbeKeys]{};
+    size_t best_cnt = 0;
+
+    // Tier 0 = non-marriageable actors (monsters, bandits, combat NPCs); Tier 1 = marriageable townsfolk.
+    // Sorting by (tier, dist_sq) guarantees nearby townsfolk never crowd actual enemies out of the probe cap.
+    auto insert_candidate = [&](uint32_t akey, uint8_t tier, float dsq) noexcept {
+        for (size_t j = 0; j < best_cnt; ++j) {
+            if (best_keys[j] == akey) {
+                return;
+            }
+        }
+        auto better = [](uint8_t ta, float da, uint8_t tb, float db) noexcept {
+            return (ta < tb) || (ta == tb && da < db);
+        };
+        if (best_cnt < cap) {
+            size_t pos = best_cnt++;
+            while (pos > 0 && better(tier, dsq, best_tier[pos - 1], best_dist_sq[pos - 1])) {
+                best_tier[pos] = best_tier[pos - 1];
+                best_dist_sq[pos] = best_dist_sq[pos - 1];
+                best_keys[pos] = best_keys[pos - 1];
+                --pos;
+            }
+            best_tier[pos] = tier;
+            best_dist_sq[pos] = dsq;
+            best_keys[pos] = akey;
+        } else if (better(tier, dsq, best_tier[cap - 1], best_dist_sq[cap - 1])) {
+            size_t pos = cap - 1;
+            while (pos > 0 && better(tier, dsq, best_tier[pos - 1], best_dist_sq[pos - 1])) {
+                best_tier[pos] = best_tier[pos - 1];
+                best_dist_sq[pos] = best_dist_sq[pos - 1];
+                best_keys[pos] = best_keys[pos - 1];
+                --pos;
+            }
+            best_tier[pos] = tier;
+            best_dist_sq[pos] = dsq;
+            best_keys[pos] = akey;
+        }
+    };
+
+    uint32_t obs_v28 = 0;
+    uint32_t obs_v48 = 0;
+    uint32_t obs_v58 = 0;
+    uint32_t obs_prox = 0;
+
+    // Source 1: ClientField proximity list (engine spatial index with precomputed exact dist_sq at pe+0x20).
+    // Always merge this with ActorContainer so streamed bandits/monsters are never missed even if container vectors omit them.
+    if (syms.g_game_client && syms.prox_ready_off != 0 && syms.prox_entries_off != 0 && syms.prox_count_off != 0) {
+        __try {
+            const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+            const auto* prox_holder = gc ? *reinterpret_cast<const uint8_t* const*>(gc + 0xC8) : nullptr;
+            const auto* prox_list = prox_holder ? *reinterpret_cast<const uint8_t* const*>(prox_holder) : nullptr;
+            if (prox_list && prox_list[syms.prox_ready_off] != 0) {
+                const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms.prox_entries_off);
+                const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + syms.prox_count_off);
+                obs_prox = count;
+                if (entries && count > 0 && count <= 16384u) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint8_t* pe = entries + static_cast<size_t>(i) * 0x28u;
+                        const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
+                        const float dsq = *reinterpret_cast<const float*>(pe + 0x20);
+                        if (!actor || !(dsq >= 0.0f) || dsq > max_dist_sq) continue;
+
+                        const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
+                        if (akey == 0 || akey == self_actor_key || akey == spouse_actor_key) continue;
+                        const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+                        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+                        if (!info || !comps || !is_valid_hostile_combat_actor_type(info[1])) continue;
+                        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+                        if (!status_comp || status_comp[0x293] != 0) continue; // Dead.
+                        const uint8_t tier = (info[0x20] != 0) ? 1u : 0u;
+                        insert_candidate(akey, tier, dsq);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    // Source 2: All loaded actors across ActorContainer's verified actor vectors
+    // (+0x58/+0x60 primary list scanned first, then +0x48/+0x50 secondary list, then +0x28/+0x30 type-0 list;
+    // verified @ 0x0057BD20..0x0057BF10). Each vector runs inside its own SEH block so a fault in one never aborts the others.
+    EngineWorldPosition self_pos{};
+    if (actor_mgr && self_player &&
+        seh_read_actor_world_pos_locked(syms, self_player, self_pos)) {
+        constexpr float kSectorSizeMeters = 1000.0f; // verified from 0x0632FE60 (FillDetectContext 0x023CA356)
+        constexpr size_t kContainerVecOffsets[3] = {0x58u, 0x48u, 0x28u};
+        const uint8_t* container = nullptr;
+        __try {
+            container = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x08);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            container = nullptr;
+        }
+        if (container) {
+            auto scan_one_container_vec = [&](size_t voff, uint32_t& out_cnt) noexcept {
+                __try {
+                    auto* const* arr = *reinterpret_cast<uint8_t* const* const*>(container + voff);
+                    const uint32_t cnt = *reinterpret_cast<const uint32_t*>(container + voff + 0x08u);
+                    out_cnt = cnt;
+                    if (!arr || cnt == 0 || cnt > kMaxLoadedActors) return;
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        const uint8_t* actor = arr[i];
+                        if (!actor) continue;
+                        const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
+                        if (akey == 0 || akey == self_actor_key || akey == spouse_actor_key) continue;
+                        const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+                        const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+                        if (!info || !comps || !is_valid_hostile_combat_actor_type(info[1])) continue;
+                        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+                        if (!status_comp || status_comp[0x293] != 0) continue; // Dead.
+                        const auto* move_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x1A0);
+                        if (!move_comp) continue;
+                        EngineWorldPosition pos{};
+                        std::memcpy(&pos, move_comp + 0xB4, sizeof(EngineWorldPosition));
+                        const int32_t dsx = static_cast<int32_t>(pos.sector_x) - static_cast<int32_t>(self_pos.sector_x);
+                        const int32_t dsz = static_cast<int32_t>(pos.sector_z) - static_cast<int32_t>(self_pos.sector_z);
+                        if (dsx < -1 || dsx > 1 || dsz < -1 || dsz > 1) continue;
+                        const float dx = (pos.x - self_pos.x) + static_cast<float>(dsx) * kSectorSizeMeters;
+                        const float dy = pos.y - self_pos.y;
+                        const float dz = (pos.z - self_pos.z) + static_cast<float>(dsz) * kSectorSizeMeters;
+                        const float dsq = dx * dx + dy * dy + dz * dz;
+                        if (!(dsq >= 0.0f) || dsq > max_dist_sq) continue;
+                        const uint8_t tier = (info[0x20] != 0) ? 1u : 0u;
+                        insert_candidate(akey, tier, dsq);
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            };
+            scan_one_container_vec(kContainerVecOffsets[0], obs_v58);
+            scan_one_container_vec(kContainerVecOffsets[1], obs_v48);
+            scan_one_container_vec(kContainerVecOffsets[2], obs_v28);
+        }
+    }
+
+    const uint64_t packed_vecs =
+        static_cast<uint64_t>(std::min<uint32_t>(obs_v48, 0xFFFFu)) |
+        (static_cast<uint64_t>(std::min<uint32_t>(obs_v58, 0xFFFFu)) << 16) |
+        (static_cast<uint64_t>(std::min<uint32_t>(obs_prox, 0xFFFFu)) << 32) |
+        (static_cast<uint64_t>(std::min<uint32_t>(obs_v28, 0xFFFFu)) << 48);
+    g_observed_actor_vec_counts.store(packed_vecs, std::memory_order_relaxed);
+
+    for (size_t i = 0; i < best_cnt; ++i) {
+        out_keys[i] = best_keys[i];
+    }
+    return static_cast<uint8_t>(best_cnt);
+}
+
+} // namespace
+
+bool SpouseJobsBridge::request_cast_witch_magic(
+    const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms, bool prefer_support) {
+    const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
     const int sidx = static_cast<int>(school);
-    if (sidx < 1 || sidx > 4 || !syms_.can_dispatch_server_dynamic_guard() || !syms_.fn_apply_self_skill) {
+    if (!cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic || sidx < 1 || sidx > 4 ||
+        !syms_.can_dispatch_server_dynamic_guard() ||
+        (!syms_.fn_apply_self_skill && !syms_.fn_add_passive_skill_buff)) {
         return false;
     }
+    if (!witch_spells_verified_with_hp_id_ && syms_.g_stat_config) {
+        uint16_t probe_hp_id = kInvalidIndex16;
+        if (seh_read_hp_stat_id(syms_, probe_hp_id)) {
+            resolve_witch_magic_skills(cfg);
+        }
+    }
     const auto& ws = witch_spells_[sidx];
-    if (ws.offense_skill_idx == kInvalidIndex16) {
+    // Never spam fn_apply_self_skill for SingleTarget/AoE when dmg == 0 (and not an explicit user INI override),
+    // because 0x0306E520 only applies buff lists and produces zero animation and zero damage. Keep Heal/Buff active.
+    const bool single_offense_usable = is_witch_offense_spell_usable(
+        ws.single_skill_idx, ws.single_skill_dmg, ws.single_skill_is_override);
+    const bool aoe_offense_usable = is_witch_offense_spell_usable(
+        ws.aoe_skill_idx, ws.aoe_skill_dmg, ws.aoe_skill_is_override);
+    const bool has_any_spell = (single_offense_usable || aoe_offense_usable ||
+        ws.heal_skill_idx != kInvalidIndex16 || ws.buff_skill_idx != kInvalidIndex16);
+    if (!has_any_spell) {
+        return false;
+    }
+    const uint64_t cd_ms = static_cast<uint64_t>(lstats.effective_cooldown_ms);
+    if (last_witch_magic_ms_ != 0 && now_ms >= last_witch_magic_ms_ &&
+        (now_ms - last_witch_magic_ms_) < cd_ms) {
+        return false;
+    }
+    if (last_witch_magic_attempt_ms_ != 0 && now_ms >= last_witch_magic_attempt_ms_ &&
+        (now_ms - last_witch_magic_attempt_ms_) < 2000u) {
         return false;
     }
     RawPlayerState ps{};
     if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
         return false;
     }
+
+    uint32_t spouse_actor_key = wardrobe_last_spouse_actor_key_;
+    uint16_t spouse_char_idx = (last_mind_spouse_char_idx_ != kInvalidIndex16)
+        ? last_mind_spouse_char_idx_
+        : wardrobe_last_spouse_char_idx_;
+    const bool using_combat_ally =
+        (witch_swap_state_.phase == WitchCombatSwapPhase::CombatActive) &&
+        (witch_swap_state_.combat_ally_key != 0u);
+    if (using_combat_ally) {
+        spouse_actor_key = witch_swap_state_.combat_ally_key;
+        if (witch_swap_spouse_char_idx_ != kInvalidIndex16) {
+            spouse_char_idx = witch_swap_spouse_char_idx_;
+        }
+    } else if (const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps)) {
+        bool married = false;
+        uint32_t npc_id = 0;
+        uint32_t live_sp_key = 0;
+        if (seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+                misc_comp, ps.self_char_idx, married, npc_id, live_sp_key) &&
+            married && live_sp_key != 0) {
+            spouse_actor_key = live_sp_key;
+        }
+    }
+
+    // Gather live battlefield & Companion Mind context so the Witch picks SingleTarget / AoE / Heal / Buff smartly.
+    float player_hp = -1.0f;
+    float spouse_hp = -1.0f;
+    seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), player_hp);
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0;
+    if (spouse_actor_key != 0 && ps.actor_mgr) {
+        seh_get_actor_container(ps.actor_mgr, actors, actor_cnt);
+        if (const uint8_t* sp_client = seh_find_any_client_actor_by_key(
+                ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key, spouse_actor_key)) {
+            seh_read_actor_hp_ratio(syms_, sp_client, spouse_hp);
+            if (!using_combat_ally) {
+                uint16_t live_cidx = kInvalidIndex16;
+                if (seh_read_client_actor_char_idx(sp_client, live_cidx)) {
+                    spouse_char_idx = live_cidx;
+                }
+            }
+        }
+    }
+
+    SpousePersonality personality = default_personality_for_school(school);
+    SpouseEmotion emotion = last_mind_emotion_;
+    if (spouse_char_idx != kInvalidIndex16) {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        if (const auto* st = mind_engine_.find(spouse_char_idx)) {
+            personality = st->personality;
+            emotion = classify_spouse_emotion(*st);
+        }
+    }
+
+    const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+    const bool combat_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
+    const uint32_t live_enemies = combat_fresh ? g_observed_enemy_count.load(std::memory_order_relaxed) : 0u;
+    const bool heal_ready = (last_witch_heal_ms_ == 0 ||
+        (now_ms >= last_witch_heal_ms_ && (now_ms - last_witch_heal_ms_) >= 10000u));
+    // Prioritize immediate offensive magic on combat start; only offer Buff after at least 2 offensive casts in this fight or when support is explicitly requested.
+    const bool buff_needed = (prefer_support || live_enemies == 0u || witch_offense_casts_in_fight_ >= 2u) &&
+        (last_witch_buff_ms_ == 0 ||
+         (now_ms >= last_witch_buff_ms_ && (now_ms - last_witch_buff_ms_) >= 30000u));
+
+    WitchSpellContext sctx{};
+    sctx.personality = personality;
+    sctx.emotion = emotion;
+    sctx.enemy_count = live_enemies;
+    sctx.player_hp_ratio = player_hp;
+    sctx.spouse_hp_ratio = spouse_hp;
+    sctx.has_single_target = single_offense_usable;
+    sctx.has_aoe = aoe_offense_usable;
+    sctx.has_heal = (ws.heal_skill_idx != kInvalidIndex16);
+    sctx.has_buff = (ws.buff_skill_idx != kInvalidIndex16);
+    sctx.allow_offense = (cfg.spouse_combat_mode == SpouseCombatMode::Fight) && !prefer_support;
+    sctx.allow_player_blessing = cfg.witch_magic_blessing_player;
+    sctx.heal_ready = heal_ready;
+    sctx.buff_needed = buff_needed;
+    sctx.prefer_support = prefer_support;
+
+    const WitchSpellChoice choice = select_witch_combat_spell(sctx);
+    uint16_t chosen_skill_idx = kInvalidIndex16;
+    uint32_t chosen_skill_key = 0u;
+    uint8_t chosen_exec_flags = 0u;
+    switch (choice.kind) {
+        case WitchSpellKind::SingleTarget:
+            chosen_skill_idx = ws.single_skill_idx;
+            chosen_skill_key = ws.single_skill_key;
+            chosen_exec_flags = ws.single_exec_flags;
+            break;
+        case WitchSpellKind::AoE:
+            chosen_skill_idx = ws.aoe_skill_idx;
+            chosen_skill_key = ws.aoe_skill_key;
+            chosen_exec_flags = ws.aoe_exec_flags;
+            break;
+        case WitchSpellKind::Heal:
+            chosen_skill_idx = ws.heal_skill_idx;
+            chosen_skill_key = ws.heal_skill_key;
+            chosen_exec_flags = 2u;
+            break;
+        case WitchSpellKind::Buff:
+            chosen_skill_idx = ws.buff_skill_idx;
+            chosen_skill_key = ws.buff_skill_key;
+            chosen_exec_flags = 2u;
+            break;
+        case WitchSpellKind::None:
+        default:
+            if (live_enemies > 0u &&
+                (last_witch_skip_log_ms_ == 0u ||
+                 (now_ms >= last_witch_skip_log_ms_ && (now_ms - last_witch_skip_log_ms_) >= 6000u))) {
+                last_witch_skip_log_ms_ = now_ms;
+                nax::Logger::instance().info(
+                    "WitchMagic skip [%s]: enemies=%u singleOk=%d(dmg=%lld) aoeOk=%d(dmg=%lld) allowOff=%d buffNeed=%d healReady=%d.",
+                    witch_school_name(school), live_enemies,
+                    single_offense_usable ? 1 : 0, static_cast<long long>(ws.single_skill_dmg),
+                    aoe_offense_usable ? 1 : 0, static_cast<long long>(ws.aoe_skill_dmg),
+                    sctx.allow_offense ? 1 : 0, buff_needed ? 1 : 0, heal_ready ? 1 : 0);
+            }
+            return false;
+    }
+    if (chosen_skill_idx == kInvalidIndex16) {
+        return false;
+    }
+
     if (!init_server_handler_once()) {
         return false;
     }
 
+    // Do not overlap two 4-stage casts on top of each other.
+    if (active_witch_spell_.active) {
+        return false;
+    }
+
+    PendingWitchSpellCast pending{};
+    pending.active = true;
+    pending.prefer_support = prefer_support;
+    pending.heal_spouse = choice.also_heal_spouse;
+    pending.blessing_enabled = cfg.witch_magic_blessing_player;
+    pending.school = school;
+    pending.kind = choice.kind;
+    pending.offense_skill_idx = chosen_skill_idx;
+    pending.blessing_skill_idx = ws.buff_skill_idx;
+    pending.offense_skill_key = chosen_skill_key;
+    if (choice.kind == WitchSpellKind::SingleTarget || choice.kind == WitchSpellKind::AoE) {
+        pending.damage_skill_idx = ws.damage_skill_idx;
+        pending.damage_skill_key = ws.damage_skill_key;
+    }
+    pending.offense_exec_flags = chosen_exec_flags;
+    pending.bonus_elemental_pulses = lstats.bonus_elemental_pulses;
+    pending.max_aoe_targets = lstats.max_aoe_targets;
+    pending.ward_kind = static_cast<uint8_t>(lstats.active_ward);
+    pending.spouse_actor_key = spouse_actor_key;
+
+    const bool is_offense_spell = (choice.kind == WitchSpellKind::SingleTarget || choice.kind == WitchSpellKind::AoE);
+
+    // Graceful fallback if Client VFX symbols are unavailable or in Passive mode (honor CHECKLIST #10:
+    // no combat casting stance/VFX in Passive mode while still letting Companion Mind's protective Heal/Buff land).
+    if (!syms_.can_spawn_client_vfx() || cfg.spouse_combat_mode != SpouseCombatMode::Fight ||
+        spouse_actor_key == 0u || !ps.actor_mgr) {
+        if (is_offense_spell && cfg.spouse_combat_mode != SpouseCombatMode::Fight) {
+            return false;
+        }
+        return dispatch_witch_spell_server_hit(
+            pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
+    }
+
+    const uint8_t* sp_cli = seh_find_any_client_actor_by_key(
+        ps.actor_mgr, ps.self_player, ps.self_actor_key, spouse_actor_key);
+    if (!sp_cli) {
+        // Never fire invisible remote offensive hits while the Witch is unloaded far away; wait for catch-up warp!
+        if (is_offense_spell) {
+            return false;
+        }
+        return dispatch_witch_spell_server_hit(
+            pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
+    }
+
+    // Pick live primary visual target (Kliff for Heal/Buff; closest engaged enemy across all ActorContainer vectors).
+    uint32_t target_key = 0u;
+    const uint8_t* tgt_cli = nullptr;
+    if (choice.kind == WitchSpellKind::Heal || choice.kind == WitchSpellKind::Buff) {
+        target_key = ps.self_actor_key;
+        tgt_cli = ps.self_player;
+    } else {
+        target_key = g_observed_primary_enemy_key.load(std::memory_order_relaxed);
+        if (target_key != 0u && target_key != ps.self_actor_key && target_key != spouse_actor_key) {
+            tgt_cli = seh_find_any_client_actor_by_key(
+                ps.actor_mgr, ps.self_player, ps.self_actor_key, target_key);
+        }
+        if (!tgt_cli) {
+            uint32_t near_keys[kMaxNearbyCombatProbeKeys]{};
+            const uint32_t ncnt = seh_collect_nearby_combat_candidates(
+                syms_, ps.actor_mgr, ps.self_player, ps.self_actor_key, spouse_actor_key, 40.0f * 40.0f,
+                near_keys, kMaxNearbyCombatProbeKeys);
+            for (uint32_t ni = 0u; ni < ncnt; ++ni) {
+                const uint8_t* cand = seh_find_any_client_actor_by_key(
+                    ps.actor_mgr, ps.self_player, ps.self_actor_key, near_keys[ni]);
+                if (cand) {
+                    target_key = near_keys[ni];
+                    tgt_cli = cand;
+                    break;
+                }
+            }
+        }
+    }
+    if (!tgt_cli) {
+        if (is_offense_spell) {
+            return false;
+        }
+        return dispatch_witch_spell_server_hit(
+            pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
+    }
+
+    EngineWorldPosition sp_wpos{}, tgt_wpos{};
+    if (!seh_read_actor_world_pos_locked(syms_, sp_cli, sp_wpos) ||
+        !seh_read_actor_world_pos_locked(syms_, tgt_cli, tgt_wpos)) {
+        if (is_offense_spell) {
+            return false;
+        }
+        return dispatch_witch_spell_server_hit(
+            pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
+    }
+
+    const Vec3 sp_abs{
+        static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x,
+        sp_wpos.y,
+        static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z,
+    };
+    const Vec3 tgt_abs{
+        static_cast<float>(tgt_wpos.sector_x) * 1000.0f + tgt_wpos.x,
+        tgt_wpos.y + 1.15f,
+        static_cast<float>(tgt_wpos.sector_z) * 1000.0f + tgt_wpos.z,
+    };
+    const Vec3 dv = vec_sub(tgt_abs, Vec3{sp_abs.x, sp_abs.y + 1.15f, sp_abs.z});
+    const float dist_m = vec_len(dv);
+    if (!std::isfinite(dist_m) || dist_m > 38.0f) {
+        // Range-gate offensive casts to 38m so she never hits mobs remotely from far away without visible casting/VFX.
+        if (is_offense_spell) {
+            return false;
+        }
+        return dispatch_witch_spell_server_hit(
+            pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
+    }
+
+    const uint32_t seq_num = witch_cast_style_seq_++;
+    if (choice.kind == WitchSpellKind::Heal || choice.kind == WitchSpellKind::Buff) {
+        pending.style = WitchCastStyle::RadiantBlessing;
+        pending.prepare_ms = scale_witch_prepare_ms(650u, lstats.cast_speed_pct);
+    } else {
+        static constexpr WitchCastStyle kOffenseStyles[5] = {
+            WitchCastStyle::ArcaneLance,
+            WitchCastStyle::TempestNova,
+            WitchCastStyle::SkyCall,
+            WitchCastStyle::DualBarrage,
+            WitchCastStyle::VoidVortex,
+        };
+        pending.style = kOffenseStyles[seq_num % 5u];
+        pending.prepare_ms = scale_witch_prepare_ms(820u, lstats.cast_speed_pct);
+    }
+    pending.primary_target_key = target_key;
+    pending.vfx = select_witch_vfx_keys_for_school(school, choice.kind, seq_num);
+    pending.vfx.impact_scale *= lstats.vfx_impact_scale_mult;
+    pending.travel_ms = compute_witch_spell_travel_ms(dist_m);
+    pending.start_ms = now_ms;
+    pending.launch_pos[0] = sp_abs.x;
+    pending.launch_pos[1] = sp_abs.y + 1.15f;
+    pending.launch_pos[2] = sp_abs.z;
+    pending.target_pos[0] = tgt_abs.x;
+    pending.target_pos[1] = tgt_abs.y;
+    pending.target_pos[2] = tgt_abs.z;
+
+    const WitchSpellTimingEval init_ev = evaluate_witch_spell_timing(
+        pending.start_ms, pending.prepare_ms, pending.travel_ms, now_ms, pending.vfx.arc_height_m);
+
+    // Select complete 4-phase Pearl Abyss 2_phw Witch spellcasting chain: Start (stt) -> Channel Loop (ing) -> Release (att) -> Recovery (end).
+    if (choice.kind == WitchSpellKind::Heal || choice.kind == WitchSpellKind::Buff) {
+        pending.native_prep_clip = 8u;  // castingd_stt_handr
+        pending.native_ing_clip  = 9u;  // castingd_ing_handr (loop)
+        pending.native_rel_clip  = 10u; // castingd_att_handr
+        pending.native_end_clip  = 3u;  // castingb_end_handlr
+    } else if (choice.kind == WitchSpellKind::AoE) {
+        if ((seq_num & 1u) == 0u) {
+            pending.native_prep_clip = 4u;  // castingc_stt_handlr
+            pending.native_ing_clip  = 5u;  // castingc_ing_handlr (loop)
+            pending.native_rel_clip  = 6u;  // castingc_att_handlr
+            pending.native_end_clip  = 7u;  // castingc_end_handlr
+        } else {
+            pending.native_prep_clip = 0u;  // castingb_stt_handlr
+            pending.native_ing_clip  = 1u;  // castingb_ing_handlr (loop)
+            pending.native_rel_clip  = 11u; // summontornado_move_f_handlr
+            pending.native_end_clip  = 3u;  // castingb_end_handlr
+        }
+    } else {
+        if ((seq_num & 1u) == 0u) {
+            pending.native_prep_clip = 0u;  // castingb_stt_handlr
+            pending.native_ing_clip  = 1u;  // castingb_ing_handlr (loop)
+            pending.native_rel_clip  = 2u;  // castingb_att_03_handlr
+            pending.native_end_clip  = 3u;  // castingb_end_handlr
+        } else {
+            pending.native_prep_clip = 4u;  // castingc_stt_handlr
+            pending.native_ing_clip  = 5u;  // castingc_ing_handlr (loop)
+            pending.native_rel_clip  = ((seq_num & 2u) == 0u) ? 12u : 13u; // explosionshot / fire
+            pending.native_end_clip  = 7u;  // castingc_end_handlr
+        }
+    }
+
+    // Turn Elowen's full actor transform toward her spell target when casting as LivingTogether;
+    // when fighting as a native SpawnType=1 combat ally, let native combat AI drive movement and animations.
+    if (!using_combat_ally && dist_m > 0.25f) {
+        const float target_yaw = std::atan2(dv.x, dv.z);
+        dispatch_server_face_spouse_yaw(spouse_actor_key, target_yaw, now_ms);
+    }
+
+    // Phase 1 (Start): Play native stt clip (one-shot) with smooth crossfade from CombatIdle.
+    pending.native_prep_played = using_combat_ally
+        ? false
+        : seh_play_native_witch_anim(syms_, sp_cli, pending.native_prep_clip, 0.18f, false);
+
+    // Publish active cast window for read-only live hand tracking (zero bone writes in IPoseModifier).
+    WitchCastPoseSnapshot cast_pose{};
+    cast_pose.active = true;
+    cast_pose.native_anim_active = pending.native_prep_played;
+    cast_pose.kind = choice.kind;
+    cast_pose.style = pending.style;
+    cast_pose.start_ms = now_ms;
+    cast_pose.duration_ms = init_ev.total_anim_ms + 450u;
+    cast_pose.release_ms = pending.prepare_ms;
+    if (dist_m > 0.25f) {
+        cast_pose.target_dir = vec_scale(dv, 1.0f / dist_m);
+        cast_pose.has_target_dir = true;
+    }
+    write_witch_cast_pose_snapshot(cast_pose);
+
+    active_witch_spell_ = pending;
+    if (is_offense_spell) {
+        ++witch_offense_casts_in_fight_;
+    }
+    last_witch_magic_ms_ = now_ms;
+    last_witch_magic_attempt_ms_ = now_ms;
+    return true;
+}
+
+bool SpouseJobsBridge::dispatch_server_face_spouse_yaw(uint32_t spouse_actor_key, float target_yaw, uint64_t now_ms) noexcept {
+    if (spouse_actor_key == 0u || !std::isfinite(target_yaw) || !init_server_handler_once()) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+    if (slot.ready_seq.load(std::memory_order_acquire) != 0u &&
+        (prev_ms == 0 || now_ms < prev_ms || (now_ms - prev_ms) < 2000u)) {
+        return false;
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::FaceSpouseYaw);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.target_actor_key = spouse_actor_key;
+    cmd.kiss_spouse_yaw = target_yaw;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+bool SpouseJobsBridge::dispatch_server_phase_step_spouse(
+    uint32_t spouse_actor_key,
+    float dx_m,
+    float dy_m,
+    float dz_m,
+    float target_yaw,
+    uint64_t now_ms) noexcept {
+    if (spouse_actor_key == 0u || !std::isfinite(dx_m) || !std::isfinite(dy_m) || !std::isfinite(dz_m) ||
+        !std::isfinite(target_yaw) || !init_server_handler_once() ||
+        g_server_shutdown.load(std::memory_order_acquire) || is_logout_ui_mode()) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_actor_key == 0u || ps.self_session_id == 0u) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    if (slot.ready_seq.load(std::memory_order_acquire) != 0) {
+        const uint64_t disp_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (disp_ms != 0 && now_ms >= disp_ms && (now_ms - disp_ms) < 2000u) {
+            return false;
+        }
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::FaceSpouseYaw);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.target_actor_key = spouse_actor_key;
+    cmd.kiss_offset_x = std::clamp(dx_m, -12.0f, 12.0f);
+    cmd.kiss_offset_z = std::clamp(dz_m, -12.0f, 12.0f);
+    cmd.combat_ally_pos[1] = std::clamp(dy_m, -1.0f, 1.0f);
+    cmd.kiss_spouse_yaw = target_yaw;
+    cmd.kiss_teleport_needed = 1u;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+bool SpouseJobsBridge::dispatch_witch_spell_server_hit(
+    const PendingWitchSpellCast& cast,
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint32_t self_session_id,
+    uint64_t now_ms,
+    bool update_attempt_ts) {
+    if (!init_server_handler_once() || cast.offense_skill_idx == kInvalidIndex16) {
+        return false;
+    }
     const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
     const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
     auto& slot = g_server_cmd_slots[slot_idx];
@@ -6218,11 +17278,28 @@ bool SpouseJobsBridge::request_cast_witch_magic(const SpouseJobsConfig& cfg, Wit
 
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::CastWitchMagic);
-    cmd.witch_offense_skill_idx = ws.offense_skill_idx;
-    cmd.witch_blessing_skill_idx = ws.blessing_skill_idx;
-    cmd.witch_school = static_cast<uint8_t>(school);
-    cmd.witch_blessing_enabled = cfg.witch_magic_blessing_player ? 1u : 0u;
+    cmd.witch_offense_skill_idx = cast.offense_skill_idx;
+    cmd.witch_blessing_skill_idx = cast.blessing_skill_idx;
+    cmd.witch_offense_skill_key = cast.offense_skill_key;
+    if (cast.kind == WitchSpellKind::SingleTarget || cast.kind == WitchSpellKind::AoE) {
+        cmd.witch_damage_skill_idx = cast.damage_skill_idx;
+        cmd.witch_damage_skill_key = cast.damage_skill_key;
+    }
+    cmd.witch_offense_exec_flags = cast.offense_exec_flags;
+    cmd.witch_school = static_cast<uint8_t>(cast.school);
+    cmd.witch_spell_kind = static_cast<uint8_t>(cast.kind);
+    cmd.witch_blessing_enabled = cast.blessing_enabled ? 1u : 0u;
+    cmd.witch_heal_spouse = cast.heal_spouse ? 1u : 0u;
+    cmd.witch_bonus_pulses = cast.bonus_elemental_pulses;
+    cmd.witch_max_aoe_targets = cast.max_aoe_targets;
+    cmd.witch_ward_kind = cast.ward_kind;
+    if (cast.kind == WitchSpellKind::SingleTarget || cast.kind == WitchSpellKind::AoE) {
+        cmd.nearby_actor_count = seh_collect_nearby_combat_candidates(
+            syms_, static_cast<const uint8_t*>(actor_mgr), self_player, self_actor_key, cast.spouse_actor_key, 60.0f * 60.0f,
+            cmd.nearby_actor_keys, kMaxNearbyCombatProbeKeys);
+    }
 
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
@@ -6231,18 +17308,758 @@ bool SpouseJobsBridge::request_cast_witch_magic(const SpouseJobsConfig& cfg, Wit
     NaxServerSpouseWireToken tok{};
     tok.seq = seq;
     tok.slot_idx = slot_idx;
-    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+    if (!seh_post_server_token(syms_, self_actor_key, self_session_id, tok)) {
         slot.dispatched_ms.store(0, std::memory_order_relaxed);
         slot.ready_seq.store(0, std::memory_order_release);
         return false;
     }
-    last_witch_magic_ms_ = now_ms;
+    if (update_attempt_ts) {
+        last_witch_magic_attempt_ms_ = now_ms;
+    }
     return true;
 }
 
-bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms) {
+void SpouseJobsBridge::cleanup_expired_client_vfx(
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint64_t now_ms,
+    bool force_all) noexcept {
+    for (auto& entry : tracked_client_vfx_) {
+        if (!entry.active) continue;
+        if (!force_all && now_ms < entry.expire_ms) continue;
+        if (entry.host_actor_key != 0u) {
+            if (const uint8_t* host = seh_find_any_client_actor_by_key(
+                    actor_mgr, self_player, self_actor_key, entry.host_actor_key)) {
+                seh_remove_client_effect(syms_, host, entry.effect_key, entry.tag_id);
+            }
+        }
+        entry = TrackedClientVfx{};
+    }
+}
+
+void SpouseJobsBridge::cancel_active_witch_spell(
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint64_t now_ms) noexcept {
+    if (active_witch_spell_.active && active_witch_spell_.spouse_actor_key != 0u) {
+        if (const uint8_t* sp = seh_find_any_client_actor_by_key(
+                actor_mgr, self_player, self_actor_key, active_witch_spell_.spouse_actor_key)) {
+            if (active_witch_spell_.conjure_tag_primary != 0u) {
+                seh_remove_client_effect(syms_, sp, active_witch_spell_.vfx.conjure_key, active_witch_spell_.conjure_tag_primary);
+            }
+            if (active_witch_spell_.conjure_tag_secondary != 0u) {
+                seh_remove_client_effect(syms_, sp, active_witch_spell_.vfx.conjure_secondary_key, active_witch_spell_.conjure_tag_secondary);
+            }
+            for (const uint32_t ptag : active_witch_spell_.proj_ring_tags) {
+                if (ptag != 0u) {
+                    seh_remove_client_effect(syms_, sp, active_witch_spell_.vfx.projectile_key, ptag);
+                }
+            }
+        }
+    }
+    active_witch_spell_ = PendingWitchSpellCast{};
+    write_witch_cast_pose_snapshot(WitchCastPoseSnapshot{});
+    write_witch_live_hands_snapshot(WitchLiveHandsSnapshot{});
+    cleanup_expired_client_vfx(actor_mgr, self_player, self_actor_key, now_ms, true);
+}
+
+void SpouseJobsBridge::step_active_witch_spell_vfx(
+    const SpouseJobsConfig& cfg,
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint32_t self_session_id,
+    uint8_t* const* actors,
+    uint32_t actor_cnt,
+    const uint8_t* spouse_client,
+    uint32_t spouse_actor_key,
+    uint64_t now_ms) {
+    (void)actors;
+    (void)actor_cnt;
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool combat_active_now = (g_observed_enemy_count.load(std::memory_order_relaxed) > 0u);
+    const bool kiss_now = is_lip_kiss_active();
+    const bool vfx_suppressed = !cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
+        cfg.spouse_combat_mode != SpouseCombatMode::Fight || cutscene_suppressed_ || kiss_now ||
+        !syms_.can_spawn_client_vfx();
+    const bool out_of_combat_cleanup = !combat_active_now &&
+        (!active_witch_spell_.active ||
+         (active_witch_spell_.kind != WitchSpellKind::Heal && active_witch_spell_.kind != WitchSpellKind::Buff));
+    cleanup_expired_client_vfx(actor_mgr, self_player, self_actor_key, now_ms, vfx_suppressed || out_of_combat_cleanup);
+    if (!active_witch_spell_.active) {
+        return;
+    }
+    if (vfx_suppressed || out_of_combat_cleanup || !spouse_client || spouse_actor_key != active_witch_spell_.spouse_actor_key) {
+        cancel_active_witch_spell(actor_mgr, self_player, self_actor_key, now_ms);
+        return;
+    }
+
+    auto alloc_vfx_tag = [&]() noexcept -> uint32_t {
+        const uint32_t seq = witch_vfx_tag_seq_++;
+        return 0x4E410000u | ((seq % 0xFFFFu) + 1u);
+    };
+    auto track_vfx = [&](uint32_t host_key, uint32_t eff_key, uint32_t tag_id, uint64_t expire_ms) noexcept {
+        for (auto& e : tracked_client_vfx_) {
+            if (!e.active) {
+                e.active = true;
+                e.host_actor_key = host_key;
+                e.effect_key = eff_key;
+                e.tag_id = tag_id;
+                e.expire_ms = expire_ms;
+                return;
+            }
+        }
+        // Evict oldest slot cleanly if full.
+        size_t oldest = 0u;
+        for (size_t i = 1u; i < tracked_client_vfx_.size(); ++i) {
+            if (tracked_client_vfx_[i].expire_ms < tracked_client_vfx_[oldest].expire_ms) {
+                oldest = i;
+            }
+        }
+        if (tracked_client_vfx_[oldest].host_actor_key != 0u) {
+            if (const uint8_t* h = seh_find_any_client_actor_by_key(
+                    actor_mgr, self_player, self_actor_key, tracked_client_vfx_[oldest].host_actor_key)) {
+                seh_remove_client_effect(syms_, h, tracked_client_vfx_[oldest].effect_key, tracked_client_vfx_[oldest].tag_id);
+            }
+        }
+        tracked_client_vfx_[oldest] = TrackedClientVfx{true, host_key, eff_key, tag_id, expire_ms};
+    };
+    auto remove_tracked_tag = [&](const uint8_t* host, uint32_t eff_key, uint32_t& tag_id) noexcept {
+        if (tag_id == 0u) return;
+        if (host) {
+            seh_remove_client_effect(syms_, host, eff_key, tag_id);
+        }
+        for (auto& e : tracked_client_vfx_) {
+            if (e.active && e.tag_id == tag_id) {
+                e = TrackedClientVfx{};
+            }
+        }
+        tag_id = 0u;
+    };
+
+    EngineWorldPosition sp_wpos{};
+    if (!seh_read_actor_world_pos_locked(syms_, spouse_client, sp_wpos)) {
+        cancel_active_witch_spell(actor_mgr, self_player, self_actor_key, now_ms);
+        return;
+    }
+    const Vec3 sp_abs{
+        static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x,
+        sp_wpos.y,
+        static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z,
+    };
+
+    // Keep tracking live target position across self_player and all three ActorContainer vectors,
+    // rejecting (0,0,0) origin resets or sudden >45m teleports when a mob dies mid-flight.
+    const uint8_t* tgt_cli = seh_find_any_client_actor_by_key(
+        actor_mgr, self_player, self_actor_key, active_witch_spell_.primary_target_key);
+    if (tgt_cli) {
+        EngineWorldPosition tgt_wpos{};
+        if (seh_read_actor_world_pos_locked(syms_, tgt_cli, tgt_wpos)) {
+            const float tx = static_cast<float>(tgt_wpos.sector_x) * 1000.0f + tgt_wpos.x;
+            const float ty = tgt_wpos.y + 1.15f;
+            const float tz = static_cast<float>(tgt_wpos.sector_z) * 1000.0f + tgt_wpos.z;
+            if (should_accept_live_spell_target_update(
+                    active_witch_spell_.target_pos[0], active_witch_spell_.target_pos[1], active_witch_spell_.target_pos[2],
+                    tx, ty, tz)) {
+                active_witch_spell_.target_pos[0] = tx;
+                active_witch_spell_.target_pos[1] = ty;
+                active_witch_spell_.target_pos[2] = tz;
+            }
+        }
+    }
+    const Vec3 tgt_abs{
+        active_witch_spell_.target_pos[0],
+        active_witch_spell_.target_pos[1],
+        active_witch_spell_.target_pos[2],
+    };
+    const Vec3 to_tgt = vec_sub(tgt_abs, Vec3{sp_abs.x, sp_abs.y + 1.15f, sp_abs.z});
+    const Vec3 aim_dir = vec_normalize(to_tgt, Vec3{0.0f, 0.0f, 1.0f});
+    float aim_quat[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    make_spell_direction_quat(aim_dir, aim_quat);
+
+    // Compute exact live world-space orb position between her cupped hands (from IPoseModifier seqlock).
+    Vec3 hand_world = vec_add(sp_abs, vec_add(vec_scale(aim_dir, 0.42f), Vec3{0.0f, 1.18f, 0.0f}));
+    {
+        WitchLiveHandsSnapshot hs{};
+        if (read_witch_live_hands_snapshot(hs) && hs.valid) {
+            const bool fresh = (hs.updated_ms >= now_ms)
+                ? ((hs.updated_ms - now_ms) <= 250u)
+                : ((now_ms - hs.updated_ms) <= 300u);
+            if (fresh) {
+                const Vec3 rel = hs.mid_hand_rel;
+                if (std::isfinite(rel.x) && std::isfinite(rel.y) && std::isfinite(rel.z) &&
+                    std::fabs(rel.x) < 2.0f && rel.y > 0.2f && rel.y < 2.6f && std::fabs(rel.z) < 2.0f) {
+                    hand_world = vec_add(sp_abs, rel);
+                }
+            }
+        }
+    }
+
+    const WitchSpellTimingEval ev = evaluate_witch_spell_timing(
+        active_witch_spell_.start_ms,
+        active_witch_spell_.prepare_ms,
+        active_witch_spell_.travel_ms,
+        now_ms,
+        active_witch_spell_.vfx.arc_height_m);
+
+    // STAGE 1: PREPARE / CONJURE — Transition seamlessly from stt into looping ing channel clip once stt settles,
+    // and conjure glowing elemental sphere directly between her live hands!
+    const bool is_native_combat_ally = (witch_swap_state_.phase == WitchCombatSwapPhase::CombatActive);
+    if (ev.should_conjure && !ev.should_launch) {
+        const uint64_t stt_to_ing_ms =
+            (active_witch_spell_.kind == WitchSpellKind::Heal || active_witch_spell_.kind == WitchSpellKind::Buff)
+                ? 340u
+                : 420u;
+        if (!is_native_combat_ally && !active_witch_spell_.native_ing_played &&
+            now_ms >= active_witch_spell_.start_ms &&
+            (now_ms - active_witch_spell_.start_ms) >= stt_to_ing_ms) {
+            active_witch_spell_.native_ing_played =
+                seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_ing_clip, 0.18f, true);
+        }
+        const bool need_refresh = !active_witch_spell_.conjure_spawned ||
+            (now_ms >= active_witch_spell_.last_conjure_refresh_ms &&
+             (now_ms - active_witch_spell_.last_conjure_refresh_ms) >= 340u);
+        if (need_refresh) {
+            const float hpos[3] = {hand_world.x, hand_world.y, hand_world.z};
+            const uint32_t t1 = alloc_vfx_tag();
+            uint8_t fail_stage = 0u;
+            uint16_t eff_idx = kInvalidIndex16;
+            if (seh_spawn_client_world_effect(
+                    syms_, spouse_client, active_witch_spell_.vfx.conjure_key, t1,
+                    hpos, aim_quat, active_witch_spell_.vfx.conjure_scale, true, &fail_stage, &eff_idx)) {
+                active_witch_spell_.conjure_tag_primary = t1;
+                ++active_witch_spell_.conjure_ok_cnt;
+                active_witch_spell_.conjure_eff_idx = eff_idx;
+            } else if (fail_stage != 0u) {
+                active_witch_spell_.last_vfx_fail_stage = fail_stage;
+            }
+            if (active_witch_spell_.vfx.conjure_secondary_key != 0u &&
+                active_witch_spell_.vfx.conjure_secondary_key != active_witch_spell_.vfx.conjure_key) {
+                const uint32_t t2 = alloc_vfx_tag();
+                uint8_t fail2 = 0u;
+                if (seh_spawn_client_world_effect(
+                        syms_, spouse_client, active_witch_spell_.vfx.conjure_secondary_key, t2,
+                        hpos, aim_quat, active_witch_spell_.vfx.conjure_scale * 0.88f, true, &fail2, nullptr)) {
+                    active_witch_spell_.conjure_tag_secondary = t2;
+                    ++active_witch_spell_.conjure_ok_cnt;
+                } else if (fail2 != 0u) {
+                    active_witch_spell_.last_vfx_fail_stage = fail2;
+                }
+            }
+            active_witch_spell_.conjure_spawned = true;
+            active_witch_spell_.last_conjure_refresh_ms = now_ms;
+        }
+        return;
+    }
+
+    // STAGE 2 & 3: RELEASE & TRAVEL — Launch blazing elemental comet bursts across 3D space toward target!
+    if (ev.should_launch && !ev.should_impact) {
+        if (!active_witch_spell_.release_fired) {
+            active_witch_spell_.launch_pos[0] = hand_world.x;
+            active_witch_spell_.launch_pos[1] = hand_world.y;
+            active_witch_spell_.launch_pos[2] = hand_world.z;
+            active_witch_spell_.release_fired = true;
+            active_witch_spell_.release_fired_ms = now_ms;
+            active_witch_spell_.last_proj_step_ms = 0u;
+            // Play native release animation cleanly without mid-cast yaw teleports (pre-cast facing is handled by Ranged Witch AI).
+            if (!is_native_combat_ally) {
+                active_witch_spell_.native_rel_played =
+                    seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_rel_clip, 0.14f, false);
+            } else {
+                active_witch_spell_.native_rel_played = false;
+            }
+            WitchCastPoseSnapshot cur_pose{};
+            if (read_witch_cast_pose_snapshot(cur_pose) && cur_pose.active) {
+                cur_pose.native_anim_active = active_witch_spell_.native_rel_played;
+                write_witch_cast_pose_snapshot(cur_pose);
+            }
+        }
+
+        if (active_witch_spell_.last_proj_step_ms == 0u ||
+            (now_ms >= active_witch_spell_.last_proj_step_ms &&
+             (now_ms - active_witch_spell_.last_proj_step_ms) >= 60u)) {
+            const Vec3 p0{
+                active_witch_spell_.launch_pos[0],
+                active_witch_spell_.launch_pos[1],
+                active_witch_spell_.launch_pos[2],
+            };
+            const float u = ev.travel_u;
+            const Vec3 p_cur{
+                p0.x + (tgt_abs.x - p0.x) * u,
+                p0.y + (tgt_abs.y - p0.y) * u + ev.arc_offset_y_m,
+                p0.z + (tgt_abs.z - p0.z) * u,
+            };
+            float flight_quat[4]{0.0f, 0.0f, 0.0f, 1.0f};
+            make_spell_direction_quat(vec_sub(tgt_abs, p0), flight_quat);
+
+            const float ppos[3] = {p_cur.x, p_cur.y, p_cur.z};
+            const uint32_t ptag = alloc_vfx_tag();
+            uint8_t pfail = 0u;
+            uint16_t pidx = kInvalidIndex16;
+            if (seh_spawn_client_world_effect(
+                    syms_, spouse_client, active_witch_spell_.vfx.projectile_key, ptag,
+                    ppos, flight_quat, active_witch_spell_.vfx.projectile_scale, true, &pfail, &pidx)) {
+                ++active_witch_spell_.proj_ok_cnt;
+                active_witch_spell_.proj_eff_idx = pidx;
+            } else if (pfail != 0u) {
+                active_witch_spell_.last_vfx_fail_stage = pfail;
+            }
+            active_witch_spell_.last_proj_step_ms = now_ms;
+        }
+        return;
+    }
+
+    // STAGE 4: IMPACT — Detonate elemental explosion on target, synchronized with server skill hit!
+    if (ev.should_impact && !active_witch_spell_.impact_fired) {
+        const float ipos[3] = {tgt_abs.x, tgt_abs.y, tgt_abs.z};
+        const uint8_t* impact_host = tgt_cli ? tgt_cli : spouse_client;
+        const uint32_t itag1 = alloc_vfx_tag();
+        uint8_t ifail = 0u;
+        uint16_t iidx = kInvalidIndex16;
+        if (seh_spawn_client_world_effect(
+                syms_, impact_host, active_witch_spell_.vfx.impact_key, itag1,
+                ipos, aim_quat, active_witch_spell_.vfx.impact_scale, true, &ifail, &iidx)) {
+            ++active_witch_spell_.impact_ok_cnt;
+            active_witch_spell_.impact_eff_idx = iidx;
+        } else if (ifail != 0u) {
+            active_witch_spell_.last_vfx_fail_stage = ifail;
+        }
+        if (active_witch_spell_.vfx.impact_secondary_key != 0u &&
+            active_witch_spell_.vfx.impact_secondary_key != active_witch_spell_.vfx.impact_key) {
+            const uint32_t itag2 = alloc_vfx_tag();
+            uint8_t ifail2 = 0u;
+            if (seh_spawn_client_world_effect(
+                    syms_, impact_host, active_witch_spell_.vfx.impact_secondary_key, itag2,
+                    ipos, aim_quat, active_witch_spell_.vfx.impact_scale * 0.92f, true, &ifail2, nullptr)) {
+                ++active_witch_spell_.impact_ok_cnt;
+            } else if (ifail2 != 0u) {
+                active_witch_spell_.last_vfx_fail_stage = ifail2;
+            }
+        }
+        // For AoE spells, also detonate secondary elemental bursts on up to 2 additional nearby enemies!
+        if (active_witch_spell_.kind == WitchSpellKind::AoE && actor_mgr) {
+            uint32_t aoe_keys[kMaxNearbyCombatProbeKeys]{};
+            const uint32_t aoe_cnt = seh_collect_nearby_combat_candidates(
+                syms_, static_cast<const uint8_t*>(actor_mgr), self_player, self_actor_key, spouse_actor_key, 45.0f * 45.0f,
+                aoe_keys, kMaxNearbyCombatProbeKeys);
+            uint32_t extra_bursts = 0u;
+            for (uint32_t ai = 0u; ai < aoe_cnt && extra_bursts < 2u; ++ai) {
+                if (aoe_keys[ai] == active_witch_spell_.primary_target_key ||
+                    aoe_keys[ai] == self_actor_key || aoe_keys[ai] == spouse_actor_key) {
+                    continue;
+                }
+                const uint8_t* other = seh_find_any_client_actor_by_key(
+                    actor_mgr, self_player, self_actor_key, aoe_keys[ai]);
+                if (!other) continue;
+                EngineWorldPosition o_wpos{};
+                if (!seh_read_actor_world_pos_locked(syms_, other, o_wpos)) continue;
+                const Vec3 o_abs{
+                    static_cast<float>(o_wpos.sector_x) * 1000.0f + o_wpos.x,
+                    o_wpos.y + 1.15f,
+                    static_cast<float>(o_wpos.sector_z) * 1000.0f + o_wpos.z,
+                };
+                if (vec_len(vec_sub(o_abs, tgt_abs)) > 9.0f) continue;
+                const float opos[3] = {o_abs.x, o_abs.y, o_abs.z};
+                const uint32_t otag = alloc_vfx_tag();
+                if (seh_spawn_client_world_effect(
+                        syms_, other, active_witch_spell_.vfx.impact_key, otag,
+                        opos, aim_quat, active_witch_spell_.vfx.impact_scale * 0.88f, true)) {
+                    ++active_witch_spell_.impact_ok_cnt;
+                    ++extra_bursts;
+                }
+            }
+        }
+        (void)track_vfx;
+        (void)remove_tracked_tag;
+
+        // Synchronize actual server skill hit (damage / CC / heal / buff) right with visual detonation!
+        const bool dispatched = dispatch_witch_spell_server_hit(
+            active_witch_spell_, actor_mgr, self_player, self_actor_key, self_session_id, now_ms);
+        active_witch_spell_.impact_fired = true;
+        active_witch_spell_.impact_fired_ms = now_ms;
+
+        const float dist_m = vec_len(vec_sub(tgt_abs, Vec3{
+            active_witch_spell_.launch_pos[0],
+            active_witch_spell_.launch_pos[1],
+            active_witch_spell_.launch_pos[2],
+        }));
+        nax::Logger::instance().info(
+            "WitchSpellVFX [%s] [%s]: Prepare(%ums)->Travel(%ums, %.1fm)->Impact(dispatched=%d) fx=(%u/%u/%u) idx=(%u/%u/%u) ok=(c=%u p=%u i=%u fail=%u) nativeAnim=(s=%d i=%d r=%d).",
+            witch_school_name(active_witch_spell_.school),
+            witch_spell_kind_name(active_witch_spell_.kind),
+            active_witch_spell_.prepare_ms,
+            active_witch_spell_.travel_ms,
+            static_cast<double>(dist_m),
+            dispatched ? 1 : 0,
+            active_witch_spell_.vfx.conjure_key,
+            active_witch_spell_.vfx.projectile_key,
+            active_witch_spell_.vfx.impact_key,
+            static_cast<unsigned>(active_witch_spell_.conjure_eff_idx),
+            static_cast<unsigned>(active_witch_spell_.proj_eff_idx),
+            static_cast<unsigned>(active_witch_spell_.impact_eff_idx),
+            static_cast<unsigned>(active_witch_spell_.conjure_ok_cnt),
+            static_cast<unsigned>(active_witch_spell_.proj_ok_cnt),
+            static_cast<unsigned>(active_witch_spell_.impact_ok_cnt),
+            static_cast<unsigned>(active_witch_spell_.last_vfx_fail_stage),
+            active_witch_spell_.native_prep_played ? 1 : 0,
+            active_witch_spell_.native_ing_played ? 1 : 0,
+            active_witch_spell_.native_rel_played ? 1 : 0);
+    }
+
+    // STAGE 5: RECOVER — Play native end recovery clip once release follow-through completes, then hold
+    // active_witch_spell_ for 450ms so the end recovery clip finishes cleanly before blending back to CombatIdle.
+    if (witch_swap_state_.phase != WitchCombatSwapPhase::CombatActive &&
+        active_witch_spell_.impact_fired && !active_witch_spell_.native_end_attempted &&
+        active_witch_spell_.release_fired_ms != 0u &&
+        now_ms >= active_witch_spell_.release_fired_ms + 680u) {
+        active_witch_spell_.native_end_attempted = true;
+        active_witch_spell_.native_end_played =
+            seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_end_clip, 0.20f, false);
+        if (active_witch_spell_.native_end_played) {
+            active_witch_spell_.native_end_played_ms = now_ms;
+        }
+    }
+
+    const bool end_recovery_finished =
+        (active_witch_spell_.native_end_played &&
+         active_witch_spell_.native_end_played_ms != 0u &&
+         now_ms >= active_witch_spell_.native_end_played_ms + 450u) ||
+        (!active_witch_spell_.native_end_played &&
+         active_witch_spell_.impact_fired_ms != 0u &&
+         now_ms >= active_witch_spell_.impact_fired_ms + 1150u);
+    if (ev.stage == WitchSpellStage::Done && end_recovery_finished) {
+        active_witch_spell_ = PendingWitchSpellCast{};
+    }
+}
+
+void SpouseJobsBridge::update_witch_spell_vfx_tick(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (last_witch_ai_tick_ms_ == 0u || (now_ms >= last_witch_ai_tick_ms_ && (now_ms - last_witch_ai_tick_ms_) >= 50u)) {
+        last_witch_ai_tick_ms_ = now_ms;
+        step_witch_ranged_ai_fast(cfg, now_ms);
+    }
+    if (!syms_.can_spawn_client_vfx()) {
+        return;
+    }
+    bool any_tracked = false;
+    for (const auto& e : tracked_client_vfx_) {
+        if (e.active) {
+            any_tracked = true;
+            break;
+        }
+    }
+    if (!active_witch_spell_.active && !any_tracked) {
+        return;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || !ps.actor_mgr) {
+        return;
+    }
+    const uint32_t sp_key = active_witch_spell_.active ? active_witch_spell_.spouse_actor_key : 0u;
+    const uint8_t* sp_cli = (sp_key != 0u)
+        ? seh_find_any_client_actor_by_key(ps.actor_mgr, ps.self_player, ps.self_actor_key, sp_key)
+        : nullptr;
+    step_active_witch_spell_vfx(
+        cfg, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id,
+        nullptr, 0u, sp_cli, sp_key, now_ms);
+}
+
+void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
+        cutscene_suppressed_ ||
+        (!syms_.fn_apply_self_skill && !syms_.fn_add_passive_skill_buff)) {
+        return;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || !ps.actor_mgr || !ps.self_comps) {
+        return;
+    }
+    const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+    bool married = false;
+    uint32_t npc_id = 0u;
+    uint32_t spouse_actor_key = 0u;
+    if (!misc_comp ||
+        !seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+            misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) ||
+        !married || spouse_actor_key == 0u) {
+        return;
+    }
+    uint8_t* const* actors = nullptr;
+    uint32_t actor_cnt = 0u;
+    seh_get_actor_container(ps.actor_mgr, actors, actor_cnt);
+    const uint8_t* spouse_client = seh_find_any_client_actor_by_key(
+        ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key, spouse_actor_key);
+    uint16_t sp_char_idx = kInvalidIndex16;
+    const WitchSchool school =
+        (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx))
+            ? lookup_witch_school(sp_char_idx)
+            : WitchSchool::None;
+    if (school == WitchSchool::None) {
+        return;
+    }
+    if (!witch_spells_verified_with_hp_id_ && syms_.g_stat_config) {
+        uint16_t probe_hp_id = kInvalidIndex16;
+        if (seh_read_hp_stat_id(syms_, probe_hp_id)) {
+            resolve_witch_magic_skills(cfg);
+        }
+    }
+    const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+    const bool combat_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
+    const bool has_live_enemies = combat_fresh && (g_observed_enemy_count.load(std::memory_order_relaxed) > 0u);
+    if (!has_live_enemies) {
+        witch_offense_casts_in_fight_ = 0u;
+    }
+    const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
+    const uint64_t cd_ms = static_cast<uint64_t>(lstats.effective_cooldown_ms);
+    const bool cast_cd_ready = (last_witch_magic_ms_ == 0 ||
+        (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms));
+    const bool attempt_ready = (last_witch_magic_attempt_ms_ == 0 ||
+        (now_ms >= last_witch_magic_attempt_ms_ && (now_ms - last_witch_magic_attempt_ms_) >= 400u));
+    // Companion RPG Loadout Auras: Party Rush Aura refreshes Skill_RushAttackBuff on Kliff in combat;
+    // Regeneration Aura periodically pulses Active_Recovery_HP on Kliff and spouse when hurt.
+    if (has_live_enemies && cfg.spouse_combat_mode == SpouseCombatMode::Fight && spouse_client != nullptr) {
+        const auto& ws_aura = witch_spells_[static_cast<int>(school)];
+        if (lstats.has_party_rush_aura && ws_aura.buff_skill_idx != kInvalidIndex16 &&
+            (last_loadout_aura_ms_ == 0u || (now_ms >= last_loadout_aura_ms_ && (now_ms - last_loadout_aura_ms_) >= 15000u))) {
+            PendingWitchSpellCast aura_cast{};
+            aura_cast.active = true;
+            aura_cast.school = school;
+            aura_cast.kind = WitchSpellKind::Buff;
+            aura_cast.offense_skill_idx = ws_aura.buff_skill_idx;
+            aura_cast.blessing_skill_idx = ws_aura.buff_skill_idx;
+            aura_cast.offense_skill_key = ws_aura.buff_skill_key;
+            aura_cast.offense_exec_flags = 2u;
+            aura_cast.spouse_actor_key = spouse_actor_key;
+            if (dispatch_witch_spell_server_hit(
+                    aura_cast, ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player),
+                    ps.self_actor_key, ps.self_session_id, now_ms, false)) {
+                last_loadout_aura_ms_ = now_ms;
+            }
+        }
+        if (lstats.has_regen_aura && ws_aura.heal_skill_idx != kInvalidIndex16 &&
+            (last_loadout_regen_ms_ == 0u || (now_ms >= last_loadout_regen_ms_ && (now_ms - last_loadout_regen_ms_) >= 12000u))) {
+            float p_hp_r = -1.0f;
+            float s_hp_r = -1.0f;
+            const bool hurt =
+                (seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_hp_r) && p_hp_r >= 0.0f && p_hp_r < 0.95f) ||
+                (seh_read_actor_hp_ratio(syms_, spouse_client, s_hp_r) && s_hp_r >= 0.0f && s_hp_r < 0.95f);
+            if (hurt) {
+                PendingWitchSpellCast regen_cast{};
+                regen_cast.active = true;
+                regen_cast.heal_spouse = true;
+                regen_cast.school = school;
+                regen_cast.kind = WitchSpellKind::Heal;
+                regen_cast.offense_skill_idx = ws_aura.heal_skill_idx;
+                regen_cast.offense_skill_key = ws_aura.heal_skill_key;
+                regen_cast.offense_exec_flags = 2u;
+                regen_cast.spouse_actor_key = spouse_actor_key;
+                if (dispatch_witch_spell_server_hit(
+                        regen_cast, ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player),
+                        ps.self_actor_key, ps.self_session_id, now_ms, false)) {
+                    last_loadout_regen_ms_ = now_ms;
+                }
+            }
+        }
+    }
+    bool need_post_fight_heal = false;
+    const float post_heal_thresh = static_cast<float>(lstats.heal_threshold_pct) / 100.0f;
+    if (!has_live_enemies && spouse_client != nullptr && cast_cd_ready && attempt_ready &&
+        (last_witch_heal_ms_ == 0 || (now_ms >= last_witch_heal_ms_ && (now_ms - last_witch_heal_ms_) >= 10000u))) {
+        float p_hp = -1.0f;
+        float s_hp = -1.0f;
+        if ((seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_hp) &&
+             p_hp >= 0.0f && p_hp < post_heal_thresh) ||
+            (seh_read_actor_hp_ratio(syms_, spouse_client, s_hp) &&
+             s_hp >= 0.0f && s_hp < post_heal_thresh)) {
+            need_post_fight_heal = true;
+        }
+    }
+    float target_yaw = 0.0f;
+    float abs_yaw_err = 0.0f;
+    float nearest_enemy_dist_m = 999.0f;
+    float enemy_dx_m = 0.0f;
+    float enemy_dz_m = 0.0f;
+    EngineWorldPosition sp_cur_wpos{};
+    bool has_sp_cur_wpos = false;
+    bool has_target_yaw = false;
+    const uint32_t prim_ek = g_observed_primary_enemy_key.load(std::memory_order_relaxed);
+    if (has_live_enemies && prim_ek != 0u && spouse_client && actors && actor_cnt > 0u) {
+        const uint8_t* ek_cli = seh_find_client_actor_by_key(actors, actor_cnt, prim_ek);
+        EngineWorldPosition ek_wpos{};
+        if (ek_cli &&
+            seh_read_actor_world_pos_locked(syms_, spouse_client, sp_cur_wpos) &&
+            seh_read_actor_world_pos_locked(syms_, ek_cli, ek_wpos)) {
+            has_sp_cur_wpos = true;
+            const float dx = (static_cast<float>(ek_wpos.sector_x - sp_cur_wpos.sector_x) * 1000.0f) + (ek_wpos.x - sp_cur_wpos.x);
+            const float dz = (static_cast<float>(ek_wpos.sector_z - sp_cur_wpos.sector_z) * 1000.0f) + (ek_wpos.z - sp_cur_wpos.z);
+            const float d2 = dx * dx + dz * dz;
+            if (d2 > 0.25f) {
+                nearest_enemy_dist_m = std::sqrt(d2);
+                enemy_dx_m = dx;
+                enemy_dz_m = dz;
+                target_yaw = std::atan2(dx, dz);
+                has_target_yaw = std::isfinite(target_yaw);
+                float fwd_x = 0.0f, fwd_z = 0.0f;
+                if (has_target_yaw && read_spouse_head_fwd_world(fwd_x, fwd_z)) {
+                    const float cur_yaw = std::atan2(fwd_x, fwd_z);
+                    if (std::isfinite(cur_yaw)) {
+                        float diff = target_yaw - cur_yaw;
+                        while (diff > 3.14159265f) diff -= 6.2831853f;
+                        while (diff < -3.14159265f) diff += 6.2831853f;
+                        abs_yaw_err = std::fabs(diff);
+                    }
+                } else if (has_target_yaw) {
+                    abs_yaw_err = 1.0f;
+                }
+            }
+        }
+    }
+    uint32_t ai_player_veh_key = 0u;
+    seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), ai_player_veh_key);
+    WitchRangedAiInput ai_in{};
+    ai_in.feature_enabled = cfg.enabled && cfg.enable_witch_combat_magic;
+    ai_in.is_married_witch = true;
+    ai_in.combat_enabled = cfg.enable_spouse_combat;
+    ai_in.fight_mode = (cfg.spouse_combat_mode == SpouseCombatMode::Fight);
+    ai_in.spouse_spawned = (spouse_actor_key != 0u && spouse_client != nullptr);
+    ai_in.enemies_engaged = has_live_enemies;
+    ai_in.need_post_fight_heal = need_post_fight_heal;
+    ai_in.cast_in_progress = active_witch_spell_.active;
+    ai_in.cast_cd_ready = cast_cd_ready && attempt_ready;
+    ai_in.abs_yaw_error_rad = has_target_yaw ? abs_yaw_err : 0.0f;
+    ai_in.nearest_enemy_dist_m = nearest_enemy_dist_m;
+    ai_in.force_cancel =
+        (cutscene_suppressed_ && !pause_menu_active_) ||
+        is_lip_kiss_active() ||
+        spouse_shop_session_active_ ||
+        (ai_player_veh_key != 0u) ||
+        is_logout_ui_mode() ||
+        g_server_shutdown.load(std::memory_order_acquire);
+    ai_in.now_ms = now_ms;
+
+    const WitchRangedAiStep ai_step = step_witch_ranged_ai(witch_ranged_ai_, ai_in);
+    if (ai_step.action == WitchRangedAiAction::CancelCast) {
+        clear_witch_combat_anim_state();
+    } else if (ai_step.action == WitchRangedAiAction::PhaseStep && has_target_yaw && has_sp_cur_wpos) {
+        // Aggressive Arcane Flank-Step: never retreat in fear; blink 5.5m laterally onto the enemy's exposed flank
+        // (alternating left/right at 75 deg off the enemy line) to surround them with Kliff and keep blasting.
+        const float inv_d = (nearest_enemy_dist_m > 0.25f) ? (1.0f / nearest_enemy_dist_m) : 1.0f;
+        const float to_x = enemy_dx_m * inv_d;
+        const float to_z = enemy_dz_m * inv_d;
+        const float side_sign = ((witch_phase_step_seq_++ & 1u) == 0u) ? 1.0f : -1.0f;
+        constexpr float kCos75 = 0.25881905f;
+        constexpr float kSin75 = 0.96592583f;
+        const float dir_x = to_x * kCos75 - to_z * (kSin75 * side_sign);
+        const float dir_z = to_x * (kSin75 * side_sign) + to_z * kCos75;
+        constexpr float kFlankDistM = 5.5f;
+        const float step_dx = dir_x * kFlankDistM;
+        const float step_dz = dir_z * kFlankDistM;
+        float step_dy = 0.0f;
+        EngineWorldPosition pl_wpos{};
+        if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), pl_wpos)) {
+            step_dy = std::clamp((pl_wpos.y - sp_cur_wpos.y) * 0.35f, -0.75f, 0.75f);
+        }
+        const float new_yaw = std::atan2(enemy_dx_m - step_dx, enemy_dz_m - step_dz);
+        if (dispatch_server_phase_step_spouse(spouse_actor_key, step_dx, step_dy, step_dz, new_yaw, now_ms)) {
+            if (syms_.can_spawn_client_vfx() && spouse_client) {
+                const WitchSpellVfxSet bfx = select_witch_vfx_keys_for_school(school, WitchSpellKind::AoE, witch_phase_step_seq_);
+                const float id_q[4]{0.0f, 0.0f, 0.0f, 1.0f};
+                const float dep_pos[3]{
+                    static_cast<float>(sp_cur_wpos.sector_x) * 1000.0f + sp_cur_wpos.x,
+                    sp_cur_wpos.y + 1.0f,
+                    static_cast<float>(sp_cur_wpos.sector_z) * 1000.0f + sp_cur_wpos.z,
+                };
+                const float arr_pos[3]{
+                    dep_pos[0] + step_dx,
+                    dep_pos[1] + step_dy,
+                    dep_pos[2] + step_dz,
+                };
+                const uint32_t t_dep = 0x4E590001u + ((witch_phase_step_seq_ * 2u) & 0x7FFEu);
+                const uint32_t t_arr = t_dep + 1u;
+                seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_dep, dep_pos, id_q, 1.35f, false, nullptr, nullptr);
+                seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_arr, arr_pos, id_q, 1.35f, false, nullptr, nullptr);
+            }
+            nax::Logger::instance().info(
+                "WitchFlankStep: enemyDist=%.1fm -> flanked %.1fm (dx=%.1f dz=%.1f).",
+                static_cast<double>(nearest_enemy_dist_m),
+                static_cast<double>(kFlankDistM),
+                static_cast<double>(step_dx),
+                static_cast<double>(step_dz));
+        }
+    } else if (ai_step.action == WitchRangedAiAction::FaceTarget && has_target_yaw) {
+        dispatch_server_face_spouse_yaw(spouse_actor_key, target_yaw, now_ms);
+    } else if (ai_step.action == WitchRangedAiAction::StartCast) {
+        request_cast_witch_magic(cfg, school, now_ms, need_post_fight_heal);
+    }
+
+    if (spouse_client && syms_.can_play_native_witch_anims()) {
+        float raw_speed_mps = 0.0f;
+        EngineWorldPosition cur_wpos{};
+        if (seh_read_actor_world_pos_locked(syms_, spouse_client, cur_wpos)) {
+            const float wx = static_cast<float>(cur_wpos.sector_x) * 1000.0f + cur_wpos.x;
+            const float wy = cur_wpos.y;
+            const float wz = static_cast<float>(cur_wpos.sector_z) * 1000.0f + cur_wpos.z;
+            if (witch_anim_has_prev_pos_ && now_ms > witch_anim_prev_pos_ms_) {
+                const float dt_s = static_cast<float>(now_ms - witch_anim_prev_pos_ms_) * 0.001f;
+                if (dt_s >= 0.04f && dt_s <= 2.5f) {
+                    const float dx = wx - witch_anim_prev_pos_[0];
+                    const float dz = wz - witch_anim_prev_pos_[2];
+                    const float raw_d = std::sqrt(dx * dx + dz * dz);
+                    // Ignore teleport/phase-step spikes (> 12 m/s) so locomotion animation never glitches on blinks.
+                    if (raw_d / dt_s <= 12.0f) {
+                        raw_speed_mps = raw_d / dt_s;
+                    }
+                }
+            }
+            witch_anim_prev_pos_[0] = wx;
+            witch_anim_prev_pos_[1] = wy;
+            witch_anim_prev_pos_[2] = wz;
+            witch_anim_prev_pos_ms_ = now_ms;
+            witch_anim_has_prev_pos_ = true;
+        }
+        witch_anim_smooth_speed_mps_ = witch_anim_smooth_speed_mps_ * 0.70f + raw_speed_mps * 0.30f;
+        WitchAnimWorkflowInput aw_in{};
+        aw_in.in_combat_stance = ai_step.in_combat_stance;
+        aw_in.cast_in_progress = active_witch_spell_.active;
+        aw_in.move_speed_mps = witch_anim_smooth_speed_mps_;
+        aw_in.now_ms = now_ms;
+        const WitchAnimWorkflowStep aw_step = step_witch_anim_workflow(witch_anim_workflow_, aw_in);
+        if (aw_step.play_clip && aw_step.clip_idx < kWitchNativeAnimCount) {
+            const bool played = seh_play_native_witch_anim(
+                syms_, spouse_client, aw_step.clip_idx, aw_step.blend_sec, aw_step.loop);
+            if (witch_anim_workflow_.mode != last_witch_anim_logged_mode_ ||
+                last_witch_anim_log_ms_ == 0u ||
+                (now_ms >= last_witch_anim_log_ms_ && (now_ms - last_witch_anim_log_ms_) >= 4000u)) {
+                last_witch_anim_logged_mode_ = witch_anim_workflow_.mode;
+                last_witch_anim_log_ms_ = now_ms;
+                nax::Logger::instance().info(
+                    "WitchAnimWorkflow: mode=%u clip=%u loop=%d speed=%.2f played=%d",
+                    static_cast<unsigned>(witch_anim_workflow_.mode),
+                    static_cast<unsigned>(aw_step.clip_idx),
+                    aw_step.loop ? 1 : 0,
+                    static_cast<double>(witch_anim_smooth_speed_mps_),
+                    played ? 1 : 0);
+            }
+        }
+    }
+}
+
+bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp) {
+    if (!is_auto_warp && witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+        witch_swap_saved_following_ = auto_follow;
+        force_abort_witch_combat_swap(true, now_ms, true);
+        return true;
+    }
     if (!syms_.can_summon_spouse()) {
-        nax::Logger::instance().warn("SummonSpouse unavailable: required server symbols did not resolve.");
+        if (!is_auto_warp) {
+            nax::Logger::instance().warn("SummonSpouse unavailable: required server symbols did not resolve.");
+        }
         return false;
     }
     if (last_summon_ms_ != 0 && now_ms >= last_summon_ms_ && (now_ms - last_summon_ms_) < kSummonSpouseCooldownMs) {
@@ -6273,7 +18090,7 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms) 
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SummonSpouse);
-    cmd.auto_follow = auto_follow ? 1u : 0u;
+    cmd.auto_follow = static_cast<uint8_t>((auto_follow ? 1u : 0u) | (is_auto_warp ? 2u : 0u));
     cmd.self_char_idx = ps.self_char_idx;
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
@@ -6292,8 +18109,10 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms) 
     if (auto_follow) {
         spouse_following_ = true;
     }
-    nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
-        static_cast<unsigned>(ps.self_char_idx), auto_follow ? 1 : 0);
+    if (!is_auto_warp) {
+        nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
+            static_cast<unsigned>(ps.self_char_idx), auto_follow ? 1 : 0);
+    }
     return true;
 }
 
@@ -6353,21 +18172,13 @@ bool SpouseJobsBridge::request_toggle_spouse_follow(uint64_t now_ms) {
     return true;
 }
 
-bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, uint64_t now_ms, bool force) {
-    if (!syms_.can_equip_spouse_weapon() || cfg.spouse_weapon_item_key == 0) {
+bool SpouseJobsBridge::request_equip_spouse_item_idx(uint16_t item_idx, uint32_t item_key, uint64_t now_ms, bool force) {
+    if (!syms_.can_equip_spouse_weapon() || item_idx == kInvalidIndex16) {
         return false;
     }
     if (!force && last_weapon_equip_ms_ != 0 && now_ms >= last_weapon_equip_ms_ && (now_ms - last_weapon_equip_ms_) < 2000u) {
         return false;
     }
-    const uint16_t item_idx = resolve_item_idx_by_key(cfg.spouse_weapon_item_key);
-    if (item_idx == kInvalidIndex16) {
-        if (force) {
-            nax::Logger::instance().warn("EquipSpouseWeapon: ItemKey %u was not found in ItemInfoManager.", cfg.spouse_weapon_item_key);
-        }
-        return false;
-    }
-
     RawPlayerState ps{};
     if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
         return false;
@@ -6390,6 +18201,7 @@ bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, 
 
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::EquipSpouseWeapon);
     cmd.self_char_idx = ps.self_char_idx;
     cmd.item_idx = item_idx;
@@ -6405,11 +18217,103 @@ bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, 
         slot.ready_seq.store(0, std::memory_order_release);
         return false;
     }
+    if (item_key != 0u) {
+        cached_weapon_item_key_ = item_key;
+        cached_weapon_item_idx_ = item_idx;
+    }
     last_weapon_equip_ms_ = now_ms;
     return true;
 }
 
+bool SpouseJobsBridge::request_despawn_spouse_for_gear_respawn(uint64_t now_ms) {
+    if (!syms_.can_summon_spouse()) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::DespawnSpouseForGear);
+    cmd.self_char_idx = ps.self_char_idx;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+bool SpouseJobsBridge::sync_spouse_gear_char_info(const SpouseJobsConfig& cfg) {
+    // Weapons on Witch spouses are strictly visual; never mutate CharacterInfo +0x298 melee equip lists.
+    (void)cfg;
+    return false;
+}
+
+bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, uint64_t now_ms, bool force) {
+    if (!syms_.can_equip_spouse_weapon() || witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+        return false;
+    }
+    sync_spouse_gear_char_info(cfg);
+    // Wardrobe strictly owns 100% of visible 2_phw outfits and RPG Loadout items drive combat stats/buffs directly;
+    // never call CreateItemAndEquip (vt[0x2A0]) or mutate PartPrefabs on female / Witch spouses or Loadout IDs.
+    const uint16_t sp_cidx = (last_mind_spouse_char_idx_ != kInvalidIndex16)
+        ? last_mind_spouse_char_idx_
+        : wardrobe_last_spouse_char_idx_;
+    const bool is_witch_spouse = (sp_cidx != kInvalidIndex16) && (lookup_witch_school(sp_cidx) != WitchSchool::None);
+    if (is_witch_spouse || wardrobe_last_spouse_gender_ == NpcGender::Female) {
+        return false;
+    }
+    const uint32_t keys[4] = {
+        cfg.spouse_weapon_item_key,
+        cfg.spouse_offhand_item_key,
+        cfg.spouse_armor_item_key,
+        cfg.spouse_accessory_item_key,
+    };
+    bool any_dispatched = false;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (keys[i] == 0u || find_loadout_item(keys[i]) != nullptr) continue;
+        const uint16_t item_idx = resolve_item_idx_by_key(keys[i]);
+        if (item_idx == kInvalidIndex16) {
+            if (force) {
+                nax::Logger::instance().warn("EquipSpouseGear: ItemKey %u was not found in ItemInfoManager.", keys[i]);
+            }
+            continue;
+        }
+        if (request_equip_spouse_item_idx(item_idx, keys[i], now_ms, force || any_dispatched)) {
+            any_dispatched = true;
+        }
+    }
+    return any_dispatched;
+}
+
 bool SpouseJobsBridge::request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (!cfg.enabled || !cfg.enable_spouse_combat) {
+        return request_restore_civilian_fear_detect(now_ms);
+    }
     if (!syms_.can_control_spouse_combat()) {
         return false;
     }
@@ -6433,12 +18337,64 @@ bool SpouseJobsBridge::request_sync_spouse_combat(const SpouseJobsConfig& cfg, u
         slot.ready_seq.store(0, std::memory_order_release);
     }
 
+    uint32_t spouse_actor_key = wardrobe_last_spouse_actor_key_;
+    uint16_t spouse_char_idx = (last_mind_spouse_char_idx_ != kInvalidIndex16)
+        ? last_mind_spouse_char_idx_
+        : wardrobe_last_spouse_char_idx_;
+    const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+    if (misc_comp) {
+        bool married = false;
+        uint32_t npc_id = 0;
+        uint32_t live_sp_key = 0;
+        if (seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+                misc_comp, ps.self_char_idx, married, npc_id, live_sp_key) &&
+            married && live_sp_key != 0) {
+            spouse_actor_key = live_sp_key;
+            uint8_t* const* actors = nullptr;
+            uint32_t actor_cnt = 0;
+            if (seh_get_actor_container(ps.actor_mgr, actors, actor_cnt)) {
+                if (const uint8_t* sp_actor = seh_find_client_actor_by_key(actors, actor_cnt, live_sp_key)) {
+                    uint16_t sp_cidx = kInvalidIndex16;
+                    if (seh_read_client_actor_char_idx(sp_actor, sp_cidx)) {
+                        spouse_char_idx = sp_cidx;
+                    }
+                }
+            }
+        }
+    }
+    const bool is_civilian_job = is_civilian_job_spouse(spouse_char_idx);
+    const bool is_witch_spouse = (lookup_witch_school(spouse_char_idx) != WitchSchool::None);
+    const bool suppress_panic = is_unarmed_civilian_spouse(spouse_char_idx, spouse_actor_key, cfg);
+
+    const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
+    const bool effective_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive) || hold_back_active;
+
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat);
     cmd.self_char_idx = ps.self_char_idx;
-    cmd.combat_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive) ? 1u : 0u;
-    cmd.sync_aggro = cfg.sync_player_aggro_in_fight_mode ? 1u : 0u;
+    cmd.combat_passive = effective_passive ? 1u : 0u;
+    // Keep full Fear/Runaway/Cower suppression and panic-aggro clearing active on all married civilian and Witch
+    // job spouses in Fight mode (restoring all fear/combat overrides cleanly when switched to Passive mode).
+    const bool clear_panic = suppress_panic || is_witch_spouse;
+    cmd.sync_aggro = (!effective_passive && spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !clear_panic) ? 1u : 0u;
+    cmd.clear_civilian_panic = clear_panic ? 1u : 0u;
+    if (!effective_passive && (is_civilian_job || is_witch_spouse) && !calm_detect_probed_ && calm_detect_reaction_idx_ == kInvalidIndex16 &&
+        syms_.g_detect_reaction_info_mgr && syms_.fn_get_detect_reaction_info) {
+        resolve_calm_detect_reaction_idx();
+    }
+    cmd.suppress_civilian_fear = (!effective_passive && (is_civilian_job || is_witch_spouse)) ? 1u : 0u;
+    cmd.calm_detect_reaction_idx = calm_detect_reaction_idx_;
+    cmd.want_live_witch_combat = 0u;
+    cmd.combat_faction_id = witch_combat_patch_.has_faction ? witch_combat_patch_.faction_80 : kInvalidIndex16;
+    cmd.ally_combat_buff_skill_idx = ally_combat_buff_skill_idx_;
+    cmd.ally_combat_buff_skill_key = ally_combat_buff_skill_key_;
+    cmd.player_ally_buff_skill_idx = player_ally_buff_skill_idx_;
+    cmd.player_ally_buff_skill_key = player_ally_buff_skill_key_;
+    cmd.nearby_actor_count = seh_collect_nearby_combat_candidates(
+        syms_, ps.actor_mgr, ps.self_player, ps.self_actor_key, spouse_actor_key, 60.0f * 60.0f,
+        cmd.nearby_actor_keys, kMaxNearbyCombatProbeKeys);
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
     slot.ready_seq.store(seq, std::memory_order_release);
@@ -6456,6 +18412,9 @@ bool SpouseJobsBridge::request_sync_spouse_combat(const SpouseJobsConfig& cfg, u
 }
 
 bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
+    if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+        force_abort_witch_combat_swap(true, now_ms);
+    }
     if (!syms_.can_ride_together()) {
         nax::Logger::instance().warn("ToggleSpouseRide unavailable: required vehicle/ride symbols did not resolve.");
         return false;
@@ -6546,26 +18505,593 @@ bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
     return true;
 }
 
-void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cfg, uint64_t now_ms) {
-    if (!cfg.enabled || !catalog_built_) {
+void SpouseJobsBridge::clear_witch_combat_anim_state() noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire)) {
         return;
+    }
+    witch_anim_workflow_ = WitchAnimWorkflowState{};
+    witch_anim_has_prev_pos_ = false;
+    bool any_vfx = active_witch_spell_.active;
+    if (!any_vfx) {
+        for (const auto& e : tracked_client_vfx_) {
+            if (e.active) {
+                any_vfx = true;
+                break;
+            }
+        }
+    }
+    if (any_vfx && syms_.can_spawn_client_vfx()) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.actor_mgr) {
+            cancel_active_witch_spell(ps.actor_mgr, ps.self_player, ps.self_actor_key, GetTickCount64());
+        }
+    }
+    witch_combat_stance_active_ = false;
+    witch_combat_stance_enter_ms_ = 0u;
+    witch_combat_stance_exit_ms_ = 0u;
+    last_witch_stance_publish_ms_ = 0u;
+    active_witch_spell_ = PendingWitchSpellCast{};
+    tracked_client_vfx_.fill(TrackedClientVfx{});
+    write_witch_combat_stance_snapshot(WitchCombatStanceSnapshot{});
+    write_witch_cast_pose_snapshot(WitchCastPoseSnapshot{});
+    write_witch_live_hands_snapshot(WitchLiveHandsSnapshot{});
+}
+
+bool SpouseJobsBridge::request_restore_civilian_fear_detect(uint64_t now_ms) noexcept {
+    seh_restore_action_chart_fear_vtable_hook_slot(0u);
+    const bool any_override =
+        any_fear_suppression_active() ||
+        g_live_witch_combat_active_key.load(std::memory_order_acquire) != 0u ||
+        g_spouse_actor_hook_obj.load(std::memory_order_acquire) != nullptr;
+    if (!any_override || !syms_.can_control_spouse_combat()) {
+        return false;
+    }
+    if (last_fear_restore_req_ms_ != 0 && now_ms >= last_fear_restore_req_ms_ &&
+        (now_ms - last_fear_restore_req_ms_) < 1000u) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing != 0) {
+        const uint64_t age = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (age != 0 && now_ms >= age && (now_ms - age) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.combat_passive = 3u; // Restore suppressed civilian DetectReactionInfo indices only
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    last_fear_restore_req_ms_ = now_ms;
+    return true;
+}
+
+bool SpouseJobsBridge::mirror_combat_witch_appearance(uint16_t spouse_char_idx) noexcept {
+    if (!combat_witch_char_info_ptr_ || combat_witch_orig_appearance_8e_ == kInvalidIndex16 ||
+        spouse_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    const auto pit = patched_entries_.find(spouse_char_idx);
+    if (pit == patched_entries_.end() || pit->second.orig_appearance_8e == kInvalidIndex16) {
+        return false;
+    }
+    const uint16_t target_app = pit->second.orig_appearance_8e;
+    __try {
+        auto* p8e = reinterpret_cast<uint16_t*>(combat_witch_char_info_ptr_ + 0x8Eu);
+        if (*p8e != target_app) {
+            *p8e = target_app;
+        }
+        if (graymane_faction_80_ != kInvalidIndex16) {
+            auto* p80 = reinterpret_cast<uint16_t*>(combat_witch_char_info_ptr_ + 0x80u);
+            if (*p80 != graymane_faction_80_) {
+                *p80 = graymane_faction_80_;
+            }
+        }
+        if (pit->second.orig_display_name_110 != nullptr && combat_witch_orig_name_110_ != nullptr) {
+            auto* p110 = reinterpret_cast<void**>(combat_witch_char_info_ptr_ + 0x110u);
+            if (*p110 != pit->second.orig_display_name_110) {
+                *p110 = pit->second.orig_display_name_110;
+            }
+        }
+        combat_witch_appearance_mirrored_.store(true, std::memory_order_release);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SpouseJobsBridge::restore_combat_witch_appearance() noexcept {
+    if (!combat_witch_char_info_ptr_ || combat_witch_orig_appearance_8e_ == kInvalidIndex16) {
+        combat_witch_appearance_mirrored_.store(false, std::memory_order_release);
+        return;
+    }
+    if (!combat_witch_appearance_mirrored_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    __try {
+        *reinterpret_cast<uint16_t*>(combat_witch_char_info_ptr_ + 0x8Eu) = combat_witch_orig_appearance_8e_;
+        if (combat_witch_orig_faction_80_ != kInvalidIndex16) {
+            *reinterpret_cast<uint16_t*>(combat_witch_char_info_ptr_ + 0x80u) = combat_witch_orig_faction_80_;
+        }
+        if (combat_witch_orig_name_110_ != nullptr) {
+            *reinterpret_cast<void**>(combat_witch_char_info_ptr_ + 0x110u) = combat_witch_orig_name_110_;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool SpouseJobsBridge::dispatch_witch_combat_ally_cmd(
+    uint8_t sub_op,
+    uint32_t self_actor_key,
+    uint32_t self_session_id,
+    uint16_t self_char_idx,
+    uint32_t ally_actor_key,
+    uint32_t spawn_char_key,
+    const float spawn_pos[3],
+    float spawn_yaw,
+    const uint32_t* nearby_keys,
+    uint8_t nearby_count,
+    uint64_t now_ms) noexcept {
+    if (!syms_.can_summon_spouse() || !init_server_handler_once()) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing_seq = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing_seq != 0u) {
+        const uint64_t prev_ms = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms >= prev_ms && (now_ms - prev_ms) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0u, std::memory_order_release);
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::ManageWitchCombatAlly);
+    cmd.self_char_idx = self_char_idx;
+    cmd.target_actor_key = ally_actor_key;
+    cmd.combat_ally_op = sub_op;
+    cmd.combat_ally_char_key = spawn_char_key;
+    if (spawn_pos) {
+        cmd.combat_ally_pos[0] = spawn_pos[0];
+        cmd.combat_ally_pos[1] = spawn_pos[1];
+        cmd.combat_ally_pos[2] = spawn_pos[2];
+    }
+    cmd.combat_ally_yaw = spawn_yaw;
+    if (nearby_keys && nearby_count > 0u) {
+        const uint8_t n = std::min<uint8_t>(nearby_count, static_cast<uint8_t>(kMaxNearbyCombatProbeKeys));
+        for (uint8_t i = 0; i < n; ++i) {
+            cmd.nearby_actor_keys[i] = nearby_keys[i];
+        }
+        cmd.nearby_actor_count = n;
+    }
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, self_actor_key, self_session_id, tok)) {
+        slot.dispatched_ms.store(0u, std::memory_order_relaxed);
+        slot.ready_seq.store(0u, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+void SpouseJobsBridge::force_abort_witch_combat_swap(bool touch_server_actors, uint64_t now_ms, bool restore_lt) noexcept {
+    restore_combat_witch_appearance();
+    if (is_logout_ui_mode() || g_server_shutdown.load(std::memory_order_acquire)) {
+        touch_server_actors = false;
+    }
+    if (!touch_server_actors) {
+        g_active_witch_combat_ally_key.store(0u, std::memory_order_release);
+        witch_swap_state_ = WitchCombatSwapState{};
+        combat_ally_wardrobe_applied_key_ = 0u;
+        combat_ally_gear_applied_key_ = 0u;
+        witch_swap_spouse_char_idx_ = kInvalidIndex16;
+        witch_swap_has_saved_pos_ = false;
+        return;
+    }
+    if (witch_swap_state_.phase == WitchCombatSwapPhase::Idle) {
+        return;
+    }
+    const bool phase_timed_out =
+        (witch_swap_state_.phase_entered_ms != 0u) &&
+        (now_ms >= witch_swap_state_.phase_entered_ms) &&
+        ((now_ms - witch_swap_state_.phase_entered_ms) >= kWitchCombatSwapPhaseTimeoutMs);
+    const uint32_t ally_key = (witch_swap_state_.combat_ally_key != 0u)
+        ? witch_swap_state_.combat_ally_key
+        : g_active_witch_combat_ally_key.load(std::memory_order_acquire);
+
+    if (witch_swap_state_.phase == WitchCombatSwapPhase::DespawningAlly) {
+        if (!restore_lt) {
+            witch_swap_state_.restore_after_despawn = false;
+        }
+        if (ally_key == 0u || phase_timed_out) {
+            witch_swap_state_.combat_ally_key = 0u;
+            if (restore_lt && witch_swap_state_.restore_after_despawn) {
+                witch_swap_state_.phase = WitchCombatSwapPhase::RestoringSpouse;
+                witch_swap_state_.phase_entered_ms = now_ms;
+                last_summon_ms_ = 0u;
+                request_summon_spouse(witch_swap_saved_following_, now_ms, true);
+            } else {
+                witch_swap_state_.phase = WitchCombatSwapPhase::Idle;
+                witch_swap_state_.phase_entered_ms = 0u;
+                witch_swap_state_.last_swap_ended_ms = now_ms;
+            }
+        }
+        return;
+    }
+
+    if (witch_swap_state_.phase == WitchCombatSwapPhase::RestoringSpouse) {
+        if (!restore_lt || phase_timed_out) {
+            witch_swap_state_.phase = WitchCombatSwapPhase::Idle;
+            witch_swap_state_.phase_entered_ms = 0u;
+            witch_swap_state_.last_swap_ended_ms = now_ms;
+        }
+        return;
+    }
+
+    if (ally_key != 0u) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
+            if (dispatch_witch_combat_ally_cmd(
+                    3u, ps.self_actor_key, ps.self_session_id, ps.self_char_idx,
+                    ally_key, 0u, nullptr, 0.0f, nullptr, 0u, now_ms)) {
+                witch_swap_state_.phase = WitchCombatSwapPhase::DespawningAlly;
+                witch_swap_state_.phase_entered_ms = now_ms;
+                witch_swap_state_.restore_after_despawn = restore_lt;
+            }
+        }
+    } else if (witch_swap_state_.phase == WitchCombatSwapPhase::DespawningSpouse ||
+               witch_swap_state_.phase == WitchCombatSwapPhase::SpawningAlly) {
+        if (restore_lt) {
+            witch_swap_state_.phase = WitchCombatSwapPhase::RestoringSpouse;
+            witch_swap_state_.phase_entered_ms = now_ms;
+            last_summon_ms_ = 0u;
+            request_summon_spouse(witch_swap_saved_following_, now_ms, true);
+        } else {
+            witch_swap_state_.phase = WitchCombatSwapPhase::Idle;
+            witch_swap_state_.phase_entered_ms = 0u;
+            witch_swap_state_.last_swap_ended_ms = now_ms;
+        }
+    }
+}
+
+void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    const bool any_live_combat_override =
+        any_fear_suppression_active() ||
+        g_live_witch_combat_active_key.load(std::memory_order_acquire) != 0u ||
+        g_spouse_actor_hook_obj.load(std::memory_order_acquire) != nullptr;
+    if (!cfg.enabled || !catalog_built_) {
+        pending_gear_resummon_after_ms_ = 0u;
+        pending_gear_resummon_auto_follow_ = false;
+        spouse_far_since_ms_ = 0u;
+        clear_witch_combat_anim_state();
+        if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+            force_abort_witch_combat_swap(true, now_ms);
+        }
+        if (!cfg.enabled && any_live_combat_override) {
+            request_restore_civilian_fear_detect(now_ms);
+        }
+        return;
+    }
+    if (!cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
+        cfg.spouse_combat_mode != SpouseCombatMode::Fight || cutscene_suppressed_) {
+        clear_witch_combat_anim_state();
+    }
+    if (!cfg.enable_spouse_combat || cfg.spouse_combat_mode != SpouseCombatMode::Fight) {
+        pending_gear_resummon_after_ms_ = 0u;
+        pending_gear_resummon_auto_follow_ = false;
+    }
+    if (!cfg.enable_spouse_combat && any_live_combat_override) {
+        request_restore_civilian_fear_detect(now_ms);
     }
 
     RawPlayerState ps{};
     if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        spouse_far_since_ms_ = 0u;
+        if (g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr) {
+            seh_restore_action_chart_fear_vtable_hook_slot(0u);
+        }
+        clear_witch_combat_anim_state();
         return;
     }
     const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
     if (!misc_comp) {
+        spouse_far_since_ms_ = 0u;
+        if (g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr) {
+            seh_restore_action_chart_fear_vtable_hook_slot(0u);
+        }
+        clear_witch_combat_anim_state();
         return;
     }
     bool married = false;
     uint32_t npc_id = 0;
     uint32_t spouse_actor_key = 0;
     if (!seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
-            misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) || !married || spouse_actor_key == 0) {
+            misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) || !married) {
+        pending_gear_resummon_after_ms_ = 0u;
+        pending_gear_resummon_auto_follow_ = false;
+        spouse_far_since_ms_ = 0u;
+        clear_witch_combat_anim_state();
+        if (!married && (was_married_for_combat_ || any_live_combat_override)) {
+            // Restore Witch CharacterInfo tables before dispatching live actor restore on divorce.
+            for (const auto& rec : catalog_) {
+                if (!rec.is_witch_store) continue;
+                auto pit = patched_entries_.find(rec.char_idx);
+                if (pit != patched_entries_.end()) {
+                    seh_apply_witch_brave_combat_fields(pit->second, false, nullptr);
+                }
+            }
+            if (any_live_combat_override) {
+                request_restore_civilian_fear_detect(now_ms);
+            }
+        }
+        if (!married) {
+            if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+                force_abort_witch_combat_swap(true, now_ms, false);
+            }
+            was_married_for_combat_ = false;
+        }
         spouse_mounted_vehicle_key_ = 0;
         return;
+    }
+    if (!was_married_for_combat_) {
+        was_married_for_combat_ = true;
+    }
+
+    // Mod-driven Ranged Witch Combat AI runs directly on LivingTogether (zero SpawnType = 1 Mercenary swap,
+    // preserving her real outfit, custom voice, purple minimap icon, and clean Quit to Desktop exit).
+    if (false && syms_.can_spawn_witch_combat_ally() && combat_witch_char_info_ptr_ != nullptr && combat_witch_char_key_ != 0u) {
+        uint8_t* const* swap_actors = nullptr;
+        uint32_t swap_actor_cnt = 0u;
+        seh_get_actor_container(ps.actor_mgr, swap_actors, swap_actor_cnt);
+        const uint8_t* swap_sp_client = (spouse_actor_key != 0u && swap_actors != nullptr && swap_actor_cnt > 0u)
+            ? seh_find_client_actor_by_key(swap_actors, swap_actor_cnt, spouse_actor_key)
+            : nullptr;
+        uint16_t swap_live_char_idx = kInvalidIndex16;
+        if (swap_sp_client) {
+            seh_read_client_actor_char_idx(swap_sp_client, swap_live_char_idx);
+            if (swap_live_char_idx != kInvalidIndex16 && lookup_witch_school(swap_live_char_idx) != WitchSchool::None) {
+                witch_swap_spouse_char_idx_ = swap_live_char_idx;
+            }
+            // Capture her exact world-meter position & yaw while LivingTogether is loaded.
+            EngineWorldPosition sp_wpos{};
+            if (seh_read_actor_world_pos_locked(syms_, swap_sp_client, sp_wpos)) {
+                witch_swap_saved_pos_[0] = static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x;
+                witch_swap_saved_pos_[1] = sp_wpos.y;
+                witch_swap_saved_pos_[2] = static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z;
+                witch_swap_has_saved_pos_ =
+                    std::isfinite(witch_swap_saved_pos_[0]) &&
+                    std::isfinite(witch_swap_saved_pos_[1]) &&
+                    std::isfinite(witch_swap_saved_pos_[2]);
+                // Face the primary engaged enemy on spawn if available.
+                const uint32_t prim_ek = g_observed_primary_enemy_key.load(std::memory_order_relaxed);
+                if (witch_swap_has_saved_pos_ && prim_ek != 0u) {
+                    const uint8_t* ek_cli = seh_find_client_actor_by_key(swap_actors, swap_actor_cnt, prim_ek);
+                    EngineWorldPosition ek_wpos{};
+                    if (ek_cli && seh_read_actor_world_pos_locked(syms_, ek_cli, ek_wpos)) {
+                        const float dx = (static_cast<float>(ek_wpos.sector_x) * 1000.0f + ek_wpos.x) - witch_swap_saved_pos_[0];
+                        const float dz = (static_cast<float>(ek_wpos.sector_z) * 1000.0f + ek_wpos.z) - witch_swap_saved_pos_[2];
+                        if ((dx * dx + dz * dz) > 0.04f) {
+                            const float yaw = std::atan2(dx, dz);
+                            if (std::isfinite(yaw)) {
+                                witch_swap_saved_yaw_ = yaw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!witch_swap_has_saved_pos_) {
+            EngineWorldPosition p_wpos{};
+            if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_wpos)) {
+                witch_swap_saved_pos_[0] = static_cast<float>(p_wpos.sector_x) * 1000.0f + p_wpos.x + 1.5f;
+                witch_swap_saved_pos_[1] = p_wpos.y;
+                witch_swap_saved_pos_[2] = static_cast<float>(p_wpos.sector_z) * 1000.0f + p_wpos.z;
+                witch_swap_has_saved_pos_ = true;
+            }
+        }
+
+        const uint16_t resolved_witch_cidx = (swap_live_char_idx != kInvalidIndex16)
+            ? swap_live_char_idx
+            : ((witch_swap_spouse_char_idx_ != kInvalidIndex16)
+                ? witch_swap_spouse_char_idx_
+                : ((last_mind_spouse_char_idx_ != kInvalidIndex16) ? last_mind_spouse_char_idx_ : wardrobe_last_spouse_char_idx_));
+        const bool is_married_witch_swap =
+            (resolved_witch_cidx != kInvalidIndex16) && (lookup_witch_school(resolved_witch_cidx) != WitchSchool::None);
+
+        uint32_t swap_player_veh_key = 0u;
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), swap_player_veh_key);
+        const uint64_t swap_obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+        const bool swap_enemies_fresh = (swap_obs_ms != 0 && now_ms >= swap_obs_ms && (now_ms - swap_obs_ms) <= 6000u);
+        const bool swap_enemies_engaged = swap_enemies_fresh && (g_observed_enemy_count.load(std::memory_order_relaxed) > 0u);
+        const uint32_t live_server_ally_key = g_active_witch_combat_ally_key.load(std::memory_order_acquire);
+        if (witch_swap_state_.phase == WitchCombatSwapPhase::CombatActive && live_server_ally_key == 0u) {
+            witch_swap_state_.combat_ally_key = 0u;
+        }
+
+        WitchCombatSwapInput sin{};
+        sin.feature_enabled = cfg.enabled && cfg.enable_witch_combat_magic;
+        sin.is_married_witch = is_married_witch_swap;
+        sin.combat_enabled = cfg.enable_spouse_combat;
+        sin.fight_mode = (cfg.spouse_combat_mode == SpouseCombatMode::Fight);
+        sin.spouse_following = spouse_following_;
+        sin.lt_spouse_spawned = (spouse_actor_key != 0u);
+        sin.enemies_engaged = swap_enemies_engaged;
+        sin.force_exit =
+            !cfg.enabled ||
+            !cfg.enable_spouse_combat ||
+            !cfg.enable_witch_combat_magic ||
+            (cfg.spouse_combat_mode != SpouseCombatMode::Fight) ||
+            (cutscene_suppressed_ && !pause_menu_active_) ||
+            is_lip_kiss_active() ||
+            spouse_shop_session_active_ ||
+            (swap_player_veh_key != 0u);
+        sin.logout_or_shutdown = is_logout_ui_mode() || g_server_shutdown.load(std::memory_order_acquire);
+        sin.combat_ally_alive = (witch_swap_state_.combat_ally_key != 0u && live_server_ally_key == witch_swap_state_.combat_ally_key);
+        sin.now_ms = now_ms;
+
+        const WitchCombatSwapStep sstep = step_witch_combat_swap(witch_swap_state_, sin);
+        if (sstep.should_mirror_appearance && resolved_witch_cidx != kInvalidIndex16) {
+            witch_swap_spouse_char_idx_ = resolved_witch_cidx;
+            mirror_combat_witch_appearance(resolved_witch_cidx);
+        }
+        if (sstep.should_restore_appearance) {
+            restore_combat_witch_appearance();
+        }
+
+        if (sstep.action == WitchCombatSwapAction::DespawnLivingTogether) {
+            witch_swap_saved_following_ = spouse_following_;
+            clear_witch_combat_anim_state();
+            if (g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr) {
+                seh_restore_action_chart_fear_vtable_hook_slot(0u);
+            }
+            if (dispatch_witch_combat_ally_cmd(
+                    1u, ps.self_actor_key, ps.self_session_id, ps.self_char_idx,
+                    spouse_actor_key, 0u, nullptr, 0.0f, nullptr, 0u, now_ms)) {
+                nax::Logger::instance().info(
+                    "WitchCombatAlly: despawning LivingTogether spouse (charIdx=%u actor=0x%X) to swap in native combat Witch (charIdx=%u).",
+                    static_cast<unsigned>(resolved_witch_cidx), spouse_actor_key,
+                    static_cast<unsigned>(combat_witch_char_idx_));
+            }
+        } else if (sstep.action == WitchCombatSwapAction::SpawnCombatWitch) {
+            uint32_t nearby_keys[kMaxNearbyCombatProbeKeys]{};
+            const uint8_t nearby_cnt = seh_collect_nearby_combat_candidates(
+                syms_, ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player),
+                ps.self_actor_key, 0u, 60.0f * 60.0f, nearby_keys, kMaxNearbyCombatProbeKeys);
+            if (dispatch_witch_combat_ally_cmd(
+                    2u, ps.self_actor_key, ps.self_session_id, ps.self_char_idx,
+                    0u, combat_witch_char_key_, witch_swap_saved_pos_, witch_swap_saved_yaw_,
+                    nearby_keys, nearby_cnt, now_ms)) {
+                nax::Logger::instance().info(
+                    "WitchCombatAlly: spawning SpawnType=1 combat Witch (charIdx=%u key=%u) at (%.1f, %.1f, %.1f) nearby=%u.",
+                    static_cast<unsigned>(combat_witch_char_idx_), combat_witch_char_key_,
+                    static_cast<double>(witch_swap_saved_pos_[0]),
+                    static_cast<double>(witch_swap_saved_pos_[1]),
+                    static_cast<double>(witch_swap_saved_pos_[2]),
+                    static_cast<unsigned>(nearby_cnt));
+            }
+        } else if (sstep.action == WitchCombatSwapAction::DespawnCombatWitch) {
+            const uint32_t dkey = (witch_swap_state_.combat_ally_key != 0u)
+                ? witch_swap_state_.combat_ally_key : live_server_ally_key;
+            dispatch_witch_combat_ally_cmd(
+                3u, ps.self_actor_key, ps.self_session_id, ps.self_char_idx,
+                dkey, 0u, nullptr, 0.0f, nullptr, 0u, now_ms);
+        } else if (sstep.action == WitchCombatSwapAction::RestoreLivingTogether) {
+            last_summon_ms_ = 0u;
+            nax::Logger::instance().info(
+                "WitchCombatAlly: restoring LivingTogether spouse (autoFollow=%d).",
+                witch_swap_saved_following_ ? 1 : 0);
+            request_summon_spouse(witch_swap_saved_following_, now_ms, true);
+        }
+
+        if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+            // While combat Witch is active, keep enemy count + aggro sync fresh every 750ms and reapply her saved Wardrobe outfit once ClientActor loads.
+            if (witch_swap_state_.phase == WitchCombatSwapPhase::CombatActive &&
+                witch_swap_state_.combat_ally_key != 0u) {
+                if (last_combat_sync_ms_ == 0u ||
+                    (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= 750u)) {
+                    request_sync_spouse_combat(cfg, now_ms);
+                }
+                // Fire elemental WitchMagic + 3D Spell VFX from the active SpawnType=1 combat Witch alongside her native combat AI.
+                if (cfg.enable_witch_combat_magic && swap_enemies_engaged &&
+                    witch_swap_spouse_char_idx_ != kInvalidIndex16 &&
+                    (syms_.fn_apply_self_skill || syms_.fn_add_passive_skill_buff)) {
+                    const WitchSchool ally_school = lookup_witch_school(witch_swap_spouse_char_idx_);
+                    if (ally_school != WitchSchool::None) {
+                        request_cast_witch_magic(cfg, ally_school, now_ms, false);
+                    }
+                }
+                // Do NOT call CreateItemAndEquip on the SpawnType=1 combat Witch: player (2_phm) gear items
+                // strip her 2_phw NPC body mesh and make her invisible. Reapply saved Wardrobe PartPrefabs only.
+                if (cfg.auto_apply_saved_outfit && wardrobe_catalog_built_ &&
+                    combat_ally_wardrobe_applied_key_ != witch_swap_state_.combat_ally_key &&
+                    witch_swap_spouse_char_idx_ != kInvalidIndex16) {
+                    const uint8_t* ally_cli = seh_find_any_client_actor_by_key(
+                        ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player),
+                        ps.self_actor_key, witch_swap_state_.combat_ally_key);
+                    void* ally_part_mgr = nullptr;
+                    if (ally_cli && seh_resolve_actor_part_mgr(ally_cli, ally_part_mgr) && ally_part_mgr) {
+                        combat_ally_wardrobe_applied_key_ = witch_swap_state_.combat_ally_key;
+                        const SpouseOutfitPreset* preset = wardrobe_outfits_.find_for_spouse(witch_swap_spouse_char_idx_);
+                        if (preset) {
+                            size_t applied_slots = 0u;
+                            for (size_t si = 0; si < kWardrobeSlotCount; ++si) {
+                                if (preset->slots[si].mode == WardrobeSlotMode::Vanilla) {
+                                    continue;
+                                }
+                                if (apply_wardrobe_slot_to_part_mgr(
+                                        ally_part_mgr, witch_swap_spouse_char_idx_,
+                                        static_cast<WardrobeSlot>(si), preset->slots[si])) {
+                                    ++applied_slots;
+                                }
+                            }
+                            if (applied_slots > 0u) {
+                                nax::Logger::instance().info(
+                                    "WitchCombatAlly: reapplied %zu saved Wardrobe slot(s) from charIdx=%u onto combat Witch actor=0x%X.",
+                                    applied_slots,
+                                    static_cast<unsigned>(witch_swap_spouse_char_idx_),
+                                    witch_swap_state_.combat_ally_key);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if (spouse_actor_key == 0u) {
+        spouse_mounted_vehicle_key_ = 0;
+        spouse_far_since_ms_ = 0u;
+        if (g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr) {
+            seh_restore_action_chart_fear_vtable_hook_slot(0u);
+        }
+        clear_witch_combat_anim_state();
+        if (pending_gear_resummon_after_ms_ != 0u && now_ms >= pending_gear_resummon_after_ms_) {
+            const bool want_follow = pending_gear_resummon_auto_follow_;
+            pending_gear_resummon_after_ms_ = 0u;
+            pending_gear_resummon_auto_follow_ = false;
+            if (cfg.enable_spouse_combat && cfg.spouse_combat_mode == SpouseCombatMode::Fight) {
+                last_summon_ms_ = 0u;
+                nax::Logger::instance().info(
+                    "SpouseGear: re-summoning spouse after clean despawn so comps[+0x38] builds with updated weapon (autoFollow=%d).",
+                    want_follow ? 1 : 0);
+                request_summon_spouse(want_follow, now_ms);
+            }
+        }
+        return;
+    }
+    if (pending_gear_resummon_after_ms_ != 0u && now_ms > pending_gear_resummon_after_ms_ + 5000u) {
+        pending_gear_resummon_after_ms_ = 0u;
+        pending_gear_resummon_auto_follow_ = false;
     }
 
     uint8_t* const* actors = nullptr;
@@ -6575,51 +19101,248 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         ? seh_find_client_actor_by_key(actors, actor_cnt, spouse_actor_key)
         : nullptr;
 
-    // 1. Auto-equip configured combat weapon when spouse spawns in Fight mode.
-    if (cfg.enable_spouse_combat && cfg.auto_equip_weapon && cfg.spouse_weapon_item_key != 0 &&
+    uint16_t live_sp_char_idx = kInvalidIndex16;
+    if (spouse_client) {
+        seh_read_client_actor_char_idx(spouse_client, live_sp_char_idx);
+    }
+    // 1. Auto-equip configured visual combat gear once per spouse spawn or gear change in Fight mode.
+    // When Witch combat magic is enabled, wait until live_sp_char_idx is read directly from the loaded spouse actor
+    // (never falling back to stale prior-spouse indices) and skip melee auto-equip for Witches so swords/shields
+    // are not auto-strapped to their back.
+    const bool wait_for_live_witch_check =
+        cfg.enable_witch_combat_magic && (live_sp_char_idx == kInvalidIndex16);
+    const bool skip_melee_auto_equip_for_witch =
+        cfg.enable_witch_combat_magic &&
+        (live_sp_char_idx != kInvalidIndex16) &&
+        (lookup_witch_school(live_sp_char_idx) != WitchSchool::None);
+    if (skip_melee_auto_equip_for_witch) {
+        seh_ensure_witch_native_anims_requested(syms_);
+    }
+    if (!wait_for_live_witch_check && !skip_melee_auto_equip_for_witch && cfg.enable_spouse_combat && cfg.auto_equip_weapon &&
+        (cfg.spouse_weapon_item_key != 0 || cfg.spouse_offhand_item_key != 0 ||
+         cfg.spouse_armor_item_key != 0 || cfg.spouse_accessory_item_key != 0) &&
         cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.can_equip_spouse_weapon()) {
-        const uint16_t desired_idx = resolve_item_idx_by_key(cfg.spouse_weapon_item_key);
-        const bool already_failed = (failed_auto_equip_actor_key_ == spouse_actor_key &&
-            failed_auto_equip_item_idx_ == desired_idx);
-        if (desired_idx != kInvalidIndex16 && !already_failed &&
-            (last_equipped_actor_key_ != spouse_actor_key || last_equipped_item_idx_ != desired_idx)) {
-            request_equip_spouse_weapon(cfg, now_ms, false);
-        }
-    }
-
-    // 2. Periodic combat mode sync (Passive clears aggro; Fight mirrors player aggro while actively following
-    // unless Companion Mind is holding the injured spouse back during a tactical pullback).
-    if (cfg.enable_spouse_combat && syms_.can_control_spouse_combat()) {
-        const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
-        const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
-        const bool want_sync = is_passive || (spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !hold_back_active);
-        const uint64_t interval_ms = is_passive ? 1500u : 2000u;
-        if (want_sync && (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
-            request_sync_spouse_combat(cfg, now_ms);
-        }
-    }
-
-    // 2b. v1.7.0 Witch Spouse Elemental Combat Magic: if married spouse is one of the 4 Witches in Fight mode,
-    // periodically cast her school's elemental spell on engaged hostile enemies on the server shard.
-    if (cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
-        cfg.spouse_combat_mode == SpouseCombatMode::Fight && syms_.fn_apply_self_skill) {
-        const uint64_t cd_ms = static_cast<uint64_t>(cfg.witch_magic_cooldown_seconds) * 1000ull;
-        if (last_witch_magic_ms_ == 0 || (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms)) {
-            uint16_t sp_char_idx = kInvalidIndex16;
-            if (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx)) {
-                WitchSchool school = WitchSchool::None;
-                for (const auto& rec : catalog_) {
-                    if (rec.char_idx == sp_char_idx) {
-                        school = classify_witch_school(rec.char_name, rec.store_name);
-                        break;
-                    }
-                }
-                if (school != WitchSchool::None) {
-                    request_cast_witch_magic(cfg, school, now_ms);
-                }
+        const uint64_t gear_sig =
+            (static_cast<uint64_t>(cfg.spouse_weapon_item_key) * 0x9E3779B97F4A7C15ull) ^
+            (static_cast<uint64_t>(cfg.spouse_offhand_item_key) * 0xBF58476D1CE4E5B9ull) ^
+            (static_cast<uint64_t>(cfg.spouse_armor_item_key) * 0x94D049BB133111EBull) ^
+            (static_cast<uint64_t>(cfg.spouse_accessory_item_key) * 0xD6E8FEB86659FD93ull);
+        if (last_equipped_actor_key_ != spouse_actor_key || last_equipped_gear_sig_ != gear_sig) {
+            if (request_equip_spouse_weapon(cfg, now_ms, false)) {
+                last_equipped_actor_key_ = spouse_actor_key;
+                last_equipped_gear_sig_ = gear_sig;
             }
         }
     }
+
+    // 2. Periodic combat mode sync:
+    // - Passive clears aggro;
+    // - Witch and civilian FuncNpc spouses keep full Fear/Runaway suppression and clear panic aggro in Fight mode too;
+    // - Weapon-equipped fighter spouses mirror player aggro while actively following unless held back by Companion Mind.
+    const uint64_t obs_enemies_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+    const bool enemies_fresh_now = (obs_enemies_ms != 0 && now_ms >= obs_enemies_ms && (now_ms - obs_enemies_ms) <= 6000u);
+    const uint32_t enemies_now = enemies_fresh_now ? g_observed_enemy_count.load(std::memory_order_relaxed) : 0u;
+
+    if (cfg.enable_spouse_combat && syms_.can_control_spouse_combat()) {
+        const uint16_t sp_char_idx = (live_sp_char_idx != kInvalidIndex16)
+            ? live_sp_char_idx
+            : ((last_mind_spouse_char_idx_ != kInvalidIndex16) ? last_mind_spouse_char_idx_ : wardrobe_last_spouse_char_idx_);
+        const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
+        const bool is_civilian_job = is_civilian_job_spouse(sp_char_idx);
+        const bool is_witch_spouse = (lookup_witch_school(sp_char_idx) != WitchSchool::None);
+        const bool suppress_panic = is_unarmed_civilian_spouse(sp_char_idx, spouse_actor_key, cfg);
+        // ClientActionChartActorComponent (comps[+0x30] vt[240] / +0x780, verified at 0x682170 & 0x8AAE33)
+        // receives OnWeaponOut and OnAttackShakeNearby on the client actor; hook slot 0 only (Server slot 1 has 215 slots).
+        const bool want_client_ac_hook = !cutscene_suppressed_ &&
+            (is_passive || suppress_panic || is_civilian_job || is_witch_spouse) && (spouse_client != nullptr);
+        if (want_client_ac_hook) {
+            void* cli_ac = nullptr;
+            __try {
+                const auto* c_comps = *reinterpret_cast<const uint8_t* const*>(spouse_client + 0x68);
+                if (is_valid_ptr(c_comps)) {
+                    cli_ac = *reinterpret_cast<void* const*>(c_comps + 0x30);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                cli_ac = nullptr;
+            }
+            if (is_valid_ptr(cli_ac)) {
+                seh_install_action_chart_fear_vtable_hook(syms_, 0u, cli_ac, spouse_actor_key, ps.self_actor_key);
+            }
+        } else if (g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr) {
+            seh_restore_action_chart_fear_vtable_hook_slot(0u);
+        }
+        const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
+        const bool stale_fear_NeedsRestore =
+            (!(is_civilian_job || is_witch_spouse) && any_fear_suppression_active()) ||
+            any_fear_suppression_for_other_actor(spouse_actor_key);
+        const bool want_sync = is_passive ||
+            ((suppress_panic || is_civilian_job || is_witch_spouse) && (spouse_client != nullptr || enemies_now > 0u)) ||
+            (spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !hold_back_active);
+        // Tighten fear/AIState ignore-table sync to 500ms during live combat so newly entered AIStates never slip through.
+        const uint64_t interval_ms = (is_passive || suppress_panic || is_civilian_job || is_witch_spouse)
+            ? ((enemies_now > 0u) ? 500u : 1500u)
+            : 2000u;
+        if (!cutscene_suppressed_ && want_sync &&
+            (last_combat_sync_ms_ == 0 || (now_ms >= last_combat_sync_ms_ && (now_ms - last_combat_sync_ms_) >= interval_ms))) {
+            request_sync_spouse_combat(cfg, now_ms);
+        } else if (!want_sync && stale_fear_NeedsRestore) {
+            request_restore_civilian_fear_detect(now_ms);
+        }
+    }
+
+    // 2-warp. Automatic Follow Catch-Up Warp: when the player flies, glides, or sprints far ahead of a following spouse
+    // (especially when engaging a mob pack), warp her instantly beside Kliff via ServerMovementActorComponent::teleportWithYaw.
+    if (syms_.can_summon_spouse() && spouse_following_) {
+        uint32_t player_veh_key_warp = 0u;
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key_warp);
+
+        float dist_to_player_m = 0.0f;
+        bool have_spouse_pos = false;
+        if (spouse_client != nullptr) {
+            EngineWorldPosition p_wpos{}, s_wpos{};
+            if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_wpos) &&
+                seh_read_actor_world_pos_locked(syms_, spouse_client, s_wpos)) {
+                const bool s_origin_zero =
+                    (s_wpos.sector_x == 0 && s_wpos.sector_z == 0 &&
+                     std::fabs(s_wpos.x) < 1.0f && std::fabs(s_wpos.z) < 1.0f);
+                const float dx = (static_cast<float>(s_wpos.sector_x) - static_cast<float>(p_wpos.sector_x)) * 1000.0f + (s_wpos.x - p_wpos.x);
+                const float dy = s_wpos.y - p_wpos.y;
+                const float dz = (static_cast<float>(s_wpos.sector_z) - static_cast<float>(p_wpos.sector_z)) * 1000.0f + (s_wpos.z - p_wpos.z);
+                dist_to_player_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                have_spouse_pos = !s_origin_zero && std::isfinite(dist_to_player_m);
+            }
+        }
+
+        SpouseCatchUpWarpInput win{};
+        win.spouse_following = spouse_following_;
+        win.spouse_spawned = (spouse_actor_key != 0u);
+        win.spouse_client_loaded = (spouse_client != nullptr && have_spouse_pos);
+        win.player_mounted = (player_veh_key_warp != 0u);
+        win.cutscene_suppressed = cutscene_suppressed_;
+        win.kiss_active = is_lip_kiss_active();
+        win.in_combat = (enemies_now > 0u);
+        win.distance_m = dist_to_player_m;
+        win.far_since_ms = spouse_far_since_ms_;
+        win.last_warp_ms = last_auto_warp_ms_;
+        win.now_ms = now_ms;
+
+        if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_) {
+            if (now_ms >= auto_catchup_respawn_due_ms_) {
+                auto_catchup_respawn_due_ms_ = 0u;
+                auto_catchup_consecutive_warps_ = 0u;
+                last_auto_warp_ms_ = now_ms;
+                spouse_far_since_ms_ = 0u;
+                if (request_summon_spouse(true, now_ms, false)) {
+                    nax::Logger::instance().info(
+                        "SummonSpouse [AutoCatchUp]: completed 2-tick stuck-spouse recovery summon.");
+                }
+            }
+        } else {
+            const SpouseCatchUpWarpEval wev = evaluate_spouse_catchup_warp(win);
+            if (!wev.is_far) {
+                spouse_far_since_ms_ = 0u;
+                auto_catchup_consecutive_warps_ = 0u;
+            } else {
+                if (spouse_far_since_ms_ == 0u) {
+                    spouse_far_since_ms_ = now_ms;
+                }
+                if (wev.should_warp) {
+                    if (auto_catchup_consecutive_warps_ >= 2u &&
+                        request_despawn_spouse_for_gear_respawn(now_ms)) {
+                        auto_catchup_consecutive_warps_ = 0u;
+                        auto_catchup_respawn_due_ms_ = now_ms + 450u;
+                        last_auto_warp_ms_ = now_ms;
+                        spouse_far_since_ms_ = 0u;
+                        nax::Logger::instance().info(
+                            "SummonSpouse [AutoCatchUp]: spouse stuck %.1fm away after 2 warps; scheduling clean 2-tick respawn.",
+                            static_cast<double>(dist_to_player_m));
+                    } else if (request_summon_spouse(true, now_ms, true)) {
+                        ++auto_catchup_consecutive_warps_;
+                        last_auto_warp_ms_ = now_ms;
+                        spouse_far_since_ms_ = 0u;
+                        nax::Logger::instance().info(
+                            "SummonSpouse [AutoCatchUp]: warping following spouse to player (loaded=%d dist=%.1fm enemies=%u attempt=%u).",
+                            win.spouse_client_loaded ? 1 : 0,
+                            static_cast<double>(dist_to_player_m),
+                            enemies_now,
+                            static_cast<unsigned>(auto_catchup_consecutive_warps_));
+                    }
+                }
+            }
+        }
+    } else {
+        spouse_far_since_ms_ = 0u;
+        if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_ && now_ms >= auto_catchup_respawn_due_ms_) {
+            auto_catchup_respawn_due_ms_ = 0u;
+            auto_catchup_consecutive_warps_ = 0u;
+            last_auto_warp_ms_ = now_ms;
+            if (request_summon_spouse(true, now_ms, false)) {
+                nax::Logger::instance().info(
+                    "SummonSpouse [AutoCatchUp]: completed 2-tick stuck-spouse recovery summon.");
+            }
+        }
+    }
+
+    // 2a. Maintain smooth combat-ready mage stance snapshot whenever a married Witch is in active combat in Fight mode.
+    {
+        const bool is_witch_live = (live_sp_char_idx != kInvalidIndex16) &&
+            (lookup_witch_school(live_sp_char_idx) != WitchSchool::None);
+        const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+        const bool combat_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
+        const bool want_stance = !cutscene_suppressed_ && cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
+            (cfg.spouse_combat_mode == SpouseCombatMode::Fight) && is_witch_live &&
+            combat_fresh && (g_observed_enemy_count.load(std::memory_order_relaxed) > 0u) && (spouse_client != nullptr);
+        const bool state_changed = (want_stance != witch_combat_stance_active_);
+        if (state_changed) {
+            witch_combat_stance_active_ = want_stance;
+            if (want_stance) {
+                witch_combat_stance_enter_ms_ = now_ms;
+                witch_combat_stance_exit_ms_ = 0u;
+            } else {
+                witch_combat_stance_exit_ms_ = now_ms;
+            }
+        }
+        if (state_changed || (want_stance && (last_witch_stance_publish_ms_ == 0u ||
+                (now_ms >= last_witch_stance_publish_ms_ && (now_ms - last_witch_stance_publish_ms_) >= 200u)))) {
+            last_witch_stance_publish_ms_ = now_ms;
+            WitchCombatStanceSnapshot st_snap{};
+            st_snap.active = witch_combat_stance_active_;
+            st_snap.enter_ms = witch_combat_stance_enter_ms_;
+            st_snap.exit_ms = witch_combat_stance_exit_ms_;
+            if (want_stance && actors != nullptr && actor_cnt > 0u) {
+                const uint32_t enemy_key = g_observed_primary_enemy_key.load(std::memory_order_relaxed);
+                const uint8_t* tgt_cli = (enemy_key != 0u)
+                    ? seh_find_client_actor_by_key(actors, actor_cnt, enemy_key)
+                    : nullptr;
+                EngineWorldPosition sp_pos{}, tgt_pos{};
+                if (tgt_cli &&
+                    seh_read_actor_world_pos_locked(syms_, spouse_client, sp_pos) &&
+                    seh_read_actor_world_pos_locked(syms_, tgt_cli, tgt_pos)) {
+                    const int32_t dsx = static_cast<int32_t>(tgt_pos.sector_x) - static_cast<int32_t>(sp_pos.sector_x);
+                    const int32_t dsz = static_cast<int32_t>(tgt_pos.sector_z) - static_cast<int32_t>(sp_pos.sector_z);
+                    if (dsx >= -1 && dsx <= 1 && dsz >= -1 && dsz <= 1) {
+                        const Vec3 dv{
+                            (tgt_pos.x - sp_pos.x) + static_cast<float>(dsx) * 1000.0f,
+                            tgt_pos.y - sp_pos.y,
+                            (tgt_pos.z - sp_pos.z) + static_cast<float>(dsz) * 1000.0f,
+                        };
+                        const float dlen = vec_len(dv);
+                        if (dlen > 0.25f && dlen < 80.0f) {
+                            st_snap.threat_dir = vec_scale(dv, 1.0f / dlen);
+                            st_snap.has_threat_dir = true;
+                        }
+                    }
+                }
+            }
+            write_witch_combat_stance_snapshot(st_snap);
+        }
+    }
+
+    // 2a-vfx is stepped at full simulation tick rate via update_witch_spell_vfx_tick() in sj_dllmain.cpp
+    // so Stage 1 Prepare/Conjure (800ms) and Stage 3 Travel (45ms steps) never skip between 1Hz guard ticks.
+
+    // 2b. Mod-driven Ranged Witch Combat AI + Continuous Native Animation Workflow run at 20Hz inside
+    // update_witch_spell_vfx_tick() -> step_witch_ranged_ai_fast() so Facing/Casting/Locomotion never wait on 1Hz ticks.
 
     // 3. Track live spouse mount state whenever EnableRideTogether is on, and auto-mount/dismount if AutoRideWithPlayer=1.
     if (cfg.enable_ride_together && syms_.can_ride_together()) {
@@ -7182,6 +19905,9 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
 }
 
 bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+        force_abort_witch_combat_swap(true, now_ms);
+    }
     if (!cfg.enabled) {
         return false;
     }
@@ -7400,11 +20126,45 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
         exit_spouse_shop_session(true);
     }
 
+    if (!is_socket_service) {
+        const uint32_t hooked = seh_install_store_buy_sell_vtable_hooks(syms_, ps.self_actor_key, best_spouse.actor_key);
+        spouse_shop_server_stage_bridged_ = dispatch_server_store_stage_bridge(best_spouse.actor_key, true, now_ms);
+        last_shop_server_bridge_refresh_ms_ = now_ms;
+        nax::Logger::instance().info(
+            "%s: Buy/Sell stage bridge hook active (hooked=%u stageTi=%d srvBridgeReq=%d).",
+            service_tag, hooked, syms_.fn_get_stage_type_info != 0 ? 1 : 0,
+            spouse_shop_server_stage_bridged_ ? 1 : 0);
+    }
+
     hide_wardrobe_overlay();
+    uint16_t bound_reg82 = kInvalidIndex16;
+    uint16_t bound_wh = kInvalidIndex16;
+    uint8_t add_sock_orig_2b = 0xFFu;
+    if (is_socket_service) {
+        seh_bind_or_restore_workshop_region_key(syms_, true, &bound_reg82, &bound_wh);
+        if (kind == SpouseServiceKind::SocketAdd) {
+            dispatch_server_store_stage_bridge(best_spouse.actor_key, true, now_ms);
+            spouse_shop_server_stage_bridged_ = true;
+        }
+    }
     last_open_shop_mode_ok_ = seh_set_ui_mode(syms_, 5u /*Store*/, true);
     last_open_shop_view_ok_ = seh_dispatch_open_ui_from_item(syms_, cached.root_name, 5u /*Store*/);
+    // Stamp spouse_actor_key into dlg + 0xC8 on both g_ui_mgr (+0x90->+0x1228) and g_game_client (+0x20->+0x1228)
+    // because setUIMode zeroes dlg + 0xC8 and ItemSocketPanel::setTargetActor only sets it when an active face-to-face
+    // NPC dialog exists, whereas Buy (0x00BC9B32), Sell (0x00F513B6), AddSocket (0x0136819C), and Embed/Extract (0x01366976 -> 0x02F4B081)
+    // all read the target NPC actor key directly from dlg + 0xC8.
+    seh_bind_or_clear_ui_interact_npc_key(syms_, best_spouse.actor_key, true);
     if (!seh_dispatch_open_service_ui(
             syms_, ps.self_actor_key, best_spouse.actor_key, cached.root_name, cached.child_name, socket_type_cstr)) {
+        seh_bind_or_clear_ui_interact_npc_key(syms_, best_spouse.actor_key, false);
+        if (is_socket_service) {
+            seh_bind_or_restore_workshop_region_key(syms_, false);
+            seh_bind_or_restore_workshop_add_socket_flag(syms_, kInvalidIndex16, false);
+        } else {
+            seh_restore_store_buy_sell_vtable_hooks();
+            dispatch_server_store_stage_bridge(best_spouse.actor_key, false, now_ms);
+            spouse_shop_server_stage_bridged_ = false;
+        }
         if (last_open_shop_mode_ok_) {
             seh_set_ui_mode(syms_, 5u /*Store*/, false);
         }
@@ -7412,6 +20172,17 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
             "%s: native UIRequestOpenUIEvent::notify dispatch failed for '%s' (actor=0x%X).",
             service_tag, best_name.c_str(), best_spouse.actor_key);
         return false;
+    }
+    seh_bind_or_clear_ui_interact_npc_key(syms_, best_spouse.actor_key, true);
+    if (is_socket_service) {
+        const bool reg_ok = seh_bind_or_restore_workshop_region_key(syms_, true, &bound_reg82, &bound_wh);
+        nax::Logger::instance().info(
+            "%s: Workshop warehouse region binding (ok=%d reg82=%u whKey=%u addSock2bOrig=%u).",
+            service_tag,
+            reg_ok ? 1 : 0,
+            static_cast<unsigned>(bound_reg82),
+            static_cast<unsigned>(bound_wh),
+            static_cast<unsigned>(add_sock_orig_2b));
     }
 
     last_open_shop_ms_ = now_ms;
@@ -7425,6 +20196,7 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     spouse_shop_esc_was_down_ = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
     spouse_shop_esc_pressed_ms_ = 0;
     spouse_shop_self_actor_key_ = ps.self_actor_key;
+    spouse_shop_bound_actor_key_ = best_spouse.actor_key;
     pending_open_shop_audit_ = true;
     pending_open_shop_audit_after_ms_ = now_ms + 300u;
     nax::Logger::instance().info(
@@ -7455,10 +20227,100 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     return true;
 }
 
-void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view) noexcept {
+bool SpouseJobsBridge::dispatch_server_store_stage_bridge(
+    uint32_t spouse_actor_key,
+    bool enable,
+    uint64_t now_ms) noexcept {
+    if (enable && spouse_actor_key != 0) {
+        g_spouse_shop_server_bridge_target_key.store(spouse_actor_key, std::memory_order_release);
+        g_spouse_shop_server_bridge_wanted.store(true, std::memory_order_release);
+    } else {
+        g_spouse_shop_server_bridge_wanted.store(false, std::memory_order_release);
+        g_spouse_shop_server_bridge_target_key.store(0u, std::memory_order_release);
+    }
+    if (!syms_.can_dispatch_server_dynamic_guard() || g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || ps.self_char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (!init_server_handler_once()) {
+        return false;
+    }
+    const uint32_t seq = g_server_cmd_seq.fetch_add(1u, std::memory_order_relaxed);
+    const uint16_t slot_idx = static_cast<uint16_t>(seq & (kServerCmdSlotCount - 1u));
+    auto& slot = g_server_cmd_slots[slot_idx];
+    const uint32_t existing = slot.ready_seq.load(std::memory_order_acquire);
+    if (existing != 0) {
+        const uint64_t age = slot.dispatched_ms.load(std::memory_order_relaxed);
+        if (age != 0 && now_ms >= age && (now_ms - age) < kServerCmdSlotTimeoutMs) {
+            return false;
+        }
+        slot.ready_seq.store(0, std::memory_order_release);
+    }
+    NaxServerSpouseCmd cmd{};
+    cmd.seq = seq;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
+    cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::BridgeSpouseStoreStage);
+    cmd.self_char_idx = ps.self_char_idx;
+    cmd.target_actor_key = enable ? spouse_actor_key : 0u;
+    cmd.combat_passive = enable ? 0u : 1u;
+    slot.data = cmd;
+    slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
+    slot.ready_seq.store(seq, std::memory_order_release);
+    NaxServerSpouseWireToken tok{};
+    tok.seq = seq;
+    tok.slot_idx = slot_idx;
+    if (!seh_post_server_token(syms_, ps.self_actor_key, ps.self_session_id, tok)) {
+        slot.dispatched_ms.store(0, std::memory_order_relaxed);
+        slot.ready_seq.store(0, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view, bool allow_direct_server_fallback) noexcept {
     if (!spouse_shop_session_active_) {
         return;
     }
+    const uint32_t bridged = g_store_hook_bridged_tx_count.exchange(0u, std::memory_order_relaxed);
+    const uint32_t srv_bridged = g_server_store_stage_bridged_count.exchange(0u, std::memory_order_relaxed);
+    const uint64_t srv_pstage = g_server_store_stage_last_pstage.load(std::memory_order_relaxed);
+    uint32_t outs[kStoreOutCount] = {};
+    uint32_t total_calls = 0;
+    for (size_t i = 0; i < kStoreOutCount; ++i) {
+        outs[i] = g_store_hook_outcomes[i].exchange(0u, std::memory_order_relaxed);
+        total_calls += outs[i];
+    }
+    // Always log, including calls=0, so a live test proves whether a Buy/Sell click ever reached vt[118].
+    nax::Logger::instance().info(
+        "SpouseStoreHook: session '%s' exec calls=%u bridged=%u srvBridged=%u [noSyms=%u actorMissing=%u pStage0=%u b0Bad=%u lockFail=%u matched=%u patched=%u exc=%u] lastPStage=0x%llX srvPStage=0x%llX lastSpouseSid=0x%llX validateErr(pre=0x%X post=0x%X) errGlobals(stage=0x%X field=0x%X).",
+        active_service_root_name_.c_str(), total_calls, bridged, srv_bridged,
+        outs[kStoreOutNoSyms], outs[kStoreOutActorMissing], outs[kStoreOutPlayerStageZero], outs[kStoreOutSpouseB0Bad],
+        outs[kStoreOutWriteLockFail], outs[kStoreOutStageMatched], outs[kStoreOutPatched], outs[kStoreOutException],
+        static_cast<unsigned long long>(g_store_hook_last_player_stage.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(srv_pstage),
+        static_cast<unsigned long long>(g_store_hook_last_cur_sid.load(std::memory_order_relaxed)),
+        g_store_hook_last_pre_err.load(std::memory_order_relaxed),
+        g_store_hook_last_post_err.load(std::memory_order_relaxed),
+        seh_read_u32_global(syms_.g_store_err_stage),
+        seh_read_u32_global(syms_.g_store_err_field));
+    seh_restore_store_buy_sell_vtable_hooks();
+    seh_bind_or_restore_workshop_region_key(syms_, false);
+    seh_bind_or_restore_workshop_add_socket_flag(syms_, kInvalidIndex16, false);
+    if (spouse_shop_bound_actor_key_ != 0) {
+        seh_bind_or_clear_ui_interact_npc_key(syms_, spouse_shop_bound_actor_key_, false);
+    }
+    if (spouse_shop_server_stage_bridged_ || g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire) ||
+        g_suppressed_server_stage_actor_key.load(std::memory_order_acquire) != 0u) {
+        if (!dispatch_server_store_stage_bridge(spouse_shop_bound_actor_key_, false, GetTickCount64())) {
+            seh_restore_server_store_stage_bridge(syms_, 0u, allow_direct_server_fallback);
+        }
+    }
+    spouse_shop_bound_actor_key_ = 0;
+    spouse_shop_server_stage_bridged_ = false;
+    last_shop_server_bridge_refresh_ms_ = 0;
     spouse_shop_session_active_ = false;
     spouse_shop_seen_open_ = false;
     spouse_shop_esc_pressed_ms_ = 0;
@@ -7472,14 +20334,42 @@ void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view) noexcept 
 }
 
 void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
+    if (spouse_shop_session_active_ && !cfg.enabled) {
+        exit_spouse_shop_session(false);
+    }
     if (spouse_shop_session_active_) {
+        if (spouse_shop_bound_actor_key_ != 0) {
+            seh_bind_or_clear_ui_interact_npc_key(syms_, spouse_shop_bound_actor_key_, true);
+        }
+        const bool is_active_socket =
+            (active_service_kind_ == SpouseServiceKind::SocketAdd ||
+             active_service_kind_ == SpouseServiceKind::SocketEquip ||
+             active_service_kind_ == SpouseServiceKind::SocketUnequip);
+        if (is_active_socket) {
+            seh_bind_or_restore_workshop_region_key(syms_, true);
+            if (active_service_kind_ == SpouseServiceKind::SocketAdd && spouse_shop_bound_actor_key_ != 0 &&
+                (last_shop_server_bridge_refresh_ms_ == 0 ||
+                 (now_ms >= last_shop_server_bridge_refresh_ms_ &&
+                  (now_ms - last_shop_server_bridge_refresh_ms_) >= 1500u))) {
+                last_shop_server_bridge_refresh_ms_ = now_ms;
+                dispatch_server_store_stage_bridge(spouse_shop_bound_actor_key_, true, now_ms);
+            }
+        } else if (spouse_shop_bound_actor_key_ != 0 &&
+                   (last_shop_server_bridge_refresh_ms_ == 0 ||
+                    (now_ms >= last_shop_server_bridge_refresh_ms_ &&
+                     (now_ms - last_shop_server_bridge_refresh_ms_) >= 1500u))) {
+            last_shop_server_bridge_refresh_ms_ = now_ms;
+            dispatch_server_store_stage_bridge(spouse_shop_bound_actor_key_, true, now_ms);
+        }
         BuyStorePanelAudit audit{};
         const bool have_audit = seh_read_service_panel_audit(syms_, active_service_vt498_, audit);
         if (have_audit) {
             if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {
                 pending_open_shop_audit_ = false;
+                const uint64_t p_st = g_observed_stage_diag_player.load(std::memory_order_relaxed);
+                const uint64_t s_st = g_observed_stage_diag_spouse.load(std::memory_order_relaxed);
                 nax::Logger::instance().info(
-                    "OpenSpouseService audit (root='%s'): modeOk=%d openItemOk=%d viewOpen=%d rootActive=%u rootMode=%u vflags=0x%04X boundActor=0x%X boundCharIdx=%u sockMode=%u panelVis=%u panelHid=%u.",
+                    "OpenSpouseService audit (root='%s'): modeOk=%d openItemOk=%d viewOpen=%d rootActive=%u rootMode=%u vflags=0x%04X boundActor=0x%X boundCharIdx=%u sockMode=%u panelVis=%u panelHid=%u pStage=(%u/%u/a0d8=%u:0x%08X) sStage=(%u/%u:0x%08X).",
                     active_service_root_name_.c_str(),
                     last_open_shop_mode_ok_ ? 1 : 0,
                     last_open_shop_view_ok_ ? 1 : 0,
@@ -7491,9 +20381,18 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     static_cast<unsigned>(audit.char_idx),
                     static_cast<unsigned>(audit.socket_mode),
                     static_cast<unsigned>(audit.panel_vis),
-                    static_cast<unsigned>(audit.panel_hid));
+                    static_cast<unsigned>(audit.panel_hid),
+                    static_cast<unsigned>((p_st >> 63) & 1u),
+                    static_cast<unsigned>((p_st >> 62) & 1u),
+                    static_cast<unsigned>((p_st >> 61) & 1u),
+                    static_cast<unsigned>(p_st & 0xFFFFFFFFu),
+                    static_cast<unsigned>((s_st >> 63) & 1u),
+                    static_cast<unsigned>((s_st >> 62) & 1u),
+                    static_cast<unsigned>(s_st & 0xFFFFFFFFu));
             }
-            const bool view_live = audit.view_open || (audit.root_active != 0 && (audit.view_flags_27c & 0x0100u) != 0);
+            const bool view_live = audit.view_open ||
+                (audit.root_active != 0 &&
+                 ((audit.view_flags_27c & 0x0300u) != 0 || (audit.panel_vis != 0 && audit.panel_hid == 0)));
             if (view_live) {
                 spouse_shop_seen_open_ = true;
             } else if (spouse_shop_seen_open_) {
@@ -7521,8 +20420,20 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     active_service_root_name_.c_str());
             }
         }
-    } else if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {
-        pending_open_shop_audit_ = false;
+    } else {
+        if (pending_open_shop_audit_ && now_ms >= pending_open_shop_audit_after_ms_) {
+            pending_open_shop_audit_ = false;
+        }
+        if (!g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire) &&
+            g_suppressed_server_stage_actor_key.load(std::memory_order_acquire) != 0u &&
+            (last_shop_server_bridge_refresh_ms_ == 0 ||
+             (now_ms >= last_shop_server_bridge_refresh_ms_ &&
+              (now_ms - last_shop_server_bridge_refresh_ms_) >= 1000u))) {
+            last_shop_server_bridge_refresh_ms_ = now_ms;
+            if (!dispatch_server_store_stage_bridge(0u, false, now_ms)) {
+                seh_restore_server_store_stage_bridge(syms_, 0u, false);
+            }
+        }
     }
     auto& ring = feedback_ring();
     for (;;) {
@@ -7531,6 +20442,76 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         if (r == w) break;
         const auto fb = ring.items[r & (kFeedbackRingCap - 1u)];
         ring.read_idx.store(r + 1u, std::memory_order_release);
+
+        if (fb.kind == static_cast<uint8_t>(FeedbackKind::WitchCombatAlly)) {
+            if (fb.primary_key == 1u) {
+                if (fb.status == 1u) {
+                    nax::Logger::instance().info(
+                        "WitchCombatAlly: LivingTogether despawned cleanly (actor=0x%X npcId=%u).",
+                        fb.actor_key, fb.new_count);
+                } else {
+                    nax::Logger::instance().warn(
+                        "WitchCombatAlly: LivingTogether despawn failed (status=%u err=0x%X); aborting swap.",
+                        static_cast<unsigned>(fb.status), fb.detail);
+                    if (witch_swap_state_.phase == WitchCombatSwapPhase::DespawningSpouse) {
+                        witch_swap_state_.phase = WitchCombatSwapPhase::Idle;
+                        witch_swap_state_.phase_entered_ms = 0u;
+                        witch_swap_state_.last_swap_ended_ms = now_ms;
+                        restore_combat_witch_appearance();
+                    }
+                }
+            } else if (fb.primary_key == 2u) {
+                if (fb.status == 1u && fb.actor_key != 0u) {
+                    if (witch_swap_state_.phase == WitchCombatSwapPhase::SpawningAlly) {
+                        witch_swap_state_.combat_ally_key = fb.actor_key;
+                        combat_ally_wardrobe_applied_key_ = 0u;
+                        combat_ally_gear_applied_key_ = 0u;
+                        nax::Logger::instance().info(
+                            "WitchCombatAlly: spawned native SpawnType=1 combat Witch (actor=0x%X seededEnemies=%u partyErr=0x%X).",
+                            fb.actor_key, fb.new_count, fb.detail);
+                    } else {
+                        nax::Logger::instance().warn(
+                            "WitchCombatAlly: late SpawnType=1 completion (actor=0x%X) arrived in phase=%u; despawning orphan ally.",
+                            fb.actor_key, static_cast<unsigned>(witch_swap_state_.phase));
+                        restore_combat_witch_appearance();
+                        if (!is_logout_ui_mode() && !g_server_shutdown.load(std::memory_order_acquire)) {
+                            RawPlayerState ps{};
+                            if (seh_read_player_state(syms_, ps) && ps.ready && ps.self_char_idx != kInvalidIndex16) {
+                                dispatch_witch_combat_ally_cmd(
+                                    3u, ps.self_actor_key, ps.self_session_id, ps.self_char_idx,
+                                    fb.actor_key, 0u, nullptr, 0.0f, nullptr, 0u, now_ms);
+                            }
+                        }
+                    }
+                } else {
+                    nax::Logger::instance().warn(
+                        "WitchCombatAlly: SpawnType=1 spawn failed (status=%u err=0x%X); restoring LivingTogether.",
+                        static_cast<unsigned>(fb.status), fb.detail);
+                    restore_combat_witch_appearance();
+                    if (witch_swap_state_.phase == WitchCombatSwapPhase::SpawningAlly) {
+                        witch_swap_state_.phase = WitchCombatSwapPhase::RestoringSpouse;
+                        witch_swap_state_.phase_entered_ms = now_ms;
+                        last_summon_ms_ = 0u;
+                        request_summon_spouse(witch_swap_saved_following_, now_ms, true);
+                    }
+                }
+            } else if (fb.primary_key == 3u) {
+                witch_swap_state_.combat_ally_key = 0u;
+                combat_ally_wardrobe_applied_key_ = 0u;
+                combat_ally_gear_applied_key_ = 0u;
+                restore_combat_witch_appearance();
+                if (fb.status == 1u && fb.detail == 0u) {
+                    nax::Logger::instance().info(
+                        "WitchCombatAlly: despawned combat Witch via mode=2 (actor=0x%X).",
+                        fb.actor_key);
+                } else {
+                    nax::Logger::instance().warn(
+                        "WitchCombatAlly: despawn combat Witch returned status=%u err=0x%X (actor=0x%X).",
+                        static_cast<unsigned>(fb.status), fb.detail, fb.actor_key);
+                }
+            }
+            continue;
+        }
 
         if (fb.kind == static_cast<uint8_t>(FeedbackKind::CheekKissStarted)) {
             if (cfg.enabled && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss() && !is_lip_kiss_active()) {
@@ -7546,15 +20527,20 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             }
             continue;
         } else if (fb.kind == static_cast<uint8_t>(FeedbackKind::SummonSpouse)) {
+            const bool was_auto_warp = ((fb.extra_flags & 1u) != 0u);
             if (fb.status == 1) {
                 nax::Logger::instance().info(
-                    "SummonSpouse: spouse summoned (npcId=%u prevActor=0x%X).",
+                    "SummonSpouse%s: spouse %s (npcId=%u prevActor=0x%X).",
+                    was_auto_warp ? " [AutoCatchUp]" : "",
+                    was_auto_warp ? "warped beside player" : "summoned",
                     fb.new_count, fb.actor_key);
-                pending_summon_banter_ = true;
-                pending_summon_banter_after_ms_ = now_ms + 900u;
-                spouse_was_near_for_greeting_ = true;
-                if (cfg.enable_companion_mind) {
-                    record_mind_event_for_active_spouse(MindEvent::Summon, now_ms);
+                if (!was_auto_warp) {
+                    pending_summon_banter_ = true;
+                    pending_summon_banter_after_ms_ = now_ms + 900u;
+                    spouse_was_near_for_greeting_ = true;
+                    if (cfg.enable_companion_mind) {
+                        record_mind_event_for_active_spouse(MindEvent::Summon, now_ms);
+                    }
                 }
             } else if (fb.status == 2) {
                 nax::Logger::instance().info("SummonSpouse: no active married spouse found for current character.");
@@ -7567,6 +20553,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         if (fb.kind == static_cast<uint8_t>(FeedbackKind::SpouseParty)) {
             const char* action = (fb.primary_key != 0) ? "JoinSpouseParty" : "LeaveSpouseParty";
             if (fb.status == 1) {
+                spouse_following_ = (fb.primary_key != 0);
                 nax::Logger::instance().info(
                     "%s: completed on spouse actor=0x%X (npcId=%u err=0x%X).",
                     action, fb.actor_key, fb.new_count, fb.detail);
@@ -7680,9 +20667,269 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             if (fb.status == 1) {
                 g_observed_enemy_count.store(fb.detail, std::memory_order_relaxed);
                 g_observed_enemy_count_ms.store(now_ms, std::memory_order_relaxed);
+                g_observed_combat_candidates.store(fb.reserved, std::memory_order_relaxed);
+                const bool toggle_settling = (last_follow_toggle_ms_ != 0 && now_ms >= last_follow_toggle_ms_ &&
+                    (now_ms - last_follow_toggle_ms_) < 4000u);
+                if (!toggle_settling && (fb.extra_flags & 1u) != 0u && !spouse_following_) {
+                    spouse_following_ = true;
+                    nax::Logger::instance().info("SpouseCombat: synced live party follow state (actor=0x%X).", fb.actor_key);
+                }
+                const uint64_t vt_rvas = g_observed_spouse_vt_rvas.load(std::memory_order_acquire);
+                if (vt_rvas != 0ull && g_observed_spouse_vt_logged.exchange(1u, std::memory_order_relaxed) == 0u) {
+                    nax::Logger::instance().info(
+                        "SpouseServerActor vtable RVAs (actor=0x%X): vt=0x%08X fn188=0x%08X fn2A0=0x%08X.",
+                        fb.actor_key,
+                        static_cast<unsigned>(vt_rvas & 0xFFFFFFFFu),
+                        static_cast<unsigned>(vt_rvas >> 32),
+                        static_cast<unsigned>(g_observed_spouse_fn2a0_rva.load(std::memory_order_relaxed)));
+                }
+                const uint64_t a5f = g_observed_spouse_able5_fields.load(std::memory_order_acquire);
+                if (a5f != 0ull && g_observed_spouse_able5_logged.exchange(1u, std::memory_order_relaxed) == 0u) {
+                    nax::Logger::instance().info(
+                        "SpouseServerActor able5 state (actor=0x%X): hasC40=%u b3DC=%u a90=%u (0x%X) ableBefore=%u ableAfter=%u.",
+                        fb.actor_key,
+                        static_cast<unsigned>(a5f & 0xFFu),
+                        static_cast<unsigned>((a5f >> 8) & 0xFFu),
+                        static_cast<unsigned>((a5f >> 16) & 0xFFFFFFFFu),
+                        static_cast<unsigned>((a5f >> 16) & 0xFFFFFFFFu),
+                        static_cast<unsigned>((a5f >> 48) & 0xFFu),
+                        static_cast<unsigned>((a5f >> 56) & 0xFFu));
+                }
+                const uint64_t ddiag = g_observed_spouse_detect_diag.load(std::memory_order_relaxed);
+                const uint64_t vcnts = g_observed_actor_vec_counts.load(std::memory_order_relaxed);
+                const uint64_t pdiag = g_observed_combat_probe_diag.load(std::memory_order_relaxed);
+                const uint8_t d_react = static_cast<uint8_t>((ddiag >> 32) & 0xFFu);
+                const uint8_t d_focus = static_cast<uint8_t>((ddiag >> 40) & 1u);
+                const uint8_t p_ag = static_cast<uint8_t>((pdiag >> 16) & 0xFFu);
+                const uint8_t p_dt = static_cast<uint8_t>((pdiag >> 24) & 0xFFu);
+                const uint32_t blocked_fear = g_fear_hook_blocked_count.exchange(0u, std::memory_order_relaxed);
+                if (blocked_fear > 0u) {
+                    nax::Logger::instance().info(
+                        "SpouseCombat: DetectTarget Fear blocker intercepted %u civilian Fear/Runaway reaction(s) on spouse actor=0x%X (lastReact=0x%02X).",
+                        blocked_fear,
+                        fb.actor_key,
+                        static_cast<unsigned>(g_fear_hook_last_react.load(std::memory_order_relaxed)));
+                }
+                const uint32_t blocked_ai_fear = g_ai_fear_blocked_count.exchange(0u, std::memory_order_relaxed);
+                if (blocked_ai_fear > 0u) {
+                    const uint64_t last_pair = g_ai_fear_last_blocked_pair.load(std::memory_order_relaxed);
+                    nax::Logger::instance().info(
+                        "SpouseCombat: AI Fear blocker intercepted %u Fear/Runaway/Danger/Alarm event(s) on spouse actor=0x%X (lastEv=0x%X:0x%X, loadedDescs=%u).",
+                        blocked_ai_fear,
+                        fb.actor_key,
+                        static_cast<unsigned>(last_pair & 0xFFFFFFFFu),
+                        static_cast<unsigned>(last_pair >> 32),
+                        g_ai_fear_event_id_count.load(std::memory_order_relaxed));
+                }
+                const uint32_t seen_unblocked_now = g_ai_unblocked_seen_count.load(std::memory_order_acquire);
+                if (fb.actor_key != last_unblocked_ai_seen_actor_key_ || seen_unblocked_now < last_logged_unblocked_ai_seen_) {
+                    last_unblocked_ai_seen_actor_key_ = fb.actor_key;
+                    last_logged_unblocked_ai_seen_ = 0u;
+                }
+                if (seen_unblocked_now > last_logged_unblocked_ai_seen_) {
+                    const uint32_t lim = seen_unblocked_now < kMaxAiUnblockedSeenPairs
+                        ? seen_unblocked_now
+                        : static_cast<uint32_t>(kMaxAiUnblockedSeenPairs);
+                    for (uint32_t idx = last_logged_unblocked_ai_seen_; idx < lim; ++idx) {
+                        const uint64_t upair = g_ai_unblocked_seen_pairs[idx].load(std::memory_order_relaxed);
+                        if (upair != 0ull) {
+                            nax::Logger::instance().info(
+                                "SpouseCombat: observed unblocked AI event #%u on spouse actor=0x%X (ev=0x%X:0x%X, loadedDescs=%u).",
+                                idx + 1u,
+                                fb.actor_key,
+                                static_cast<unsigned>(upair & 0xFFFFFFFFu),
+                                static_cast<unsigned>(upair >> 32),
+                                g_ai_fear_event_id_count.load(std::memory_order_relaxed));
+                        }
+                    }
+                    last_logged_unblocked_ai_seen_ = seen_unblocked_now;
+                }
+                const uint32_t blocked_ac_fear = g_ac_fear_blocked_count.exchange(0u, std::memory_order_relaxed);
+                if (blocked_ac_fear > 0u) {
+                    nax::Logger::instance().info(
+                        "SpouseCombat: ActionChart Fear blocker intercepted %u OnAttackShakeNearby/OnWeaponOut cower trigger(s) on spouse actor=0x%X (lastAcEv=0x%X, liveAttackers=%u).",
+                        blocked_ac_fear,
+                        fb.actor_key,
+                        g_ac_last_blocked_ev_id.load(std::memory_order_relaxed),
+                        count_fresh_hostile_attackers(now_ms));
+                }
+                if ((fb.extra_flags & 4u) != 0u &&
+                    (last_fear_detect_log_ms_ == 0 || (now_ms >= last_fear_detect_log_ms_ && (now_ms - last_fear_detect_log_ms_) >= 10000u))) {
+                    last_fear_detect_log_ms_ = now_ms;
+                    const uint32_t seen_unblocked = g_ai_unblocked_seen_count.load(std::memory_order_acquire);
+                    const uint64_t u0 = seen_unblocked > 0u ? g_ai_unblocked_seen_pairs[0].load(std::memory_order_relaxed) : 0ull;
+                    const uint64_t u1 = seen_unblocked > 1u ? g_ai_unblocked_seen_pairs[1].load(std::memory_order_relaxed) : 0ull;
+                    {
+                        SpouseFearDiagSnap fd{};
+                        if (read_spouse_fear_diag(fd)) {
+                            char ac_buf[192]{};
+                            size_t ac_pos = 0;
+                            const uint32_t ac_n = std::min<uint32_t>(
+                                g_ac_seen_event_count.load(std::memory_order_acquire),
+                                static_cast<uint32_t>(kMaxAcSeenEvents));
+                            for (uint32_t k = 0; k < ac_n && ac_pos + 24u < sizeof(ac_buf); ++k) {
+                                const uint64_t pr = g_ac_seen_events[k].load(std::memory_order_relaxed);
+                                const int n = std::snprintf(ac_buf + ac_pos, sizeof(ac_buf) - ac_pos, "%s0x%X:0x%X",
+                                    k ? "," : "", static_cast<unsigned>(pr & 0xFFFFFFFFu), static_cast<unsigned>(pr >> 32));
+                                if (n > 0) ac_pos += static_cast<size_t>(n);
+                            }
+                            char bbuf[384]{};
+                            size_t bpos = 0;
+                            for (uint8_t k = 0; k < fd.buff_list_cnt && bpos + 20u < sizeof(bbuf); ++k) {
+                                const int n = std::snprintf(bbuf + bpos, sizeof(bbuf) - bpos, "%s0x%02X(%u)",
+                                    k ? "," : "", static_cast<unsigned>(fd.buff_types[k]), static_cast<unsigned>(fd.buff_sidx[k]));
+                                if (n > 0) bpos += static_cast<size_t>(n);
+                            }
+                            nax::Logger::instance().info(
+                                "SpouseFearDiag (actor=0x%X enemies=%u): c=(%u,%u,%u) bo=%u/%u st269=%u ai48=[s0=0x%08X sub0=0x%08X s1=0x%08X sub1=0x%08X st14c=0x%X] act=[0x%X,0x%X,0x%X,0x%X f0=%u name='%s'] buffs=%u[%s] acCalls=%u acSeen=[%s].",
+                                fb.actor_key, fb.detail,
+                                static_cast<unsigned>(fd.c110), static_cast<unsigned>(fd.c112), static_cast<unsigned>(fd.c114),
+                                static_cast<unsigned>(fd.sp_bo40), static_cast<unsigned>(fd.sp_bo41), static_cast<unsigned>(fd.st_269),
+                                fd.ai_s0_hash, fd.ai_sub0_hash, fd.ai_s1_hash, fd.ai_sub1_hash, fd.ai_state_14c,
+                                fd.act_dw0, fd.act_dw4, fd.act_dw8, fd.act_dwc, static_cast<unsigned>(fd.act_f0), fd.act_name,
+                                static_cast<unsigned>(fd.buff_cnt), bbuf,
+                                g_ac_total_calls.load(std::memory_order_relaxed), ac_buf);
+                        }
+                    }
+                    nax::Logger::instance().info(
+                        "SpouseCombat: suppressed civilian Fear/Runaway detection on spouse actor=0x%X (enemies=%u, cand=%u, prox=%u, v28=%u, v48=%u, v58=%u, calmIdx=%u, c110=%u, c114=%u, b40=%u, coll=%d, react=0x%02X, focus=%u, acHook=%u/%u(f=%u), aiHook=%u/%u aiIgn=%u seen=%u[0x%X:0x%X,0x%X:0x%X], probe=[f=%u al=%u ag=%u dt=%u ty=%u dr=0x%02X d293=%u spAct=%u]).",
+                        fb.actor_key, fb.detail, static_cast<unsigned>(fb.reserved),
+                        static_cast<unsigned>((vcnts >> 32) & 0xFFFFu),
+                        static_cast<unsigned>((vcnts >> 48) & 0xFFFFu),
+                        static_cast<unsigned>(vcnts & 0xFFFFu),
+                        static_cast<unsigned>((vcnts >> 16) & 0xFFFFu),
+                        static_cast<unsigned>(calm_detect_reaction_idx_),
+                        static_cast<unsigned>(ddiag & 0xFFFFu),
+                        static_cast<unsigned>((ddiag >> 16) & 0xFFFFu),
+                        static_cast<unsigned>((ddiag >> 56) & 0xFFu),
+                        syms_.fn_collect_aggro_list != 0 ? 1 : 0,
+                        static_cast<unsigned>(d_react),
+                        static_cast<unsigned>(d_focus),
+                        g_ac_hook_slots[0].obj.load(std::memory_order_acquire) != nullptr ? 1u : 0u,
+                        g_ac_hook_slots[1].obj.load(std::memory_order_acquire) != nullptr ? 1u : 0u,
+                        g_ac_hook_last_fail_reason.load(std::memory_order_relaxed),
+                        g_ai_actor_hook_obj.load(std::memory_order_acquire) != nullptr ? 1u : 0u,
+                        g_ai_fear_event_id_count.load(std::memory_order_acquire),
+                        g_patched_ai_state_active_count.load(std::memory_order_acquire),
+                        seen_unblocked,
+                        static_cast<unsigned>(u0 & 0xFFFFFFFFu), static_cast<unsigned>(u0 >> 32),
+                        static_cast<unsigned>(u1 & 0xFFFFFFFFu), static_cast<unsigned>(u1 >> 32),
+                        static_cast<unsigned>(pdiag & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 8) & 0xFFu),
+                        static_cast<unsigned>(p_ag),
+                        static_cast<unsigned>(p_dt),
+                        static_cast<unsigned>((pdiag >> 32) & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 40) & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 48) & 0xFFu),
+                        static_cast<unsigned>((ddiag >> 48) & 0xFFu));
+                } else if (!cutscene_suppressed_ && (fb.detail > 0u || p_ag > 0u || p_dt > 0u || d_focus != 0u) &&
+                    (last_combat_probe_diag_log_ms_ == 0 ||
+                     (now_ms >= last_combat_probe_diag_log_ms_ &&
+                      (now_ms - last_combat_probe_diag_log_ms_) >= (fb.detail > 0u ? 2000u : 15000u)))) {
+                    last_combat_probe_diag_log_ms_ = now_ms;
+                    const uint64_t ag_gate = g_observed_spouse_aggro_gate_diag.load(std::memory_order_relaxed);
+                    const uint32_t lw_diag = g_observed_live_witch_diag.load(std::memory_order_relaxed);
+                    const uint64_t lw_ai = g_observed_live_witch_ai_diag.load(std::memory_order_relaxed);
+                    const uint32_t lw_buf = g_observed_spouse_buff_diag.load(std::memory_order_relaxed);
+                    const uint64_t lw_sv = g_observed_live_witch_sv_diag.load(std::memory_order_relaxed);
+                    const uint64_t lw_eq = g_observed_live_witch_equip_diag.load(std::memory_order_relaxed);
+                    const uint64_t lw_svv = g_observed_live_witch_sv_vals_diag.load(std::memory_order_relaxed);
+                    const uint32_t cur_st_hash = static_cast<uint32_t>(lw_svv & 0xFFFFFFFFu);
+                    const uint8_t cur_st_type = static_cast<uint8_t>((lw_eq >> 16) & 0xFFu);
+                    const int16_t sv_widx = static_cast<int16_t>((lw_svv >> 32) & 0xFFFFu);
+                    const int16_t sv_bmode = static_cast<int16_t>((lw_svv >> 48) & 0xFFFFu);
+                    SpouseFearDiagSnap fd{};
+                    if (read_spouse_fear_diag(fd)) {
+                        char ac_buf[192]{};
+                        size_t ac_pos = 0;
+                        const uint32_t ac_n = std::min<uint32_t>(
+                            g_ac_seen_event_count.load(std::memory_order_acquire),
+                            static_cast<uint32_t>(kMaxAcSeenEvents));
+                        for (uint32_t k = 0; k < ac_n && ac_pos + 24u < sizeof(ac_buf); ++k) {
+                            const uint64_t pr = g_ac_seen_events[k].load(std::memory_order_relaxed);
+                            const int n = std::snprintf(ac_buf + ac_pos, sizeof(ac_buf) - ac_pos, "%s0x%X:0x%X",
+                                k ? "," : "", static_cast<unsigned>(pr & 0xFFFFFFFFu), static_cast<unsigned>(pr >> 32));
+                            if (n > 0) ac_pos += static_cast<size_t>(n);
+                        }
+                        char bbuf[384]{};
+                        size_t bpos = 0;
+                        for (uint8_t k = 0; k < fd.buff_list_cnt && bpos + 20u < sizeof(bbuf); ++k) {
+                            const int n = std::snprintf(bbuf + bpos, sizeof(bbuf) - bpos, "%s0x%02X(%u)",
+                                k ? "," : "", static_cast<unsigned>(fd.buff_types[k]), static_cast<unsigned>(fd.buff_sidx[k]));
+                            if (n > 0) bpos += static_cast<size_t>(n);
+                        }
+                        nax::Logger::instance().info(
+                            "SpouseFearDiag (actor=0x%X enemies=%u): c=(%u,%u,%u) bo=%u/%u st269=%u ai48=[s0=0x%08X sub0=0x%08X s1=0x%08X sub1=0x%08X st14c=0x%X] act=[0x%X,0x%X,0x%X,0x%X f0=%u name='%s'] buffs=%u[%s] acCalls=%u acSeen=[%s].",
+                            fb.actor_key, fb.detail,
+                            static_cast<unsigned>(fd.c110), static_cast<unsigned>(fd.c112), static_cast<unsigned>(fd.c114),
+                            static_cast<unsigned>(fd.sp_bo40), static_cast<unsigned>(fd.sp_bo41), static_cast<unsigned>(fd.st_269),
+                            fd.ai_s0_hash, fd.ai_sub0_hash, fd.ai_s1_hash, fd.ai_sub1_hash, fd.ai_state_14c,
+                            fd.act_dw0, fd.act_dw4, fd.act_dw8, fd.act_dwc, static_cast<unsigned>(fd.act_f0), fd.act_name,
+                            static_cast<unsigned>(fd.buff_cnt), bbuf,
+                            g_ac_total_calls.load(std::memory_order_relaxed), ac_buf);
+                    }
+                    const uint32_t lw_act_h = g_observed_live_witch_act_hash.load(std::memory_order_relaxed);
+                    const uint32_t lw_uact_h = g_observed_live_witch_upper_act_hash.load(std::memory_order_relaxed);
+                    nax::Logger::instance().info(
+                        "SpouseCombat probe (actor=0x%X): enemies=%u cand=%u prox=%u v58=%u liveWitch=[fac36c=%u st269=%u spBo=%u/%u klBo=%u/%u buffs=(2A=%u 46=%u 47=%u tot=%u apply=%u err=0x%X) svCnt=%u aiSt=0x%08X curSt=0x%08X/t%u actH=0x%08X/0x%08X eq=(a8=%u b0=%u b8=%u c50=%u wOut=%u) sv=(wIdx=%d bMode=%d)] aggroGate=[able5=%u s20_1a=%u s58_34=0x%02X spBefore=%u spAfter=%u inj=%u] probe=[f=%u al=%u ag=%u dt=%u ty=%u dr=0x%02X d293=%u spAct=%u].",
+                        fb.actor_key, fb.detail, static_cast<unsigned>(fb.reserved),
+                        static_cast<unsigned>((vcnts >> 32) & 0xFFFFu),
+                        static_cast<unsigned>((vcnts >> 16) & 0xFFFFu),
+                        static_cast<unsigned>(lw_diag & 0xFFFFu),
+                        static_cast<unsigned>((lw_sv >> 16) & 0xFFu),
+                        static_cast<unsigned>(lw_ai & 0xFFu),
+                        static_cast<unsigned>((lw_ai >> 8) & 0xFFu),
+                        static_cast<unsigned>((lw_ai >> 16) & 0xFFu),
+                        static_cast<unsigned>((lw_ai >> 24) & 0xFFu),
+                        static_cast<unsigned>(lw_buf & 0xFFu),
+                        static_cast<unsigned>((lw_buf >> 8) & 0xFFu),
+                        static_cast<unsigned>((lw_buf >> 16) & 0xFFu),
+                        static_cast<unsigned>((lw_buf >> 24) & 0xFFu),
+                        static_cast<unsigned>((lw_sv >> 24) & 0xFFu),
+                        static_cast<unsigned>((lw_sv >> 32) & 0xFFFFFFFFu),
+                        static_cast<unsigned>(lw_sv & 0xFFFFu),
+                        static_cast<unsigned>((lw_ai >> 32) & 0xFFFFFFFFu),
+                        cur_st_hash,
+                        static_cast<unsigned>(cur_st_type),
+                        lw_act_h,
+                        lw_uact_h,
+                        static_cast<unsigned>(lw_eq & 0xFFu),
+                        static_cast<unsigned>((lw_eq >> 32) & 0xFFFFu),
+                        static_cast<unsigned>((lw_eq >> 48) & 0xFFFFu),
+                        static_cast<unsigned>((lw_eq >> 24) & 0xFFu),
+                        static_cast<unsigned>((lw_eq >> 8) & 0xFFu),
+                        static_cast<int>(sv_widx),
+                        static_cast<int>(sv_bmode),
+                        static_cast<unsigned>(ag_gate & 0xFFu),
+                        static_cast<unsigned>((ag_gate >> 8) & 0xFFu),
+                        static_cast<unsigned>((ag_gate >> 16) & 0xFFu),
+                        static_cast<unsigned>((ag_gate >> 24) & 0xFFu),
+                        static_cast<unsigned>((ag_gate >> 32) & 0xFFu),
+                        static_cast<unsigned>((ag_gate >> 40) & 0xFFu),
+                        static_cast<unsigned>(pdiag & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 8) & 0xFFu),
+                        static_cast<unsigned>(p_ag),
+                        static_cast<unsigned>(p_dt),
+                        static_cast<unsigned>((pdiag >> 32) & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 40) & 0xFFu),
+                        static_cast<unsigned>((pdiag >> 48) & 0xFFu),
+                        static_cast<unsigned>((ddiag >> 48) & 0xFFu));
+                }
+                if ((fb.extra_flags & 2u) != 0u &&
+                    (last_panic_clear_log_ms_ == 0 || (now_ms >= last_panic_clear_log_ms_ && (now_ms - last_panic_clear_log_ms_) >= 10000u))) {
+                    last_panic_clear_log_ms_ = now_ms;
+                    nax::Logger::instance().info(
+                        "SpouseCombat: cleared civilian panic aggro on unarmed spouse actor=0x%X (enemies=%u, cand=%u) so she stays calm instead of fleeing.",
+                        fb.actor_key, fb.detail, static_cast<unsigned>(fb.reserved));
+                }
             } else if (fb.status == 2 || fb.status == 3) {
                 g_observed_enemy_count.store(0u, std::memory_order_relaxed);
                 g_observed_enemy_count_ms.store(now_ms, std::memory_order_relaxed);
+                g_observed_combat_candidates.store(0u, std::memory_order_relaxed);
+                g_observed_spouse_detect_diag.store(0ull, std::memory_order_relaxed);
+                g_observed_combat_probe_diag.store(0ull, std::memory_order_relaxed);
+                g_observed_stage_diag_player.store(0ull, std::memory_order_relaxed);
+                g_observed_stage_diag_spouse.store(0ull, std::memory_order_relaxed);
             } else if (fb.status == 4) {
                 nax::Logger::instance().warn("SpouseCombat: sync failed on server shard (passive=%u).",
                     static_cast<unsigned>(fb.primary_key));
@@ -7740,21 +20987,160 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
         }
         if (fb.kind == static_cast<uint8_t>(FeedbackKind::WitchMagic)) {
             const int s = static_cast<int>(fb.new_count);
+            const auto sp_kind = static_cast<WitchSpellKind>(fb.extra_flags);
             const char* sname = (s >= 1 && s <= 4) ? witch_school_name(static_cast<WitchSchool>(s)) : "Witch";
-            const char* sp_name = (s >= 1 && s <= 4 && !witch_spells_[s].offense_skill_name.empty())
-                ? witch_spells_[s].offense_skill_name.c_str()
-                : "ElementalSpell";
+            const char* kname = witch_spell_kind_name(sp_kind);
+            const char* sp_name = "ElementalSpell";
+            if (s >= 1 && s <= 4) {
+                const auto& ws = witch_spells_[s];
+                switch (sp_kind) {
+                    case WitchSpellKind::SingleTarget:
+                        if (!ws.single_skill_name.empty()) sp_name = ws.single_skill_name.c_str();
+                        break;
+                    case WitchSpellKind::AoE:
+                        if (!ws.aoe_skill_name.empty()) sp_name = ws.aoe_skill_name.c_str();
+                        break;
+                    case WitchSpellKind::Heal:
+                        if (!ws.heal_skill_name.empty()) sp_name = ws.heal_skill_name.c_str();
+                        break;
+                    case WitchSpellKind::Buff:
+                        if (!ws.buff_skill_name.empty()) sp_name = ws.buff_skill_name.c_str();
+                        break;
+                    case WitchSpellKind::None:
+                    default:
+                        if (!ws.single_skill_name.empty()) sp_name = ws.single_skill_name.c_str();
+                        break;
+                }
+            }
             if (fb.status == 1) {
-                nax::Logger::instance().info(
-                    "WitchMagic [%s]: cast '%s' (idx=%u) on enemy actor=0x%X.",
-                    sname, sp_name, static_cast<unsigned>(fb.primary_key), fb.actor_key);
+                if (sp_kind == WitchSpellKind::Buff) {
+                    // Let opening combat Buff fire without locking out offensive magic for the full cooldown (2s spacing only).
+                    last_witch_buff_ms_ = now_ms;
+                    last_witch_magic_attempt_ms_ = now_ms;
+                } else {
+                    last_witch_magic_ms_ = now_ms;
+                    if (sp_kind == WitchSpellKind::Heal) {
+                        last_witch_heal_ms_ = now_ms;
+                    }
+                }
+                if (sp_kind == WitchSpellKind::SingleTarget || sp_kind == WitchSpellKind::AoE) {
+                    const uint64_t cd = g_observed_witch_cast_diag.load(std::memory_order_relaxed);
+                    const uint16_t hp_b = static_cast<uint16_t>(cd & 0xFFFFu);
+                    const uint16_t hp_a = static_cast<uint16_t>((cd >> 16) & 0xFFFFu);
+                    const uint8_t buf_b = static_cast<uint8_t>((cd >> 32) & 0xFFu);
+                    const uint8_t buf_a = static_cast<uint8_t>((cd >> 40) & 0xFFu);
+                    const uint8_t meth = static_cast<uint8_t>((cd >> 48) & 0xFFu);
+                    const char* mstr = (meth == 1u) ? "applySelf" : ((meth == 2u) ? "b30Spouse" : ((meth == 3u) ? "b30Player" : "none"));
+                    const uint32_t prev_cast_frames = g_witch_cast_pose_applied_frames.exchange(0u, std::memory_order_relaxed);
+                    const uint32_t prev_stance_frames = g_witch_stance_pose_applied_frames.exchange(0u, std::memory_order_relaxed);
+                    nax::Logger::instance().info(
+                        "WitchMagic [%s] [%s]: cast '%s' (idx=%u) on actor=0x%X (targetsHit=%u via=%s hp=%.1f%%->%.1f%% bufs=%u->%u vfx=%u castPoseFrames=%u stanceFrames=%u).",
+                        sname, kname, sp_name, static_cast<unsigned>(fb.primary_key), fb.actor_key, fb.detail,
+                        mstr,
+                        (hp_b <= 1000u) ? (static_cast<double>(hp_b) / 10.0) : -1.0,
+                        (hp_a <= 1000u) ? (static_cast<double>(hp_a) / 10.0) : -1.0,
+                        static_cast<unsigned>(buf_b),
+                        static_cast<unsigned>(buf_a),
+                        g_last_witch_vfx_applied_flag.load(std::memory_order_relaxed),
+                        prev_cast_frames,
+                        prev_stance_frames);
+                } else {
+                    nax::Logger::instance().info(
+                        "WitchMagic [%s] [%s]: cast '%s' (idx=%u) on actor=0x%X (targetsHit=%u).",
+                        sname, kname, sp_name, static_cast<unsigned>(fb.primary_key), fb.actor_key, fb.detail);
+                }
+                // Trigger visible procedural Witch spellcasting animation on Elowen's PoseModifier hook
+                // only in legacy fallback mode (when no cast pose is currently running!).
+                WitchCastPoseSnapshot existing_cp{};
+                const bool pose_in_flight = active_witch_spell_.active ||
+                    (read_witch_cast_pose_snapshot(existing_cp) && existing_cp.active &&
+                     now_ms >= existing_cp.start_ms &&
+                     (now_ms - existing_cp.start_ms) < static_cast<uint64_t>(existing_cp.duration_ms));
+                if (!pose_in_flight &&
+                    cfg.enabled && cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
+                    cfg.spouse_combat_mode == SpouseCombatMode::Fight && !cutscene_suppressed_) {
+                    WitchCastPoseSnapshot cast_pose{};
+                    cast_pose.active = true;
+                    cast_pose.kind = sp_kind;
+                    cast_pose.start_ms = now_ms;
+                    if (sp_kind == WitchSpellKind::Heal || sp_kind == WitchSpellKind::Buff) {
+                        cast_pose.style = WitchCastStyle::RadiantBlessing;
+                        cast_pose.duration_ms = 1950u;
+                    } else {
+                        static constexpr WitchCastStyle kOffenseStyles[5] = {
+                            WitchCastStyle::ArcaneLance,
+                            WitchCastStyle::TempestNova,
+                            WitchCastStyle::SkyCall,
+                            WitchCastStyle::DualBarrage,
+                            WitchCastStyle::VoidVortex,
+                        };
+                        cast_pose.style = kOffenseStyles[witch_cast_style_seq_++ % 5u];
+                        switch (cast_pose.style) {
+                            case WitchCastStyle::ArcaneLance: cast_pose.duration_ms = 1850u; break;
+                            case WitchCastStyle::TempestNova: cast_pose.duration_ms = 2150u; break;
+                            case WitchCastStyle::SkyCall:     cast_pose.duration_ms = 2200u; break;
+                            case WitchCastStyle::DualBarrage: cast_pose.duration_ms = 2100u; break;
+                            case WitchCastStyle::VoidVortex:  cast_pose.duration_ms = 2150u; break;
+                            default:                          cast_pose.duration_ms = 1950u; break;
+                        }
+                    }
+                    RawPlayerState ps_cast{};
+                    if (seh_read_player_state(syms_, ps_cast) && ps_cast.ready && ps_cast.actor_mgr) {
+                        uint32_t cast_sp_key = wardrobe_last_spouse_actor_key_;
+                        if (cast_sp_key == 0u && ps_cast.self_comps) {
+                            const auto* cast_misc = seh_read_misc_comp_ptr(ps_cast.self_comps);
+                            bool cm = false;
+                            uint32_t cn = 0u;
+                            uint32_t ck = 0u;
+                            if (cast_misc && seh_query_active_spouse_locked(
+                                    syms_, reinterpret_cast<const uint8_t*>(ps_cast.self_player),
+                                    cast_misc, ps_cast.self_char_idx, cm, cn, ck) && cm && ck != 0u) {
+                                cast_sp_key = ck;
+                            }
+                        }
+                        uint8_t* const* c_actors = nullptr;
+                        uint32_t c_cnt = 0;
+                        if (seh_get_actor_container(ps_cast.actor_mgr, c_actors, c_cnt)) {
+                            const uint8_t* sp_cli = (cast_sp_key != 0u)
+                                ? seh_find_client_actor_by_key(c_actors, c_cnt, cast_sp_key)
+                                : nullptr;
+                            const uint8_t* tgt_cli = (fb.actor_key == ps_cast.self_actor_key)
+                                ? ps_cast.self_player
+                                : seh_find_client_actor_by_key(c_actors, c_cnt, fb.actor_key);
+                            EngineWorldPosition sp_pos{}, tgt_pos{};
+                            if (sp_cli && tgt_cli &&
+                                seh_read_actor_world_pos_locked(syms_, sp_cli, sp_pos) &&
+                                seh_read_actor_world_pos_locked(syms_, tgt_cli, tgt_pos)) {
+                                const int32_t dsx = static_cast<int32_t>(tgt_pos.sector_x) - static_cast<int32_t>(sp_pos.sector_x);
+                                const int32_t dsz = static_cast<int32_t>(tgt_pos.sector_z) - static_cast<int32_t>(sp_pos.sector_z);
+                                if (dsx >= -1 && dsx <= 1 && dsz >= -1 && dsz <= 1) {
+                                    const Vec3 dv{
+                                        (tgt_pos.x - sp_pos.x) + static_cast<float>(dsx) * 1000.0f,
+                                        tgt_pos.y - sp_pos.y,
+                                        (tgt_pos.z - sp_pos.z) + static_cast<float>(dsz) * 1000.0f,
+                                    };
+                                    const float dlen = vec_len(dv);
+                                    if (dlen > 0.25f && dlen < 80.0f) {
+                                        cast_pose.target_dir = vec_scale(dv, 1.0f / dlen);
+                                        cast_pose.has_target_dir = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    write_witch_cast_pose_snapshot(cast_pose);
+                }
                 if (cfg.enable_companion_mind) {
                     record_mind_event_for_active_spouse(MindEvent::WitchMagicCast, now_ms);
                 }
             } else if (fb.status == 4) {
+                last_witch_magic_ms_ = now_ms;
+                const uint64_t cd = g_observed_witch_cast_diag.load(std::memory_order_relaxed);
+                const uint8_t meth = static_cast<uint8_t>((cd >> 48) & 0xFFu);
+                const char* mstr = (meth == 1u) ? "applySelf" : ((meth == 2u) ? "b30Spouse" : ((meth == 3u) ? "b30Player" : "none"));
                 nax::Logger::instance().warn(
-                    "WitchMagic [%s]: spell '%s' failed on enemy actor=0x%X (err=0x%X).",
-                    sname, sp_name, fb.actor_key, fb.detail);
+                    "WitchMagic [%s] [%s]: spell '%s' failed on actor=0x%X (err=0x%X via=%s).",
+                    sname, kname, sp_name, fb.actor_key, fb.detail, mstr);
             }
             continue;
         }
@@ -9154,8 +22540,14 @@ void extract_icon_stem_lower(const char* raw_path, char* out_buf, size_t out_cap
         ++len;
     }
     out_buf[len] = '\0';
-    if (len >= 4 && std::memcmp(out_buf + len - 4, ".dds", 4) == 0) {
-        out_buf[len - 4] = '\0';
+    // Strip any file extension (.dds, .png, .tga, etc.) so icon_key matches 0012/0.pamt stems.
+    for (size_t i = len; i > 0; --i) {
+        if (out_buf[i - 1] == '.') {
+            if (len - (i - 1) <= 5u) {
+                out_buf[i - 1] = '\0';
+            }
+            break;
+        }
     }
 }
 
@@ -9190,6 +22582,140 @@ void copy_local_string_safe(const char* raw_ptr, char* out_buf, size_t out_cap) 
     out_buf[len] = '\0';
     while (len > 0 && (out_buf[len - 1] == ' ' || out_buf[len - 1] == '\t')) {
         out_buf[--len] = '\0';
+    }
+}
+
+struct ItemPartDiagStats {
+    uint32_t total = 0;
+    uint32_t entry_fail = 0;
+    uint32_t part_vec_null = 0;
+    uint32_t id_cnt_bad = 0;
+    uint32_t pobj_null = 0;
+    uint32_t pdata_null = 0;
+    uint32_t pdata_type_mismatch = 0;
+    uint32_t pa_empty = 0;
+    uint32_t ok_parts = 0;
+    uint8_t seen_types[8]{};
+    uint32_t seen_type_cnts[8]{};
+    uint32_t seen_type_n = 0;
+};
+
+struct ItemRawInspect {
+    bool found = false;
+    uint32_t idx = 0;
+    uint32_t key = 0;
+    uint64_t part_vec = 0;
+    uint32_t id_cnt = 0;
+    uint32_t id0 = 0xFFFFFFFFu;
+    uint64_t pobj = 0;
+    uint64_t pdata = 0;
+    uint8_t pdata_type = 0xFFu;
+    uint32_t dwords[16]{}; // pdata +0x10..+0x4C if pdata!=0 else item_obj +0xF0..+0x12C
+    bool dwords_from_pdata = false;
+};
+
+void seh_probe_item_part_diag_one(
+    const ResolvedSpouseSymbols& syms,
+    const InfoMgrView& item_view,
+    const InfoMgrView& part_view,
+    uint32_t item_idx,
+    ItemPartDiagStats& st,
+    ItemRawInspect* opt_inspect) noexcept {
+    ++st.total;
+    __try {
+        uint32_t item_key = 0;
+        const uint8_t* item_nm = nullptr;
+        uint8_t* item_obj = nullptr;
+        if (!seh_read_info_entry(item_view, item_idx, item_key, item_nm, item_obj) || !item_obj) {
+            ++st.entry_fail;
+            return;
+        }
+        const auto* part_vec = *reinterpret_cast<const uint8_t* const*>(item_obj + 0x108u);
+        if (opt_inspect && !opt_inspect->found) {
+            opt_inspect->found = true;
+            opt_inspect->idx = item_idx;
+            opt_inspect->key = item_key;
+            opt_inspect->part_vec = reinterpret_cast<uint64_t>(part_vec);
+            opt_inspect->dwords_from_pdata = false;
+            for (uint32_t k = 0; k < 16u; ++k) {
+                opt_inspect->dwords[k] = *reinterpret_cast<const uint32_t*>(item_obj + 0xF0u + static_cast<size_t>(k) * 4u);
+            }
+        }
+        if (!part_vec || reinterpret_cast<uintptr_t>(part_vec) < 0x10000u) {
+            ++st.part_vec_null;
+            return;
+        }
+        const auto* ids = *reinterpret_cast<const uint32_t* const*>(part_vec + 0x00u);
+        const uint32_t id_cnt = *reinterpret_cast<const uint32_t*>(part_vec + 0x08u);
+        if (opt_inspect) opt_inspect->id_cnt = id_cnt;
+        if (!ids || reinterpret_cast<uintptr_t>(ids) < 0x10000u || id_cnt == 0u || id_cnt > 128u) {
+            ++st.id_cnt_bad;
+            return;
+        }
+        const uint32_t pidx = ids[0];
+        if (opt_inspect) opt_inspect->id0 = pidx;
+        uint8_t* pobj = nullptr;
+        if (pidx < part_view.count) {
+            uint32_t pkey = 0;
+            const uint8_t* pnm = nullptr;
+            seh_read_info_entry(part_view, pidx, pkey, pnm, pobj);
+        }
+        if (!pobj && syms.g_item_part_mgr && syms.fn_get_item_part_info && *syms.g_item_part_mgr) {
+            using FnGetStaticInfoByIdx = uint8_t*(__fastcall*)(void*, uint32_t);
+            pobj = reinterpret_cast<FnGetStaticInfoByIdx>(syms.fn_get_item_part_info)(*syms.g_item_part_mgr, pidx);
+        }
+        if (opt_inspect) opt_inspect->pobj = reinterpret_cast<uint64_t>(pobj);
+        if (!pobj || reinterpret_cast<uintptr_t>(pobj) < 0x10000u) {
+            ++st.pobj_null;
+            return;
+        }
+        const auto* pdata = *reinterpret_cast<const uint8_t* const*>(pobj + 0x10u);
+        if (opt_inspect) opt_inspect->pdata = reinterpret_cast<uint64_t>(pdata);
+        if (!pdata || reinterpret_cast<uintptr_t>(pdata) < 0x10000u) {
+            ++st.pdata_null;
+            return;
+        }
+        const uint8_t ptype = pdata[0x18u];
+        if (opt_inspect) {
+            opt_inspect->pdata_type = ptype;
+            opt_inspect->dwords_from_pdata = true;
+            for (uint32_t k = 0; k < 16u; ++k) {
+                opt_inspect->dwords[k] = *reinterpret_cast<const uint32_t*>(pdata + 0x10u + static_cast<size_t>(k) * 4u);
+            }
+        }
+        bool recorded_type = false;
+        for (uint32_t t = 0; t < st.seen_type_n; ++t) {
+            if (st.seen_types[t] == ptype) {
+                ++st.seen_type_cnts[t];
+                recorded_type = true;
+                break;
+            }
+        }
+        if (!recorded_type && st.seen_type_n < 8u) {
+            st.seen_types[st.seen_type_n] = ptype;
+            st.seen_type_cnts[st.seen_type_n] = 1u;
+            ++st.seen_type_n;
+        }
+        if (ptype != 0x0Fu) {
+            ++st.pdata_type_mismatch;
+            return;
+        }
+        char tmp[128]{};
+        size_t slen = 0;
+        bool got_any = false;
+        const auto* p30 = *reinterpret_cast<const uint8_t* const*>(pdata + 0x30u);
+        if (p30 && reinterpret_cast<uintptr_t>(p30) >= 0x10000u) {
+            const auto* n30 = *reinterpret_cast<const uint8_t* const*>(p30);
+            if (n30 && seh_read_pa_payload_cstr(n30, tmp, sizeof(tmp), slen) && slen >= 4u) got_any = true;
+        }
+        for (size_t off : {size_t{0x38}, size_t{0x40}}) {
+            const auto* nn = *reinterpret_cast<const uint8_t* const*>(pdata + off);
+            if (nn && seh_read_pa_payload_cstr(nn, tmp, sizeof(tmp), slen) && slen >= 4u) got_any = true;
+        }
+        if (got_any) ++st.ok_parts;
+        else ++st.pa_empty;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ++st.entry_fail;
     }
 }
 
@@ -9229,13 +22755,20 @@ bool seh_read_item_info_part_meta(
         };
 
         char tmp_part[128] = {};
+        using FnGetStaticInfoByIdx = uint8_t*(__fastcall*)(void* mgr, uint32_t idx);
+        void* part_mgr_obj = (syms.g_item_part_mgr && syms.fn_get_item_part_info) ? *syms.g_item_part_mgr : nullptr;
         for (uint32_t j = 0; j < id_cnt && out.part_count < 32u; ++j) {
             const uint32_t pidx = ids[j];
             if (pidx >= part_view.count) continue;
             uint32_t pkey = 0;
             const uint8_t* pnm = nullptr;
             uint8_t* pobj = nullptr;
-            if (!seh_read_info_entry(part_view, pidx, pkey, pnm, pobj) || !pobj) continue;
+            if (!seh_read_info_entry(part_view, pidx, pkey, pnm, pobj) || !pobj) {
+                if (part_mgr_obj) {
+                    pobj = reinterpret_cast<FnGetStaticInfoByIdx>(syms.fn_get_item_part_info)(part_mgr_obj, pidx);
+                }
+            }
+            if (!pobj || reinterpret_cast<uintptr_t>(pobj) < 0x10000u) continue;
             // Verified at 0x00743BC4 & 0x028D0B5C: pdata = *(pobj + 0x10), pdata[0x18] == 0x0F marks PartPrefab data.
             const auto* pdata = *reinterpret_cast<const uint8_t* const*>(pobj + 0x10);
             if (!pdata || reinterpret_cast<uintptr_t>(pdata) < 0x10000u || pdata[0x18] != 0x0Fu) continue;
@@ -9264,19 +22797,35 @@ bool seh_read_item_info_part_meta(
             return false;
         }
 
-        // ItemInfo + 0xF6 -> uint16_t icon_idx into g_icon_info_mgr (verified at 0x00EBBB73 & 0x00EC11D4).
-        const uint16_t icon_idx = *reinterpret_cast<const uint16_t*>(item_obj + 0xF6);
-        if (icon_idx != kInvalidIndex16 && icon_idx < icon_view.count) {
-            uint32_t ikey = 0;
-            const uint8_t* inm = nullptr;
-            uint8_t* iobj = nullptr;
-            if (seh_read_info_entry(icon_view, icon_idx, ikey, inm, iobj) && iobj) {
-                const auto* icon_pa = *reinterpret_cast<const uint8_t* const*>(iobj + 0x10);
+        // ItemInfo + 0xF6 -> uint16_t icon_idx into g_icon_info_mgr (entry stride 0x30, iobj at +0x20; verified at 0x00ED4B89 & 0x003F17F3).
+        // Read directly from icon_view.arr first because fn_get_icon_info rejects non-game threads via TLS check.
+        const uint16_t icon_idx = *reinterpret_cast<const uint16_t*>(item_obj + 0xF6); // verified at 0x00ED4B89
+        if (icon_idx != kInvalidIndex16 && icon_view.arr && icon_idx < icon_view.count) {
+            constexpr size_t kIconEntryStride = 0x30u; // verified at 0x003F17F3..0x003F1802 (idx * 3 * 16)
+            uint8_t* iobj = *reinterpret_cast<uint8_t* const*>(
+                icon_view.arr + static_cast<size_t>(icon_idx) * kIconEntryStride + 0x20u);
+            if (!iobj && syms.g_icon_info_mgr && syms.fn_get_icon_info) {
+                void* icon_mgr_obj = *syms.g_icon_info_mgr;
+                if (icon_mgr_obj) {
+                    iobj = reinterpret_cast<FnGetStaticInfoByIdx>(syms.fn_get_icon_info)(icon_mgr_obj, static_cast<uint32_t>(icon_idx));
+                }
+            }
+            if (iobj && reinterpret_cast<uintptr_t>(iobj) >= 0x10000u) {
+                // Verified at 0x00ED4B89 & 0x00EC19A8: *(iobj + 0x10) is PaStringNode*; *(node + 0x00) is const char*.
+                const auto* icon_node = *reinterpret_cast<const uint8_t* const*>(iobj + 0x10);
                 char icon_path[256] = {};
                 size_t ilen = 0;
-                if (icon_pa && reinterpret_cast<uintptr_t>(icon_pa) >= 0x10000u &&
-                    seh_read_pa_payload_cstr(icon_pa, icon_path, sizeof(icon_path), ilen) && ilen >= 4u) {
-                    extract_icon_stem_lower(icon_path, out.icon_stem, sizeof(out.icon_stem));
+                if (icon_node && reinterpret_cast<uintptr_t>(icon_node) >= 0x10000u) {
+                    if (!seh_read_pa_payload_cstr(icon_node, icon_path, sizeof(icon_path), ilen) || ilen < 4u) {
+                        const char* raw_cstr = *reinterpret_cast<const char* const*>(icon_node);
+                        if (raw_cstr && reinterpret_cast<uintptr_t>(raw_cstr) >= 0x10000u) {
+                            copy_local_string_safe(raw_cstr, icon_path, sizeof(icon_path));
+                            ilen = std::strlen(icon_path);
+                        }
+                    }
+                    if (ilen >= 4u) {
+                        extract_icon_stem_lower(icon_path, out.icon_stem, sizeof(out.icon_stem));
+                    }
                 }
             }
         }
@@ -9298,6 +22847,158 @@ bool seh_read_item_info_part_meta(
         out = RawItemPartMeta{};
         return false;
     }
+}
+
+struct RawGearItemMeta {
+    uint32_t item_key = 0;
+    uint16_t icon_idx = kInvalidIndex16;
+    bool has_parts = false;
+    char internal_name[128] = {};
+    char display_name[128] = {};
+    char icon_stem[128] = {};
+};
+
+bool seh_read_gear_item_meta(
+    const ResolvedSpouseSymbols& syms,
+    const InfoMgrView& item_view,
+    const InfoMgrView& icon_view,
+    uint32_t item_idx,
+    RawGearItemMeta& out) noexcept {
+    out = RawGearItemMeta{};
+    if (!item_view.arr || item_idx >= item_view.count) {
+        return false;
+    }
+    __try {
+        uint32_t item_key = 0;
+        const uint8_t* nm_obj = nullptr;
+        uint8_t* item_obj = nullptr;
+        if (!seh_read_info_entry(item_view, item_idx, item_key, nm_obj, item_obj) || !item_obj || item_key == 0u) {
+            return false;
+        }
+        out.item_key = item_key;
+        const uint32_t part_cnt = *reinterpret_cast<const uint32_t*>(item_obj + 0x110);
+        out.has_parts = (part_cnt > 0u && part_cnt <= 32u);
+        if (nm_obj) {
+            size_t nlen = 0;
+            seh_read_pa_payload_cstr(nm_obj, out.internal_name, sizeof(out.internal_name), nlen);
+        }
+        const uint16_t icon_idx = *reinterpret_cast<const uint16_t*>(item_obj + 0xF6); // verified at 0x00ED4B89
+        out.icon_idx = icon_idx;
+        if (icon_idx != kInvalidIndex16 && icon_view.arr && icon_idx < icon_view.count) {
+            constexpr size_t kIconEntryStride = 0x30u; // verified at 0x003F17F3..0x003F1802 (idx * 3 * 16)
+            uint8_t* iobj = *reinterpret_cast<uint8_t* const*>(
+                icon_view.arr + static_cast<size_t>(icon_idx) * kIconEntryStride + 0x20u);
+            if (!iobj && syms.g_icon_info_mgr && syms.fn_get_icon_info) {
+                using FnGetStaticInfoByIdx = uint8_t*(__fastcall*)(void* mgr, uint32_t idx);
+                void* icon_mgr_obj = *syms.g_icon_info_mgr;
+                if (icon_mgr_obj) {
+                    iobj = reinterpret_cast<FnGetStaticInfoByIdx>(syms.fn_get_icon_info)(icon_mgr_obj, static_cast<uint32_t>(icon_idx));
+                }
+            }
+            if (iobj && reinterpret_cast<uintptr_t>(iobj) >= 0x10000u) {
+                // Verified at 0x00ED4B89 & 0x00EC19A8: *(iobj + 0x10) is PaStringNode*; *(node + 0x00) is const char*.
+                const auto* icon_node = *reinterpret_cast<const uint8_t* const*>(iobj + 0x10);
+                char icon_path[256] = {};
+                size_t ilen = 0;
+                if (icon_node && reinterpret_cast<uintptr_t>(icon_node) >= 0x10000u) {
+                    if (!seh_read_pa_payload_cstr(icon_node, icon_path, sizeof(icon_path), ilen) || ilen < 4u) {
+                        const char* raw_cstr = *reinterpret_cast<const char* const*>(icon_node);
+                        if (raw_cstr && reinterpret_cast<uintptr_t>(raw_cstr) >= 0x10000u) {
+                            copy_local_string_safe(raw_cstr, icon_path, sizeof(icon_path));
+                            ilen = std::strlen(icon_path);
+                        }
+                    }
+                    if (ilen >= 4u) {
+                        extract_icon_stem_lower(icon_path, out.icon_stem, sizeof(out.icon_stem));
+                    }
+                }
+            }
+        }
+        void* loc = *reinterpret_cast<void* const*>(item_obj + 0x90);
+        if (loc && reinterpret_cast<uintptr_t>(loc) >= 0x10000u) {
+            const auto* vt = *reinterpret_cast<const uintptr_t* const*>(loc);
+            if (vt && is_in_module(reinterpret_cast<uintptr_t>(vt), syms.module_base, syms.image_size)) {
+                const uintptr_t fn_va = vt[1];
+                if (is_in_range(fn_va, syms.code_base, syms.code_size)) {
+                    const char* localized = reinterpret_cast<FnLocalStringGet>(fn_va)(loc, 0);
+                    copy_local_string_safe(localized, out.display_name, sizeof(out.display_name));
+                }
+            }
+        }
+        return (out.display_name[0] != '\0');
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = RawGearItemMeta{};
+        return false;
+    }
+}
+
+bool classify_gear_item_category(
+    const std::string& internal_lower,
+    const std::string& icon_lower,
+    const std::string& display_lower,
+    bool has_parts,
+    GearCategory& out_cat) noexcept {
+    auto has_any = [](const std::string& s, std::initializer_list<const char*> kws) -> bool {
+        for (const char* kw : kws) {
+            if (s.find(kw) != std::string::npos) return true;
+        }
+        return false;
+    };
+    const std::string combined = internal_lower + " " + icon_lower;
+    if (has_any(combined, {"recipe", "blueprint", "material", "scroll", "potion", "food", "cook",
+                           "quest", "test", "debug", "dummy", "gimmick", "monster", "horse", "saddle",
+                           "barding", "stirrup", "box", "chest", "pouch", "bundle", "dye", "coin",
+                           "currency", "arrow", "bolt", "ammo", "projectile", "key_", "_key", "gem",
+                           "jewel", "crystal", "socket", "core_", "shard", "ore", "ingot", "wood", "herb",
+                           "collection_prop", "housing", "bowl", "bread", "bottle", "ornament", "furniture",
+                           "book_", "paper_", "item_skill_", "auction", "trade", "trophy", "fish", "ship",
+                           "boat", "doll", "toy", "statue", "painting", "chair", "table", "candle", "vase",
+                           "wine", "ale", "beer", "tea", "meat", "fruit", "seed", "plant", "flower", "drug",
+                           "fishing", "pickaxe", "shovel", "lute", "flute", "drum", "letter", "note",
+                           "ticket", "token", "relic", "artifact", "totem", "figurine", "junk", "trash",
+                           "prefab_cd_t0000", "felling_", "logging_", "broken_", "camp_", "_pack"})) {
+        return false;
+    }
+    if (has_any(display_lower, {"bottled", "ship", "potion", "scroll", "recipe", "blueprint", "letter",
+                                "note", "ore", "ingot", "herb", "bread", "wine", "ale", "fish", "trophy",
+                                "logging", "camp weapons", "weaponsmith's pack", "mallet"})) {
+        return false;
+    }
+    // Check Accessory, Offhand, and Armor BEFORE Weapon so items like "Warrior's Axe Earring" or "Naval Officer's Armor"
+    // never leak into Weapons.
+    if (has_any(combined, {"accessory_", "_ring", "_necklace", "_earring", "_belt", "_bracelet", "_pendant", "_brooch"}) ||
+        has_any(display_lower, {"earring", "necklace", "ring", "amulet", "bracelet", "pendant", "brooch"})) {
+        out_cat = GearCategory::Accessory;
+        return true;
+    }
+    if (has_any(combined, {"onehandshield", "towershield", "shield", "buckler", "targe", "subweapon",
+                           "sub_weapon", "offhand", "quiver", "talisman", "grimoire"})) {
+        out_cat = GearCategory::Offhand;
+        return true;
+    }
+    if (has_any(combined, {"_armor", "_armour", "_helm", "_helmet", "_hood", "_hat", "_circlet", "_crown",
+                           "_cuirass", "_plate", "_tunic", "_robe", "_cloak", "_cape", "_mantle",
+                           "_glove", "_gauntlet", "_bracer", "_boot", "_greave", "_shoe", "_pants",
+                           "_legging", "_pauldron", "_shoulder", "_outfit", "_ub_", "_lb_"}) ||
+        has_any(display_lower, {"armor", "helmet", "helm", "hood", "hat", "outfit", "cloak", "cape",
+                                "gloves", "gauntlets", "boots", "greaves", "robe", "tunic"})) {
+        if (has_parts || has_any(combined, {"_armor", "_helm", "_glove", "_boot", "_cloak", "_outfit"})) {
+            out_cat = GearCategory::Armor;
+            return true;
+        }
+        return false;
+    }
+    if (has_any(combined, {"onehandsword", "twohandsword", "greatsword", "claymore", "onehandaxe", "twohandaxe",
+                           "twohandgiantaxe", "onehandmace", "twohandmace", "onehanddagger", "onehandrapier",
+                           "twohandspear", "twohandgiantspear", "twohandstaff", "twohandhalberd", "onehandbow",
+                           "twohandbow", "crossbow", "musket", "rifle", "pistol", "scythe", "flamethrower",
+                           "icethrower", "lightningthrower", "katana", "sabre", "rapier", "glaive", "halberd",
+                           "polearm", "warhammer", "scepter", "_sword", "_axe", "_spear", "_mace", "_hammer",
+                           "_dagger", "_staff", "_bow"})) {
+        out_cat = GearCategory::Weapon;
+        return true;
+    }
+    return false;
 }
 
 std::string normalize_part_lookup_key(std::string_view raw) {
@@ -9537,7 +23238,27 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
             };
 
             RawItemPartMeta meta{};
+            ItemPartDiagStats ip_diag{};
+            ItemRawInspect insp_weapon{};
+            ItemRawInspect insp_armor{};
+            ItemRawInspect insp_first_nonnull{};
             for (uint32_t i = 0; i < item_view.count; ++i) {
+                uint32_t probe_key = 0;
+                const uint8_t* probe_nm = nullptr;
+                uint8_t* probe_obj = nullptr;
+                seh_read_info_entry(item_view, i, probe_key, probe_nm, probe_obj);
+                ItemRawInspect* target_insp = nullptr;
+                if (probe_key == 240031u && !insp_weapon.found) target_insp = &insp_weapon;
+                else if (probe_key == 1002269u && !insp_armor.found) target_insp = &insp_armor;
+                if (target_insp == nullptr && !insp_first_nonnull.found && probe_obj != nullptr) {
+                    ItemRawInspect cand{};
+                    seh_probe_item_part_diag_one(syms_, item_view, part_view, i, ip_diag, &cand);
+                    if (cand.part_vec >= 0x10000ull) {
+                        insp_first_nonnull = cand;
+                    }
+                } else {
+                    seh_probe_item_part_diag_one(syms_, item_view, part_view, i, ip_diag, target_insp);
+                }
                 if (!seh_read_item_info_part_meta(syms_, item_view, icon_view, part_view, i, meta)) {
                     continue;
                 }
@@ -9552,6 +23273,38 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
                         merge_enrich(by_family, build_part_family_key(meta.part_names[p], pslot), disp, icon);
                     }
                 }
+            }
+            {
+                std::string types_str;
+                for (uint32_t t = 0; t < ip_diag.seen_type_n; ++t) {
+                    char tb[32]{};
+                    std::snprintf(tb, sizeof(tb), "%s0x%02X:%u", t ? "," : "",
+                        static_cast<unsigned>(ip_diag.seen_types[t]), ip_diag.seen_type_cnts[t]);
+                    types_str += tb;
+                }
+                nax::Logger::instance().info(
+                    "VisualWeaponAudit ItemPartDiag (items=%u partView=%u): entryFail=%u pvNull=%u idBad=%u pobjNull=%u pdataNull=%u typeMis=%u paEmpty=%u ok=%u pdata18=[%s].",
+                    ip_diag.total, part_view.count, ip_diag.entry_fail, ip_diag.part_vec_null, ip_diag.id_cnt_bad,
+                    ip_diag.pobj_null, ip_diag.pdata_null, ip_diag.pdata_type_mismatch, ip_diag.pa_empty, ip_diag.ok_parts,
+                    types_str.c_str());
+                auto log_insp = [](const char* tag, const ItemRawInspect& r) {
+                    if (!r.found) return;
+                    char dbuf[256]{};
+                    size_t dp = 0;
+                    for (uint32_t k = 0; k < 16u && dp + 12u < sizeof(dbuf); ++k) {
+                        const int n = std::snprintf(dbuf + dp, sizeof(dbuf) - dp, "%s%08X", k ? " " : "", r.dwords[k]);
+                        if (n > 0) dp += static_cast<size_t>(n);
+                    }
+                    nax::Logger::instance().info(
+                        "VisualWeaponAudit Inspect[%s]: idx=%u key=%u pv=0x%llX idCnt=%u id0=%u pobj=0x%llX pdata=0x%llX type18=0x%02X (%s)=[%s].",
+                        tag, r.idx, r.key, static_cast<unsigned long long>(r.part_vec), r.id_cnt, r.id0,
+                        static_cast<unsigned long long>(r.pobj), static_cast<unsigned long long>(r.pdata),
+                        static_cast<unsigned>(r.pdata_type),
+                        r.dwords_from_pdata ? "pdata+10..4C" : "item+F0..12C", dbuf);
+                };
+                log_insp("Weapon240031", insp_weapon);
+                log_insp("Armor1002269", insp_armor);
+                log_insp("FirstNonNullPV", insp_first_nonnull);
             }
 
             for (auto& item : wardrobe_catalog_) {
@@ -9631,6 +23384,72 @@ bool SpouseJobsBridge::build_wardrobe_catalog_once() {
         map.entry_count,
         item_enriched_direct,
         item_enriched_variant);
+
+    // One-shot VisualWeaponAudit: survey non-clothing PartPrefabs in AppearanceTableLoader (weapons/staves/orbs/prefixes).
+    {
+        std::vector<std::string> weapon_samples;
+        struct PrefixStat { uint32_t count = 0; std::string sample; };
+        std::unordered_map<std::string, PrefixStat> prefix_stats;
+        size_t non_clothing_total = 0;
+        size_t weapon_matches = 0;
+        auto fmt_slots = [](const RawCatalogPartRef& ref) -> std::string {
+            std::string s = "[";
+            for (uint8_t k = 0; k < ref.engine_slot_id_count && k < kMaxPartEngineSlots; ++k) {
+                if (k > 0) s += ",";
+                s += std::to_string(ref.engine_slot_ids[k]);
+            }
+            s += "]";
+            return s;
+        };
+        for (const auto& kv : all_catalog_parts_by_name_) {
+            if (wardrobe_by_name_.find(kv.first) != wardrobe_by_name_.end()) {
+                continue;
+            }
+            ++non_clothing_total;
+            std::string low = kv.first;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+            size_t u1 = low.find('_');
+            size_t u2 = (u1 != std::string::npos) ? low.find('_', u1 + 1u) : std::string::npos;
+            std::string pfx = (u2 != std::string::npos) ? low.substr(0, u2) : low;
+            auto& ps = prefix_stats[pfx];
+            if (ps.count == 0u) {
+                ps.sample = kv.first + fmt_slots(kv.second);
+            }
+            ++ps.count;
+
+            if (low.find("wp_") != std::string::npos || low.find("_wp") != std::string::npos ||
+                low.find("weap") != std::string::npos || low.find("staff") != std::string::npos ||
+                low.find("wand") != std::string::npos || low.find("scythe") != std::string::npos ||
+                low.find("orb") != std::string::npos || low.find("sword") != std::string::npos ||
+                low.find("dagger") != std::string::npos || low.find("bow") != std::string::npos ||
+                low.find("shield") != std::string::npos || low.find("spear") != std::string::npos ||
+                low.find("axe") != std::string::npos || low.find("mace") != std::string::npos ||
+                low.find("hammer") != std::string::npos || low.find("scepter") != std::string::npos ||
+                low.find("book") != std::string::npos || low.find("grimoire") != std::string::npos ||
+                low.find("lantern") != std::string::npos || low.find("witch") != std::string::npos) {
+                ++weapon_matches;
+                if (weapon_samples.size() < 40u) {
+                    weapon_samples.push_back(kv.first + fmt_slots(kv.second));
+                }
+            }
+        }
+        std::vector<std::pair<uint32_t, std::string>> top_pfx;
+        top_pfx.reserve(prefix_stats.size());
+        for (const auto& kv : prefix_stats) {
+            top_pfx.emplace_back(kv.second.count, kv.first + "(" + std::to_string(kv.second.count) + "):" + kv.second.sample);
+        }
+        std::sort(top_pfx.begin(), top_pfx.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        nax::Logger::instance().info(
+            "VisualWeaponAudit PartPrefabs: nonClothing=%zu weaponMatches=%zu distinctPrefixes=%zu.",
+            non_clothing_total, weapon_matches, prefix_stats.size());
+        for (size_t i = 0; i < top_pfx.size() && i < 25u; ++i) {
+            nax::Logger::instance().info("  VisualWeaponAudit Prefix[%02zu]: %s", i, top_pfx[i].second.c_str());
+        }
+        for (size_t i = 0; i < weapon_samples.size(); ++i) {
+            nax::Logger::instance().info("  VisualWeaponAudit WeaponPart[%02zu]: %s", i, weapon_samples[i].c_str());
+        }
+    }
     return true;
 }
 
@@ -9929,11 +23748,263 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
     return ok;
 }
 
+bool SpouseJobsBridge::apply_gear_item_visual_parts(uint16_t item_idx, uint32_t item_key) {
+    if (item_idx == kInvalidIndex16 || !syms_.can_customize_spouse_wardrobe() ||
+        !syms_.g_item_info_mgr || !syms_.g_item_part_mgr) {
+        return false;
+    }
+    if (!wardrobe_catalog_built_ && !build_wardrobe_catalog_once()) {
+        return false;
+    }
+    void* part_mgr = nullptr;
+    uint16_t snapshot_char_idx = kInvalidIndex16;
+    if (witch_swap_state_.phase == WitchCombatSwapPhase::CombatActive && witch_swap_state_.combat_ally_key != 0u) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.actor_mgr && ps.self_player) {
+            const uint8_t* ally_cli = seh_find_any_client_actor_by_key(
+                ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player),
+                ps.self_actor_key, witch_swap_state_.combat_ally_key);
+            if (ally_cli) {
+                seh_resolve_actor_part_mgr(ally_cli, part_mgr);
+            }
+        }
+    } else {
+        LiveMarriedSpouseInfo spouse{};
+        if (seh_find_live_married_spouse(syms_, 60.0f * 60.0f, spouse) && spouse.spouse_actor) {
+            seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
+            snapshot_char_idx = spouse.spouse_char_idx;
+        }
+    }
+    if (!part_mgr) {
+        return false;
+    }
+    // Always snapshot the spouse's vanilla outfit once before any custom Gear PartPrefab swap (CHECKLIST #5).
+    if (snapshot_char_idx != kInvalidIndex16) {
+        snapshot_spouse_vanilla_parts_once(part_mgr, snapshot_char_idx);
+    }
+    InfoMgrView item_view{};
+    InfoMgrView part_view{};
+    InfoMgrView icon_view{};
+    if (!seh_get_info_mgr_view(syms_.g_item_info_mgr, item_view) ||
+        !seh_get_info_mgr_view(syms_.g_item_part_mgr, part_view)) {
+        return false;
+    }
+    if (syms_.g_icon_info_mgr) {
+        seh_get_info_mgr_view(syms_.g_icon_info_mgr, icon_view);
+    }
+    RawItemPartMeta meta{};
+    if (!seh_read_item_info_part_meta(syms_, item_view, icon_view, part_view, item_idx, meta) || meta.part_count == 0u) {
+        nax::Logger::instance().info(
+            "SpouseGear: itemKey=%u (idx=%u) has no PartPrefab mesh (hand-socket weapon); stored in CharacterInfo::_equipItemInfoList (+0x298) for spawn/combat.",
+            item_key, static_cast<unsigned>(item_idx));
+        return false;
+    }
+    std::vector<EngineAddPartEntry> adds;
+    std::vector<EngineRemovePartEntry> removes;
+    std::unordered_set<uint32_t> target_engine_slots;
+    for (uint32_t i = 0; i < meta.part_count; ++i) {
+        const auto ait = all_catalog_parts_by_name_.find(meta.part_names[i]);
+        if (ait == all_catalog_parts_by_name_.end() || !ait->second.pa_str) continue;
+        EngineAddPartEntry ae{};
+        ae.part_name_pa_str = ait->second.pa_str;
+        ae.flag_08 = 0x00u;
+        ae.flag_09 = 0xFFu;
+        ae.flag_0a = 0x00u;
+        ae.str_40 = reinterpret_cast<void*>(syms_.g_empty_pa_string_sentinel);
+        ae.opt_vt_68 = reinterpret_cast<void*>(syms_.g_empty_part_opt_sentinel);
+        ae.opt_id_70 = -1;
+        adds.push_back(ae);
+        for (uint8_t k = 0; k < ait->second.engine_slot_id_count && k < kMaxPartEngineSlots; ++k) {
+            if (ait->second.engine_slot_ids[k] != 0xFFFFFFFFu) {
+                target_engine_slots.insert(ait->second.engine_slot_ids[k]);
+            }
+        }
+    }
+    if (adds.empty()) {
+        return false;
+    }
+    RawAttachedPart attached[kMaxAttachedPartsRead]{};
+    size_t attached_cnt = 0;
+    seh_read_attached_parts(part_mgr, attached, kMaxAttachedPartsRead, attached_cnt);
+    for (size_t i = 0; i < attached_cnt; ++i) {
+        if (!attached[i].pa_str) continue;
+        if (attached[i].engine_slot_id != 0xFFFFFFFFu && target_engine_slots.count(attached[i].engine_slot_id) != 0) {
+            EngineRemovePartEntry re{};
+            re.part_name_pa_str = attached[i].pa_str;
+            removes.push_back(re);
+        }
+    }
+    uint32_t exc_code = 0;
+    uintptr_t exc_rva = 0;
+    bool tls_ok = false;
+    if (!removes.empty()) {
+        seh_call_change_part_prefabs(
+            syms_, part_mgr, removes.data(), static_cast<uint32_t>(removes.size()), nullptr, 0u,
+            exc_code, exc_rva, tls_ok);
+    }
+    const bool ok = seh_call_change_part_prefabs(
+        syms_, part_mgr, nullptr, 0u, adds.data(), static_cast<uint32_t>(adds.size()),
+        exc_code, exc_rva, tls_ok);
+    nax::Logger::instance().info(
+        "SpouseGear: live PartPrefab swap for itemKey=%u (idx=%u): removed=%zu added=%zu ok=%d tls=%d exc=0x%X.",
+        item_key, static_cast<unsigned>(item_idx), removes.size(), adds.size(), ok ? 1 : 0, tls_ok ? 1 : 0, exc_code);
+    return ok;
+}
+
+void SpouseJobsBridge::build_gear_catalog_once() {
+    if (gear_catalog_built_ || !syms_.g_item_info_mgr) {
+        return;
+    }
+    InfoMgrView item_view{};
+    InfoMgrView icon_view{};
+    if (!seh_get_info_mgr_view(syms_.g_item_info_mgr, item_view) || item_view.count == 0) {
+        return;
+    }
+    if (syms_.g_icon_info_mgr) {
+        seh_get_info_mgr_view(syms_.g_icon_info_mgr, icon_view);
+    }
+    for (auto& v : gear_catalog_by_cat_) v.clear();
+    const uint32_t limit = std::min<uint32_t>(item_view.count, 0xFFFEu);
+    RawGearItemMeta meta{};
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (!seh_read_gear_item_meta(syms_, item_view, icon_view, i, meta)) {
+            continue;
+        }
+        std::string in_low(meta.internal_name);
+        std::string ic_low(meta.icon_stem);
+        std::string dn_low(meta.display_name);
+        for (char& c : in_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : ic_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : dn_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        GearCategory cat = GearCategory::Weapon;
+        if (!classify_gear_item_category(in_low, ic_low, dn_low, meta.has_parts, cat)) {
+            continue;
+        }
+        GearUiItem gi{};
+        gi.item_key = meta.item_key;
+        gi.item_idx = static_cast<uint16_t>(i);
+        gi.icon_idx = meta.icon_idx;
+        gi.label = meta.display_name;
+        gi.internal_name = meta.internal_name;
+        if (ic_low.find("auction_balance_scale") == std::string::npos) {
+            gi.icon_key = meta.icon_stem;
+        }
+        gear_catalog_by_cat_[static_cast<size_t>(cat)].push_back(std::move(gi));
+    }
+    // Queue any unloaded icon_idx values so the owner game thread lazy-loads their IconInfo* objects via fn_get_icon_info.
+    uint32_t queued = 0u;
+    for (const auto& vec : gear_catalog_by_cat_) {
+        for (const auto& gi : vec) {
+            if (gi.icon_key.empty() && gi.icon_idx != kInvalidIndex16 && queued < kMaxPendingGearIcons) {
+                g_gear_icon_pending_idxs[queued++] = gi.icon_idx;
+            }
+        }
+    }
+    g_gear_icon_pending_cursor.store(0u, std::memory_order_relaxed);
+    g_gear_icons_ready_refresh.store(false, std::memory_order_relaxed);
+    g_gear_icon_pending_count.store(queued, std::memory_order_release);
+    for (auto& vec : gear_catalog_by_cat_) {
+        std::sort(vec.begin(), vec.end(), [](const GearUiItem& a, const GearUiItem& b) {
+            const bool a_has = !a.icon_key.empty();
+            const bool b_has = !b.icon_key.empty();
+            if (a_has != b_has) return a_has > b_has;
+            return a.label < b.label;
+        });
+    }
+    size_t gear_with_icon = 0;
+    const char* sample_w_lbl = "";
+    const char* sample_w_icon = "";
+    for (size_t ci = 0; ci < gear_catalog_by_cat_.size(); ++ci) {
+        for (const auto& gi : gear_catalog_by_cat_[ci]) {
+            if (!gi.icon_key.empty()) {
+                ++gear_with_icon;
+                if (ci == 0 && sample_w_icon[0] == '\0') {
+                    sample_w_lbl = gi.label.c_str();
+                    sample_w_icon = gi.icon_key.c_str();
+                }
+            }
+        }
+    }
+    gear_catalog_built_ = true;
+    nax::Logger::instance().info(
+        "SpouseGear catalog built from ItemInfoManager: weapons=%zu offhand=%zu armor=%zu accessory=%zu withIcon=%zu iconMgrCnt=%u (sampleW='%s' icon='%s').",
+        gear_catalog_by_cat_[0].size(),
+        gear_catalog_by_cat_[1].size(),
+        gear_catalog_by_cat_[2].size(),
+        gear_catalog_by_cat_[3].size(),
+        gear_with_icon,
+        icon_view.count,
+        sample_w_lbl,
+        sample_w_icon);
+}
+
+static void seh_read_loaded_icon_stem(
+    const InfoMgrView& icon_view,
+    uint16_t icon_idx,
+    char* out_stem,
+    size_t out_cap) noexcept {
+    if (!out_stem || out_cap == 0u) return;
+    out_stem[0] = '\0';
+    if (!icon_view.arr || icon_idx == kInvalidIndex16 || icon_idx >= icon_view.count) return;
+    __try {
+        constexpr size_t kIconEntryStride = 0x30u;
+        uint8_t* iobj = *reinterpret_cast<uint8_t* const*>(
+            icon_view.arr + static_cast<size_t>(icon_idx) * kIconEntryStride + 0x20u);
+        if (iobj && reinterpret_cast<uintptr_t>(iobj) >= 0x10000u) {
+            const auto* icon_node = *reinterpret_cast<const uint8_t* const*>(iobj + 0x10u);
+            char icon_path[256] = {};
+            size_t ilen = 0;
+            if (icon_node && reinterpret_cast<uintptr_t>(icon_node) >= 0x10000u) {
+                if (!seh_read_pa_payload_cstr(icon_node, icon_path, sizeof(icon_path), ilen) || ilen < 4u) {
+                    const char* raw_cstr = *reinterpret_cast<const char* const*>(icon_node);
+                    if (raw_cstr && reinterpret_cast<uintptr_t>(raw_cstr) >= 0x10000u) {
+                        copy_local_string_safe(raw_cstr, icon_path, sizeof(icon_path));
+                        ilen = std::strlen(icon_path);
+                    }
+                }
+                if (ilen >= 4u) {
+                    extract_icon_stem_lower(icon_path, out_stem, out_cap);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_stem[0] = '\0';
+    }
+}
+
 void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bool world_ready) {
     WardrobeUiSnapshot snap{};
     snap.world_ready = world_ready;
     snap.wardrobe_api_ready = syms_.can_customize_spouse_wardrobe();
+    snap.equip_gear_api_ready = true;
+    {
+        size_t loadout_cnt = 0u;
+        const CompanionLoadoutItem* litems = all_loadout_items(loadout_cnt);
+        for (size_t i = 0u; i < loadout_cnt; ++i) {
+            const auto& li = litems[i];
+            GearUiItem gi{};
+            gi.item_key = li.item_id;
+            gi.item_idx = static_cast<uint16_t>(i);
+            gi.label = li.name;
+            gi.subtitle = li.short_stats;
+            gi.icon_key = li.icon_key;
+            const size_t cat_idx = static_cast<size_t>(li.slot);
+            if (cat_idx < kGearCategoryCount) {
+                snap.gear_by_cat[cat_idx].push_back(std::move(gi));
+            }
+        }
+        for (auto& cat_vec : snap.gear_by_cat) {
+            std::sort(cat_vec.begin(), cat_vec.end(), [](const GearUiItem& a, const GearUiItem& b) {
+                return a.label < b.label;
+            });
+        }
+    }
     snap.has_live_spouse = (wardrobe_last_spouse_actor_key_ != 0 && wardrobe_last_spouse_char_idx_ != kInvalidIndex16);
+    const WitchSchool native_school_snap = snap.has_live_spouse
+        ? lookup_witch_school(wardrobe_last_spouse_char_idx_)
+        : WitchSchool::None;
+    snap.spouse_native_school = native_school_snap;
+    snap.loadout_stats = compute_companion_loadout_stats(cfg, native_school_snap);
     snap.spouse_following = spouse_following_;
     snap.spouse_has_shop = false;
     snap.spouse_is_witch = false;
@@ -10019,6 +24090,25 @@ void SpouseJobsBridge::update_wardrobe(
         } else if (cmd.kind == WardrobeUiCommand::Kind::TriggerAction) {
             out_actions.push_back(cmd.action);
             snapshot_needs_push = true;
+        } else if (cmd.kind == WardrobeUiCommand::Kind::EquipGearItem) {
+            const auto slot = static_cast<LoadoutSlot>(cmd.gear_cat);
+            if (const CompanionLoadoutItem* li = find_loadout_item_for_slot(slot, cmd.gear_item_key)) {
+                // Pure stat-driven RPG Loadout: Wardrobe strictly owns 100% of visible 2_phw outfits;
+                // never call CreateItemAndEquip or mutate PartPrefabs from Loadout selections.
+                set_config_loadout_id(cfg, slot, li->item_id);
+                out_config_changed = true;
+                snapshot_needs_push = true;
+                nax::Logger::instance().info(
+                    "CompanionLoadout: equipped '%s' (id=%u) in %s slot.",
+                    li->name, li->item_id, loadout_slot_name(slot));
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::ClearGearSlot) {
+            const auto slot = static_cast<LoadoutSlot>(cmd.gear_cat);
+            set_config_loadout_id(cfg, slot, 0u);
+            out_config_changed = true;
+            snapshot_needs_push = true;
+            nax::Logger::instance().info(
+                "CompanionLoadout: cleared %s slot.", loadout_slot_name(slot));
         } else {
             wardrobe_cmds.push_back(cmd);
         }
@@ -10355,6 +24445,7 @@ bool has_any_active_pose_hook() noexcept {
 
 struct KissRuntimeStateSnapshot {
     KissSequenceMode mode = KissSequenceMode::None;
+    KissVariant variant = KissVariant::ClassicEmbrace;
     uint32_t spouse_actor_key = 0;
     uint64_t start_ms = 0;
     uint64_t cancel_ms = 0;
@@ -10965,6 +25056,206 @@ void seh_publish_and_apply_kiss_pose(
 
         if (kiss_state.mode == KissSequenceMode::None || w.finished ||
             (w.body_w <= 1e-4f && w.kiss_w <= 1e-4f && w.eye_w <= 1e-4f)) {
+            // Full-body procedural Witch battle-mage stance + 5-style spellcasting choreography
+            // Smooth 60-144fps procedural IPoseModifier Witch combat stance & 4-style two-handed spellcasting
+            // (zero AnimationResourceManager calls so Quit to Desktop exits cleanly in seconds).
+            if (!is_player) {
+                seh_pump_gear_icon_loads_on_owner_thread();
+                WitchCastPoseSnapshot cp{};
+                WitchCombatStanceSnapshot st{};
+                const bool has_cp = read_witch_cast_pose_snapshot(cp);
+                const bool has_st = read_witch_combat_stance_snapshot(st);
+                const uint64_t now_cp_ms = GetTickCount64();
+                const bool cast_live = has_cp && cp.active && now_cp_ms >= cp.start_ms && (now_cp_ms - cp.start_ms) < cp.duration_ms;
+                const WitchCombatAnimWeights anim = evaluate_witch_combat_anim(
+                    has_st && st.active,
+                    has_st ? st.enter_ms : 0u,
+                    has_st ? st.exit_ms : 0u,
+                    cast_live,
+                    cast_live ? cp.start_ms : 0u,
+                    cast_live ? cp.duration_ms : 0u,
+                    now_cp_ms,
+                    cast_live ? cp.style : WitchCastStyle::TempestNova,
+                    cast_live ? cp.release_ms : 0u);
+                if (anim.stance_env > 1e-4f || anim.cast_env > 1e-4f) {
+                    if (cast_live) {
+                        g_witch_cast_pose_applied_frames.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        g_witch_stance_pose_applied_frames.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    const int32_t idx_lhd = bc.find_bone(bone_hash::kLHand);
+                    const int32_t idx_rhd = bc.find_bone(bone_hash::kRHand);
+                    // Full-body 60-144 FPS IPoseModifier Witch combat & 6-style spellcasting choreography
+                    // (runs at the very end of the animation pipeline so ActionChart/AnimGraph can never suppress it).
+                    {
+                        const Vec3 world_up{0.0f, 1.0f, 0.0f};
+                        Vec3 aim_fwd = tel.head_fwd_world;
+                        if (cast_live && cp.has_target_dir) {
+                            aim_fwd = cp.target_dir;
+                        } else if (has_st && st.has_threat_dir) {
+                            aim_fwd = st.threat_dir;
+                        }
+                        aim_fwd.y = 0.0f;
+                        aim_fwd = vec_normalize(aim_fwd, Vec3{0.0f, 0.0f, 1.0f});
+                        const Vec3 aim_left = vec_normalize(vec_cross(aim_fwd, world_up), Vec3{1.0f, 0.0f, 0.0f});
+
+                        auto apply_local_rot = [&](int32_t bone_idx, const Vec3& axis, float rad) {
+                            if (bone_idx < 0 || !std::isfinite(rad) || std::fabs(rad) <= 0.002f) return;
+                            Mat4 loc{};
+                            if (bc.read_local(bone_idx, loc)) {
+                                const Mat4 rot = mat4_mul(mat4_axis_angle(axis, rad), loc);
+                                if (is_finite_mat4(rot)) {
+                                    bc.write_local(bone_idx, rot);
+                                }
+                            }
+                        };
+
+                        // 0. Full-body Bip01 root motion: boss-tier levitation (+root_up_m up to +1.25m), athletic crouch,
+                        // explosive cast lunge (+root_fwd_m), and weaving sway (root_lat_m).
+                        Vec3 root_world_delta{0.0f, 0.0f, 0.0f};
+                        const float rfwd = std::clamp(anim.root_fwd_m, -0.25f, 0.45f);
+                        const float rup  = std::clamp(anim.root_up_m, -0.18f, 1.25f);
+                        const float rlat = std::clamp(anim.root_lat_m, -0.30f, 0.30f);
+                        if (idx_bip01 >= 0 &&
+                            (std::fabs(rfwd) > 0.002f || std::fabs(rup) > 0.002f || std::fabs(rlat) > 0.002f)) {
+                            Mat4 bip_loc{};
+                            if (bc.read_local(idx_bip01, bip_loc)) {
+                                root_world_delta = vec_add(
+                                    vec_add(vec_scale(aim_fwd, rfwd), vec_scale(world_up, rup)),
+                                    vec_scale(aim_left, rlat));
+                                const Vec3 local_d = mat4_transform_dir(root_world_delta, bc.inv_world_mat);
+                                bip_loc.m[3][0] += local_d.x;
+                                bip_loc.m[3][1] += local_d.y;
+                                bip_loc.m[3][2] += local_d.z;
+                                if (is_finite_mat4(bip_loc)) {
+                                    bc.write_local(idx_bip01, bip_loc);
+                                }
+                            }
+                        }
+
+                        // 1. Two-bone arm IK FIRST (against root-adjusted un-twisted chest so post-modifier FK carries
+                        // the solved arms fluidly with her full-body Spine coil/arch/whip without fighting the solver).
+                        Mat4 witch_chest_w{};
+                        if (bc.read_world(idx_spine2, witch_chest_w)) {
+                            const Vec3 chest_pos = vec_add(mat4_translation(witch_chest_w), root_world_delta);
+                            const int32_t idx_lua = bc.find_bone(bone_hash::kLUpperArm);
+                            const int32_t idx_lfa = bc.find_bone(bone_hash::kLForearm);
+                            const int32_t idx_rua = bc.find_bone(bone_hash::kRUpperArm);
+                            const int32_t idx_rfa = bc.find_bone(bone_hash::kRForearm);
+
+                            const float pole_up = (cast_live &&
+                                (cp.style == WitchCastStyle::SkyCall || cp.style == WitchCastStyle::TempestNova))
+                                ? 0.22f
+                                : -0.30f;
+
+                            auto solve_witch_arm = [&](int32_t i_up, int32_t i_lo, int32_t i_hd,
+                                float fwd_m, float lat_m, float up_m, float pole_sign, float arm_w) {
+                                if (arm_w <= 1e-4f || i_up < 0 || i_lo < 0 || i_hd < 0) return;
+                                const int32_t i_up_p = bc.parent_of(i_up);
+                                if (i_up_p < 0) return;
+                                Mat4 up_l{}, lo_l{}, up_pw{}, up_w{}, lo_w{}, hd_w{};
+                                if (!bc.read_local(i_up, up_l) || !bc.read_local(i_lo, lo_l) ||
+                                    !bc.read_world(i_up_p, up_pw) || !bc.read_world(i_up, up_w) ||
+                                    !bc.read_world(i_lo, lo_w) || !bc.read_world(i_hd, hd_w)) {
+                                    return;
+                                }
+                                up_pw.m[3][0] += root_world_delta.x; up_pw.m[3][1] += root_world_delta.y; up_pw.m[3][2] += root_world_delta.z;
+                                up_w.m[3][0]  += root_world_delta.x; up_w.m[3][1]  += root_world_delta.y; up_w.m[3][2]  += root_world_delta.z;
+                                lo_w.m[3][0]  += root_world_delta.x; lo_w.m[3][1]  += root_world_delta.y; lo_w.m[3][2]  += root_world_delta.z;
+                                hd_w.m[3][0]  += root_world_delta.x; hd_w.m[3][1]  += root_world_delta.y; hd_w.m[3][2]  += root_world_delta.z;
+
+                                Vec3 tgt = chest_pos;
+                                tgt = vec_add(tgt, vec_scale(aim_fwd, fwd_m));
+                                tgt = vec_add(tgt, vec_scale(aim_left, lat_m));
+                                tgt = vec_add(tgt, vec_scale(world_up, up_m));
+                                Vec3 pole = chest_pos;
+                                pole = vec_add(pole, vec_scale(aim_left, pole_sign * 0.72f));
+                                pole = vec_add(pole, vec_scale(world_up, pole_up));
+                                pole = vec_add(pole, vec_scale(aim_fwd, -0.18f));
+                                const TwoBoneIkSolution ik = solve_two_bone_arm_ik(
+                                    up_l, lo_l, up_pw, up_w, lo_w, mat4_translation(hd_w), tgt, pole, arm_w);
+                                if (ik.valid) {
+                                    bc.write_local(i_up, ik.upper_local);
+                                    bc.write_local(i_lo, ik.lower_local);
+                                }
+                            };
+
+                            solve_witch_arm(idx_lua, idx_lfa, idx_lhd,
+                                anim.l_hand_fwd, anim.l_hand_lat, anim.l_hand_up, 1.0f, anim.l_arm_w);
+                            solve_witch_arm(idx_rua, idx_rfa, idx_rhd,
+                                anim.r_hand_fwd, anim.r_hand_lat, anim.r_hand_up, -1.0f, anim.r_arm_w);
+                        }
+
+                        // 2. Spine (25%) + Spine1 (35%) + Spine2 (40%): expressive full-torso coil/whip (+X Up) and lunge/arch (+Y Left).
+                        const int32_t idx_spine0 = bc.find_bone(bone_hash::kSpine);
+                        const float ty = std::clamp(anim.torso_yaw_rad, -0.85f, 0.85f);
+                        const float tp = std::clamp(anim.torso_pitch_rad, -0.52f, 0.52f);
+                        if (std::fabs(ty) > 0.003f || std::fabs(tp) > 0.003f) {
+                            auto apply_spine = [&](int32_t bidx, float frac) {
+                                if (bidx < 0) return;
+                                Mat4 loc{};
+                                if (bc.read_local(bidx, loc)) {
+                                    Mat4 d = mat4_identity();
+                                    if (std::fabs(ty) > 0.003f) d = mat4_mul(d, mat4_axis_angle(Vec3{1.0f, 0.0f, 0.0f}, ty * frac));
+                                    if (std::fabs(tp) > 0.003f) d = mat4_mul(d, mat4_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, tp * frac));
+                                    const Mat4 res = mat4_mul(d, loc);
+                                    if (is_finite_mat4(res)) bc.write_local(bidx, res);
+                                }
+                            };
+                            apply_spine(idx_spine0, 0.25f);
+                            apply_spine(idx_spine1, 0.35f);
+                            apply_spine(idx_spine2, 0.40f);
+                        }
+
+                        // 3. Neck (35%) + Head (65%): expressive skyward gaze on SkyCall and focused target pitch.
+                        const float hp = std::clamp(anim.head_pitch_rad, -0.40f, 0.50f);
+                        if (std::fabs(hp) > 0.003f) {
+                            apply_local_rot(idx_neck, Vec3{0.0f, 1.0f, 0.0f}, -hp * 0.35f);
+                            apply_local_rot(idx_head, Vec3{0.0f, 1.0f, 0.0f}, -hp * 0.65f);
+                        }
+
+                        // 4. Clavicles: shoulder lift so overhead invocations and twin-palm thrusts stay anatomical.
+                        const int32_t idx_lclav = bc.find_bone(bone_hash::kLClavicle);
+                        const int32_t idx_rclav = bc.find_bone(bone_hash::kRClavicle);
+                        const float cl = std::clamp(anim.clav_l_lift_rad, -0.25f, 0.48f);
+                        const float cr = std::clamp(anim.clav_r_lift_rad, -0.25f, 0.48f);
+                        apply_local_rot(idx_lclav, Vec3{0.0f, 0.0f, 1.0f}, cl * 0.65f);
+                        apply_local_rot(idx_rclav, Vec3{0.0f, 0.0f, 1.0f}, -cr * 0.65f);
+
+                        // 5. Wrists (palm-forward arcane push on release) and fingers (curl on gather -> splay on release).
+                        apply_local_rot(idx_lhd, Vec3{0.0f, 1.0f, 0.0f}, std::clamp(anim.l_wrist_flare, -0.45f, 0.65f));
+                        apply_local_rot(idx_rhd, Vec3{0.0f, 1.0f, 0.0f}, std::clamp(anim.r_wrist_flare, -0.45f, 0.65f));
+                        const float lf = std::clamp(anim.l_finger_angle, -0.65f, 0.35f);
+                        const float rf = std::clamp(anim.r_finger_angle, -0.65f, 0.35f);
+                        if (std::fabs(lf) > 0.01f) {
+                            for (uint32_t h : bone_hash::kLFingerProximal) apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, lf * 0.70f);
+                            for (uint32_t h : bone_hash::kLFingerMiddle)   apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, lf * 0.85f);
+                            for (uint32_t h : bone_hash::kLFingerDistal)   apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, lf * 0.65f);
+                        }
+                        if (std::fabs(rf) > 0.01f) {
+                            for (uint32_t h : bone_hash::kRFingerProximal) apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, rf * 0.70f);
+                            for (uint32_t h : bone_hash::kRFingerMiddle)   apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, rf * 0.85f);
+                            for (uint32_t h : bone_hash::kRFingerDistal)   apply_local_rot(bc.find_bone(h), Vec3{0.0f, 1.0f, 0.0f}, rf * 0.65f);
+                        }
+                    }
+
+                    // Publish live palm world positions (from native 2_phw motion-capture or fallback IK) for WitchSpellVFX.
+                    Mat4 lhd_post{}, rhd_post{};
+                    const Vec3 feet_w = mat4_translation(bc.world_mat);
+                    if (idx_lhd >= 0 && idx_rhd >= 0 &&
+                        bc.read_world(idx_lhd, lhd_post) && bc.read_world(idx_rhd, rhd_post)) {
+                        const Vec3 l_rel = vec_sub(mat4_translation(lhd_post), feet_w);
+                        const Vec3 r_rel = vec_sub(mat4_translation(rhd_post), feet_w);
+                        WitchLiveHandsSnapshot hs{};
+                        hs.valid = true;
+                        hs.updated_ms = now_cp_ms;
+                        hs.l_hand_rel = l_rel;
+                        hs.r_hand_rel = r_rel;
+                        hs.mid_hand_rel = vec_scale(vec_add(l_rel, r_rel), 0.5f);
+                        write_witch_live_hands_snapshot(hs);
+                    }
+                }
+            }
             return;
         }
         g_kiss_applied_frames[self_idx].fetch_add(1u, std::memory_order_relaxed);
@@ -11174,7 +25465,7 @@ void seh_publish_and_apply_kiss_pose(
             Vec3 l_hand_tgt{}, r_hand_tgt{}, l_pole{}, r_pole{};
             compute_embrace_hand_targets(
                 anchor, is_player, partner_for_ik, l_hand_tgt, r_hand_tgt, l_pole, r_pole,
-                w.embrace_deepen, w.caress_phase);
+                w.embrace_deepen, w.caress_phase, kiss_state.variant);
 
             const int32_t idx_lfa = bc.find_bone(bone_hash::kLForearm);
             const int32_t idx_lhd = bc.find_bone(bone_hash::kLHand);
@@ -11400,7 +25691,7 @@ uint8_t __fastcall nax_pose_mod_eval_thunk(void* mod_this, float dt, void* mgr, 
         const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
             ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
             : -1.0f;
-        w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed);
+        w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed, 0.35f, snap.variant);
     } else {
         w.finished = true;
     }
@@ -11718,6 +26009,16 @@ bool seh_attach_actor_pose_hooks(
 
 } // namespace
 
+bool SpouseJobsBridge::read_spouse_head_fwd_world(float& out_x, float& out_z) const noexcept {
+    KissActorTelemetry st{};
+    if (!read_actor_telemetry(1, st) || !st.valid) {
+        return false;
+    }
+    out_x = st.head_fwd_world.x;
+    out_z = st.head_fwd_world.z;
+    return true;
+}
+
 bool SpouseJobsBridge::is_lip_kiss_active() const noexcept {
     KissRuntimeStateSnapshot snap{};
     if (!read_kiss_state_snapshot(snap) || snap.mode == KissSequenceMode::None) {
@@ -11728,7 +26029,7 @@ bool SpouseJobsBridge::is_lip_kiss_active() const noexcept {
     const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
         ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
         : -1.0f;
-    return !evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed).finished;
+    return !evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed, 0.35f, snap.variant).finished;
 }
 
 void SpouseJobsBridge::start_lip_kiss_sequence(
@@ -11737,6 +26038,19 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
     float duration_sec,
     float head_tilt_deg,
     uint64_t now_ms) noexcept {
+    // Immediately clear any lingering Witch combat VFX or spell pose when starting a kiss.
+    {
+        RawPlayerState ps_k{};
+        if (seh_read_player_state(syms_, ps_k) && ps_k.ready && ps_k.actor_mgr) {
+            cancel_active_witch_spell(ps_k.actor_mgr, ps_k.self_player, ps_k.self_actor_key, now_ms);
+        } else {
+            active_witch_spell_ = PendingWitchSpellCast{};
+            write_witch_cast_pose_snapshot(WitchCastPoseSnapshot{});
+            write_witch_live_hands_snapshot(WitchLiveHandsSnapshot{});
+        }
+        write_witch_combat_stance_snapshot(WitchCombatStanceSnapshot{});
+    }
+
     // Eagerly attach PoseModifier hooks on both player and spouse if not yet attached (e.g. radial CheekKiss trigger).
     LiveMarriedSpouseInfo live{};
     if (seh_find_live_married_spouse(syms_, 12.0f * 12.0f, live) && live.self_player && live.spouse_actor) {
@@ -11754,9 +26068,20 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         }
     }
 
+    static std::atomic<uint32_t> s_next_kiss_variant{0u};
+    const uint32_t var_idx = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed)
+        % static_cast<uint32_t>(KissVariant::Count);
+
     KissRuntimeStateSnapshot snap{};
     snap.mode = mode;
+    snap.variant = static_cast<KissVariant>(var_idx);
     snap.spouse_actor_key = spouse_actor_key;
+    nax::Logger::instance().info(
+        "RealLipKiss: starting variant %u/6 (%s) mode=%u dur=%.1fs.",
+        var_idx + 1u,
+        kiss_variant_name(snap.variant),
+        static_cast<unsigned>(mode),
+        static_cast<double>(std::clamp(duration_sec, 3.0f, 10.0f)));
     snap.start_ms = now_ms;
     snap.cancel_ms = 0;
     snap.duration_sec = std::clamp(duration_sec, 3.0f, 10.0f);
@@ -11779,19 +26104,22 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
     write_kiss_state_snapshot(snap);
 }
 
-void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks() noexcept {
+void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks(bool traverse_actors) noexcept {
     write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
     write_expression_snapshot(MoodExpressionSnapshot{});
+    clear_witch_combat_anim_state();
     void* player_pm = nullptr;
     void* spouse_pm = nullptr;
-    const void* self_player = nullptr;
-    if (seh_find_self_client_player(syms_, self_player) && self_player) {
-        seh_resolve_actor_pose_mod_mgr(syms_, self_player, player_pm);
-    }
-    LiveMarriedSpouseInfo live{};
-    if (seh_find_live_married_spouse(syms_, 250.0f * 250.0f, live)) {
-        if (!player_pm && live.self_player) seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm);
-        if (live.spouse_actor) seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm);
+    if (traverse_actors) {
+        const void* self_player = nullptr;
+        if (seh_find_self_client_player(syms_, self_player) && self_player) {
+            seh_resolve_actor_pose_mod_mgr(syms_, self_player, player_pm);
+        }
+        LiveMarriedSpouseInfo live{};
+        if (seh_find_live_married_spouse(syms_, 250.0f * 250.0f, live)) {
+            if (!player_pm && live.self_player) seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm);
+            if (live.spouse_actor) seh_resolve_actor_pose_mod_mgr(syms_, live.spouse_actor, spouse_pm);
+        }
     }
     seh_unhook_actor_pose_slots(true, player_pm);
     seh_unhook_actor_pose_slots(false, spouse_pm);
@@ -11801,6 +26129,9 @@ void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks() noexcept {
 }
 
 bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
+        force_abort_witch_combat_swap(true, now_ms);
+    }
     if (!cfg.enabled || !cfg.enable_real_lip_kiss || !syms_.can_run_real_lip_kiss()) {
         return false;
     }
@@ -11922,8 +26253,11 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
 void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
     const bool need_voice_lip_sync = cfg.enable_banter && cfg.enable_custom_banter &&
         cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
+    const bool need_witch_cast_pose = cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
+        cfg.spouse_combat_mode == SpouseCombatMode::Fight;
     const bool need_pose_hooks = cfg.enabled && !cutscene_suppressed_ &&
-        (cfg.enable_real_lip_kiss || (cfg.enable_companion_mind && cfg.enable_mind_expressions) || need_voice_lip_sync) &&
+        (cfg.enable_real_lip_kiss || (cfg.enable_companion_mind && cfg.enable_mind_expressions) ||
+         need_voice_lip_sync || need_witch_cast_pose) &&
         syms_.can_run_real_lip_kiss();
     if (!need_pose_hooks) {
         if (kiss_ui_was_active_ || is_lip_kiss_active() || has_any_active_pose_hook()) {
@@ -11937,7 +26271,7 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
     if (last_kiss_hook_sync_ms_ == 0 || (now_ms >= last_kiss_hook_sync_ms_ && (now_ms - last_kiss_hook_sync_ms_) >= 400u)) {
         last_kiss_hook_sync_ms_ = now_ms;
         LiveMarriedSpouseInfo live{};
-        if (seh_find_live_married_spouse(syms_, 12.0f * 12.0f, live) && live.self_player && live.spouse_actor) {
+        if (seh_find_live_married_spouse(syms_, 45.0f * 45.0f, live) && live.self_player && live.spouse_actor) {
             void* player_pm = nullptr;
             void* spouse_pm = nullptr;
             PoseAttachDiag diag_p{}, diag_s{};
@@ -11984,7 +26318,7 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
     const float cancel_elapsed = (snap.cancel_ms != 0 && now_ms >= snap.cancel_ms)
         ? (static_cast<float>(now_ms - snap.cancel_ms) * 0.001f)
         : -1.0f;
-    const KissPhaseWeights w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed);
+    const KissPhaseWeights w = evaluate_kiss_phase(elapsed, snap.duration_sec, snap.mode, cancel_elapsed, 0.35f, snap.variant);
 
     if (w.finished) {
         write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
@@ -12075,13 +26409,9 @@ bool seh_read_actor_hp_ratio(const ResolvedSpouseSymbols& syms, const void* acto
         const auto* stat_mgr = *reinterpret_cast<const uint8_t* const*>(status_comp + 0x18);
         if (!stat_mgr || reinterpret_cast<uintptr_t>(stat_mgr) < 0x10000u) return false;
 
-        // Resolve HP stat key: *(*(*g_stat_config + 8) + 0x10) -> uint16_t[+0x80].
-        const auto* cfg_ptr = reinterpret_cast<const uint8_t*>(*syms.g_stat_config);
-        if (!cfg_ptr || reinterpret_cast<uintptr_t>(cfg_ptr) < 0x10000u) return false;
-        const auto* cfg_obj = *reinterpret_cast<const uint8_t* const*>(cfg_ptr);
-        if (!cfg_obj || reinterpret_cast<uintptr_t>(cfg_obj) < 0x10000u) return false;
-        const auto* cfg_sub = *reinterpret_cast<const uint8_t* const*>(cfg_obj + 0x08);
-        if (!cfg_sub || reinterpret_cast<uintptr_t>(cfg_sub) < 0x10000u) return false;
+        // Resolve HP stat key via TLS-aware g_stat_config / g_stat_config_alt -> *(+0x08) -> *(+0x10) -> uint16_t[+0x80].
+        const uint8_t* cfg_sub = seh_resolve_active_stat_config_sub(syms);
+        if (!cfg_sub) return false;
         const auto* cfg_tbl = *reinterpret_cast<const uint8_t* const*>(cfg_sub + 0x10);
         if (!cfg_tbl || reinterpret_cast<uintptr_t>(cfg_tbl) < 0x10000u) return false;
         const uint16_t hp_stat_key = *reinterpret_cast<const uint16_t*>(cfg_tbl + 0x80);
@@ -12282,6 +26612,32 @@ WitchSchool SpouseJobsBridge::lookup_witch_school(uint16_t char_idx) const noexc
     return classify_witch_school(rec.char_name, rec.store_name);
 }
 
+bool SpouseJobsBridge::is_civilian_job_spouse(uint16_t char_idx) const noexcept {
+    // Fail closed when char_idx is not yet replicated on the client so unarmed civilian/Witch spouses
+    // never receive panic-inducing Fear/aggro before client actor lookup completes.
+    if (char_idx == kInvalidIndex16) {
+        return true;
+    }
+    return catalog_by_char_idx_.find(char_idx) != catalog_by_char_idx_.end();
+}
+
+bool SpouseJobsBridge::is_unarmed_civilian_spouse(
+    uint16_t char_idx,
+    uint32_t spouse_actor_key,
+    const SpouseJobsConfig& cfg) const noexcept {
+    if (lookup_witch_school(char_idx) != WitchSchool::None) {
+        // Married Witch spouses fight through hybrid server-cast elemental magic and procedural casting poses,
+        // never through civilian ServerNpc melee aggro injection (which causes flinch/cower/panic loops).
+        return true;
+    }
+    const bool is_civilian_job = is_civilian_job_spouse(char_idx);
+    const bool has_custom_weapon =
+        (cfg.spouse_weapon_item_key != 0) &&
+        (last_equipped_item_idx_ != kInvalidIndex16) &&
+        (spouse_actor_key != 0 && last_equipped_actor_key_ == spouse_actor_key);
+    return should_suppress_civilian_combat_panic(is_civilian_job, has_custom_weapon);
+}
+
 void SpouseJobsBridge::record_mind_event_for_active_spouse(MindEvent ev, uint64_t now_ms) noexcept {
     uint16_t cidx = last_mind_spouse_char_idx_;
     if (cidx == kInvalidIndex16) {
@@ -12338,10 +26694,67 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
     if (seh_read_player_state(syms_, ps) && ps.ready) {
         self_player = ps.self_player;
     }
-    const CutsceneQueryResult q = seh_query_cutscene_or_dialogue_state(syms_, self_player);
+    CutsceneQueryResult q = seh_query_cutscene_or_dialogue_state(syms_, self_player);
+    // Also detect in-game pause menus (Inventory / Map / Journal / Skills / ESC) where
+    // GameState stays at 4 (ingame-global) while the engine simulation tick freezes.
+    if (!q.suppressed && syms_.fn_get_tick_time != 0 && syms_.g_time_offset != 0) {
+        uint64_t cur_sim_tick = 0;
+        __try {
+            using FnGetTickTime = uint64_t(__fastcall*)();
+            cur_sim_tick = *reinterpret_cast<const uint64_t*>(syms_.g_time_offset) +
+                           reinterpret_cast<FnGetTickTime>(syms_.fn_get_tick_time)();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            cur_sim_tick = 0;
+        }
+        if (cur_sim_tick != 0) {
+            if (cur_sim_tick != last_sim_tick_val_) {
+                last_sim_tick_val_ = cur_sim_tick;
+                last_sim_tick_change_ms_ = now_ms;
+            } else if (last_sim_tick_change_ms_ != 0 && now_ms >= last_sim_tick_change_ms_ &&
+                       (now_ms - last_sim_tick_change_ms_) >= 450u) {
+                q.suppressed = true;
+                q.reason = "PauseMenu";
+            }
+        }
+    }
+    const uint8_t prev_ui_mode = last_ui_mode_;
     last_ui_mode_ = q.ui_mode;
     last_cutscene_id_ = q.cutscene_id;
     last_quest_dialog_idx_ = q.quest_dialog_idx;
+
+    // On transition into GameState::Logout (uiMode == 5, Quit to Desktop / Return to Title / Alt+F4 confirm),
+    // immediately disarm all client/server vtable hooks without touching live ServerActor locks so the embedded
+    // server shard and world teardown complete cleanly without hanging on the Exit loading screen.
+    if (q.ui_mode == 5u && prev_ui_mode != 5u) {
+        // Bump session epoch FIRST so any in-flight SyncSpouseCombat command on the server shard aborts immediately
+        // instead of racing to re-install Fear hooks or AIState ignore lists during Logout teardown.
+        g_server_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        banter_overlay_.clear();
+        wardrobe_overlay_.set_visible(false);
+        spouse_voice_player().stop();
+        write_expression_snapshot(MoodExpressionSnapshot{});
+        clear_witch_combat_anim_state();
+        if (is_lip_kiss_active() || has_any_active_pose_hook()) {
+            stop_lip_kiss_and_restore_hooks();
+        }
+        seh_restore_all_action_chart_fear_vtable_hooks();
+        seh_restore_detect_target_vtable_hook();
+        seh_restore_ai_actor_fear_vtable_hook();
+        // Use live-safe (quiesced=false) restore on the client thread; hook_ai_actor_dtor, reset_world_session_state(),
+        // and notify_shutdown() own quiesced pointer restoration on server teardown.
+        seh_restore_all_ai_state_ignore_lists(false);
+        seh_restore_dostep_vtable_hook();
+        seh_release_witch_native_anims(syms_);
+        // Never post server actor commands during uiMode == 5 Logout: racing fn_server_actor_despawn or party leave
+        // against ServerPlayer::logout deadlocks game shutdown. Restore static CharacterInfo mirrors locally only.
+        force_abort_witch_combat_swap(false, 0u);
+        nax::Logger::instance().info(
+            "Logout transition detected (uiMode=5, prev=%u): disarmed vtable hooks and released native anims for clean exit.",
+            static_cast<unsigned>(prev_ui_mode));
+    }
+
+    const bool is_pause_menu_reason = (q.suppressed && q.reason && std::strcmp(q.reason, "PauseMenu") == 0);
+    pause_menu_active_ = is_pause_menu_reason;
 
     if (q.suppressed && !cutscene_suppressed_) {
         cutscene_suppressed_ = true;
@@ -12352,6 +26765,12 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
         write_expression_snapshot(MoodExpressionSnapshot{});
         if (is_lip_kiss_active() || has_any_active_pose_hook()) {
             stop_lip_kiss_and_restore_hooks();
+        }
+        // When PauseMenu opens (ESC, Inventory, Map, Exit dialog), restore client ActionChart hooks safely on the
+        // simulation thread. Never quiesced-restore server AIState pointers or strip live server Fear hooks here while
+        // the server shard thread is still running; hook_ai_actor_dtor, world unload, and notify_shutdown() own that teardown.
+        if (q.reason && std::strcmp(q.reason, "PauseMenu") == 0) {
+            seh_restore_all_action_chart_fear_vtable_hooks();
         }
         nax::Logger::instance().info(
             "Cutscene/dialogue started (%s, uiMode=%u csFlag=%d csMgr=%d csId=%u qDlg=%d idx=%u): suppressing spouse banter, voice, and expressions.",
@@ -12392,6 +26811,8 @@ void SpouseJobsBridge::log_companion_mind_diagnostics(const SpouseJobsConfig& cf
     }
     seh_read_ingame_hour(syms_, ingame_hour);
     const uint32_t enemies = g_observed_enemy_count.load(std::memory_order_relaxed);
+    const uint32_t combat_cand = g_observed_combat_candidates.load(std::memory_order_relaxed);
+    const bool fear_suppressed = (g_suppressed_detect_actor_key.load(std::memory_order_relaxed) != 0u);
 
     SpouseMindState snap{};
     bool has_state = false;
@@ -12404,8 +26825,10 @@ void SpouseJobsBridge::log_companion_mind_diagnostics(const SpouseJobsConfig& cf
             }
         }
     }
+    const uint64_t ddiag = g_observed_spouse_detect_diag.load(std::memory_order_relaxed);
+    const uint64_t vcnts = g_observed_actor_vec_counts.load(std::memory_order_relaxed);
     nax::Logger::instance().info(
-        "CompanionMind status: enabled=%d charIdx=%u hasState=%d emotion=%s personality=%s warmth=%.2f mood=%.2f tension=%.2f socialNeed=%.2f | sensors: pHP=%.0f%% sHP=%.0f%% weather=0x%X(ok=%d) hour=%d enemies=%u | cutscene: suppressed=%d uiMode=%u csId=%u qDlgIdx=%u | lastDecision='%s'",
+        "CompanionMind status: enabled=%d charIdx=%u hasState=%d emotion=%s personality=%s warmth=%.2f mood=%.2f tension=%.2f socialNeed=%.2f | sensors: pHP=%.0f%% sHP=%.0f%% weather=0x%X(ok=%d) hour=%d enemies=%u(cand=%u v48=%u v58=%u fearSup=%d calmIdx=%u c110=%u c114=%u react=0x%02X focus=%u) | cutscene: suppressed=%d uiMode=%u csId=%u qDlgIdx=%u | lastDecision='%s'",
         cfg.enable_companion_mind ? 1 : 0,
         static_cast<unsigned>(cidx),
         has_state ? 1 : 0,
@@ -12421,6 +26844,15 @@ void SpouseJobsBridge::log_companion_mind_diagnostics(const SpouseJobsConfig& cf
         weather_ok ? 1 : 0,
         ingame_hour,
         enemies,
+        combat_cand,
+        static_cast<unsigned>(vcnts & 0xFFFFu),
+        static_cast<unsigned>((vcnts >> 16) & 0xFFFFu),
+        fear_suppressed ? 1 : 0,
+        static_cast<unsigned>(calm_detect_reaction_idx_),
+        static_cast<unsigned>(ddiag & 0xFFFFu),
+        static_cast<unsigned>((ddiag >> 16) & 0xFFFFu),
+        static_cast<unsigned>((ddiag >> 32) & 0xFFu),
+        static_cast<unsigned>((ddiag >> 40) & 1u),
         cutscene_suppressed_ ? 1 : 0,
         static_cast<unsigned>(last_ui_mode_),
         last_cutscene_id_,
@@ -12467,8 +26899,12 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
     // Fight mode with aggro mirroring off, non-following spouse, or tactical pullback window), dispatch a
     // read-only aggro probe (combat_passive=2) throttled to >= 2000ms so Companion Mind sees live enemy counts.
     const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
+    const bool is_civilian_job_now = is_civilian_job_spouse(active_char_idx);
+    const bool suppress_panic_now = is_unarmed_civilian_spouse(
+        active_char_idx, found_near ? spouse.spouse_actor_key : 0u, cfg);
     const bool periodic_sync_active = cfg.enable_spouse_combat &&
         (cfg.spouse_combat_mode == SpouseCombatMode::Passive ||
+         ((suppress_panic_now || is_civilian_job_now) && found_near) ||
          (spouse_following_ && cfg.sync_player_aggro_in_fight_mode && !hold_back_active));
     if (found_near && !periodic_sync_active && syms_.can_control_spouse_combat()) {
         const bool probe_cd_ok = (last_mind_aggro_probe_ms_ == 0 ||
@@ -12482,9 +26918,13 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
                 if (slot.ready_seq.load(std::memory_order_acquire) == 0u) {
                     NaxServerSpouseCmd cmd{};
                     cmd.seq = seq;
+                    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
                     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SyncSpouseCombat);
                     cmd.self_char_idx = ps.self_char_idx;
                     cmd.combat_passive = 2u; // Read-only aggro probe
+                    cmd.nearby_actor_count = seh_collect_nearby_combat_candidates(
+                        syms_, ps.actor_mgr, ps.self_player, ps.self_actor_key, spouse.spouse_actor_key, 60.0f * 60.0f,
+                        cmd.nearby_actor_keys, kMaxNearbyCombatProbeKeys);
                     slot.data = cmd;
                     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
                     slot.ready_seq.store(seq, std::memory_order_release);
@@ -12546,8 +26986,9 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
     in.enable_autonomy = cfg.enable_mind_autonomy;
     in.allow_autonomous_combat = cfg.mind_allow_autonomous_combat;
     in.allow_autonomous_affection = cfg.mind_allow_autonomous_affection && cfg.enable_real_lip_kiss && syms_.can_run_real_lip_kiss();
-    in.has_configured_weapon = (desired_weapon_idx != kInvalidIndex16);
-    in.weapon_already_equipped = (found_near && last_equipped_actor_key_ == spouse.spouse_actor_key && last_equipped_item_idx_ == desired_weapon_idx);
+    in.has_configured_weapon = (school == WitchSchool::None) && (desired_weapon_idx != kInvalidIndex16);
+    in.weapon_already_equipped = (school != WitchSchool::None) ||
+        (found_near && last_equipped_actor_key_ == spouse.spouse_actor_key && last_equipped_item_idx_ == desired_weapon_idx);
     in.autonomy_cooldown_sec = cfg.mind_autonomy_cooldown_seconds;
 
     MindTickResult res{};
@@ -12616,7 +27057,7 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
         switch (res.decision.kind) {
             case AutonomousDecisionKind::CastProtectiveBlessing:
                 if (school != WitchSchool::None && syms_.fn_apply_self_skill) {
-                    acted = request_cast_witch_magic(cfg, school, now_ms);
+                    acted = request_cast_witch_magic(cfg, school, now_ms, true);
                 }
                 break;
             case AutonomousDecisionKind::EquipCombatWeapon:
@@ -12632,7 +27073,13 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
                 break;
             }
             case AutonomousDecisionKind::PressCombatAggro: {
-                if (cfg.enable_spouse_combat && cfg.sync_player_aggro_in_fight_mode) {
+                if (suppress_panic_now) {
+                    // For unarmed Witch spouses, press offense via elemental Witch Magic instead of civilian aggro copy.
+                    if (cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
+                        school != WitchSchool::None && syms_.fn_apply_self_skill) {
+                        acted = request_cast_witch_magic(cfg, school, now_ms);
+                    }
+                } else if (cfg.enable_spouse_combat && cfg.sync_player_aggro_in_fight_mode) {
                     SpouseJobsConfig fight_tmp = cfg;
                     fight_tmp.spouse_combat_mode = SpouseCombatMode::Fight;
                     acted = request_sync_spouse_combat(fight_tmp, now_ms);

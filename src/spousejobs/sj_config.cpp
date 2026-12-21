@@ -170,6 +170,15 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.spouse_weapon_item_key > 99999999u) {
         cfg.spouse_weapon_item_key = 0u;
     }
+    if (cfg.spouse_offhand_item_key > 99999999u) {
+        cfg.spouse_offhand_item_key = 0u;
+    }
+    if (cfg.spouse_armor_item_key > 99999999u) {
+        cfg.spouse_armor_item_key = 0u;
+    }
+    if (cfg.spouse_accessory_item_key > 99999999u) {
+        cfg.spouse_accessory_item_key = 0u;
+    }
     if (cfg.witch_magic_cooldown_seconds < 3u) {
         cfg.witch_magic_cooldown_seconds = 3u;
     } else if (cfg.witch_magic_cooldown_seconds > 120u) {
@@ -437,6 +446,9 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             }
             else if (key == "autoequipweapon") cfg.auto_equip_weapon = parse_bool(val, cfg.auto_equip_weapon);
             else if (key == "spouseweaponitemkey") cfg.spouse_weapon_item_key = parse_u32(val, cfg.spouse_weapon_item_key);
+            else if (key == "spouseoffhanditemkey") cfg.spouse_offhand_item_key = parse_u32(val, cfg.spouse_offhand_item_key);
+            else if (key == "spousearmoritemkey") cfg.spouse_armor_item_key = parse_u32(val, cfg.spouse_armor_item_key);
+            else if (key == "spouseaccessoryitemkey") cfg.spouse_accessory_item_key = parse_u32(val, cfg.spouse_accessory_item_key);
             else if (key == "syncplayeraggroinfightmode") cfg.sync_player_aggro_in_fight_mode = parse_bool(val, cfg.sync_player_aggro_in_fight_mode);
             else if (key == "enablewitchcombatmagic") cfg.enable_witch_combat_magic = parse_bool(val, cfg.enable_witch_combat_magic);
             else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
@@ -539,6 +551,9 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "AutoEquipWeapon=" << (cfg.auto_equip_weapon ? 1 : 0) << "\n";
     out << "; Optional vanilla ItemInfo key to equip onto your married spouse (0 = keep NPC's native weapon/skills).\n";
     out << "SpouseWeaponItemKey=" << cfg.spouse_weapon_item_key << "\n";
+    out << "SpouseOffhandItemKey=" << cfg.spouse_offhand_item_key << "\n";
+    out << "SpouseArmorItemKey=" << cfg.spouse_armor_item_key << "\n";
+    out << "SpouseAccessoryItemKey=" << cfg.spouse_accessory_item_key << "\n";
     out << "; Mirror your combat aggro onto your following spouse in Fight mode so civilian/witch spouses actively engage.\n";
     out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n";
     out << "; Allow married Witch spouses (Power, Wisdom, Goodness, Modesty) to cast elemental magic at engaged enemies in Fight mode.\n";

@@ -449,12 +449,25 @@ Mat4 solve_local_aim_matrix(
     return blend_local_bone_rotation(cur_local, target_local, w);
 }
 
+const char* kiss_variant_name(KissVariant variant) noexcept {
+    switch (variant) {
+    case KissVariant::ClassicEmbrace:    return "ClassicEmbrace";
+    case KissVariant::CheekCuppedDeep:   return "CheekCuppedDeep";
+    case KissVariant::PlayfulDoublePeck: return "PlayfulDoublePeck";
+    case KissVariant::PassionatePullIn:  return "PassionatePullIn";
+    case KissVariant::ForeheadToLips:    return "ForeheadToLips";
+    case KissVariant::JawlineCaressSway: return "JawlineCaressSway";
+    default:                             return "ClassicEmbrace";
+    }
+}
+
 KissPhaseWeights evaluate_kiss_phase(
     float elapsed_sec,
     float duration_sec,
     KissSequenceMode mode,
     float cancel_elapsed_sec,
-    float cancel_fade_sec) noexcept {
+    float cancel_fade_sec,
+    KissVariant variant) noexcept {
     KissPhaseWeights out{};
     if (mode == KissSequenceMode::None || !std::isfinite(elapsed_sec) || elapsed_sec < 0.0f || !std::isfinite(duration_sec)) {
         out.finished = true;
@@ -581,6 +594,62 @@ KissPhaseWeights evaluate_kiss_phase(
     out.embrace_deepen = std::clamp(body_env * embrace_ramp * (1.0f - 0.20f * breath_pause), 0.0f, 1.0f);
     out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.35f - 0.5f);
     out.finger_curl = std::clamp(body_env * (0.72f + 0.28f * out.embrace_deepen), 0.0f, 1.0f);
+
+    // Apply distinct choreography shaping for the 5 additional romantic Kiss variants.
+    if (variant == KissVariant::CheekCuppedDeep) {
+        // Slower, deeper cheek-cupped kiss with closer torso pull-in and a tender smile linger at release.
+        out.pelvis_pull_m = body_env * (-0.018f * beat2_env - 0.028f * beat4_env + 0.005f * breath_pause);
+        out.embrace_deepen = std::clamp(body_env * (0.35f + 0.65f * quintic_smoothstep(0.05f, 0.38f, u)), 0.0f, 1.0f);
+        out.breath_m = hold_env * (0.0070f * std::sin(elapsed_sec * 1.45f)) + breath_pause * 0.013f;
+        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 0.95f);
+        out.smile_w = std::clamp(breath_pause * 0.75f + release_linger * 0.92f, 0.0f, 1.0f);
+    } else if (variant == KissVariant::PlayfulDoublePeck) {
+        // Two lively alternating-tilt teasing pecks (u=0.08..0.28, u=0.32..0.50) with a smile between,
+        // followed by a deep third lingering kiss (u=0.56..0.90).
+        const float peck1 = hold_env * quintic_smoothstep(0.06f, 0.14f, u) * (1.0f - quintic_smoothstep(0.22f, 0.29f, u));
+        const float peck2 = hold_env * quintic_smoothstep(0.31f, 0.38f, u) * (1.0f - quintic_smoothstep(0.45f, 0.52f, u));
+        const float deep3 = hold_env * quintic_smoothstep(0.56f, 0.65f, u) * (1.0f - quintic_smoothstep(0.84f, 0.95f, u));
+        const float gap12 = hold_env * quintic_smoothstep(0.23f, 0.29f, u) * (1.0f - quintic_smoothstep(0.31f, 0.37f, u));
+        const float gap23 = hold_env * quintic_smoothstep(0.46f, 0.52f, u) * (1.0f - quintic_smoothstep(0.55f, 0.62f, u));
+        const float p_env = std::clamp(peck1 + peck2 + deep3, 0.0f, 1.0f);
+        out.tilt_scale = 0.95f * peck1 - 1.05f * peck2 + 1.40f * deep3 + (1.0f - p_env) * 0.35f;
+        out.lip_gap_m = -0.0028f * (peck1 + peck2) - 0.0040f * deep3 + 0.024f * (gap12 + gap23);
+        out.smile_w = std::clamp((gap12 + gap23) * 0.90f + release_linger * 0.90f, 0.0f, 1.0f);
+        out.head_nod_rad = (peck1 + peck2) * (5.0f * kDegToRad) * std::sin(elapsed_sec * 8.0f)
+                         + deep3 * (3.2f * kDegToRad) * std::sin(kiss_phase);
+        out.lip_pulse = p_env * std::sin(elapsed_sec * 6.8f);
+        out.eye_w = std::clamp(out.eye_w * (1.0f - 0.35f * (gap12 + gap23)), 0.0f, 1.0f);
+    } else if (variant == KissVariant::PassionatePullIn) {
+        // Bold, intense pull-in: stronger head tilt, deeper chest lean, closer pelvis lock, faster pulse.
+        const float fast_phase = (elapsed_sec - kiss_in_start) * 6.85f;
+        out.tilt_scale = std::clamp(out.tilt_scale * 1.12f, -1.62f, 1.62f);
+        out.pelvis_pull_m = body_env * (-0.024f * beat2_env - 0.032f * beat4_env + 0.004f * breath_pause);
+        out.torso_lean_rad = active_kiss_env * ((3.8f + 1.6f * beat4_env) * kDegToRad)
+                           + hold_env * (2.0f * kDegToRad) * std::sin(elapsed_sec * 2.2f);
+        out.embrace_deepen = std::clamp(body_env * (0.55f + 0.45f * quintic_smoothstep(0.04f, 0.25f, u)), 0.0f, 1.0f);
+        out.lip_pulse = active_kiss_env * std::sin(fast_phase);
+        out.lip_gap_m = active_kiss_env * (-0.0036f - 0.0012f * beat4_env) + breath_pause * 0.014f;
+    } else if (variant == KissVariant::ForeheadToLips) {
+        // Opening forehead-to-forehead touch and shared breath (u=0.00..0.28), then gliding smoothly
+        // down into one slow, deeply devoted lingering kiss (u=0.32..0.90).
+        const float fh_hold = body_env * quintic_smoothstep(0.02f, 0.12f, u) * (1.0f - quintic_smoothstep(0.24f, 0.34f, u));
+        const float dev_kiss = hold_env * quintic_smoothstep(0.30f, 0.42f, u) * (1.0f - quintic_smoothstep(0.84f, 0.96f, u));
+        out.lip_gap_m = fh_hold * 0.030f + dev_kiss * (-0.0032f + 0.0022f * (1.0f - pulse_pos));
+        out.head_nod_rad = fh_hold * (-4.5f * kDegToRad) + dev_kiss * (2.8f * kDegToRad) * std::sin(kiss_phase * 0.8f);
+        out.tilt_scale = fh_hold * 0.20f + dev_kiss * (-1.30f);
+        out.breath_m = fh_hold * (0.012f * std::sin(elapsed_sec * 2.1f)) + dev_kiss * (0.006f * std::sin(elapsed_sec * 1.5f));
+        out.smile_w = std::clamp(fh_hold * 0.72f + release_linger * 0.88f, 0.0f, 1.0f);
+        out.pelvis_pull_m = body_env * (-0.010f * fh_hold - 0.024f * dev_kiss);
+        out.embrace_deepen = std::clamp(body_env * (0.25f * fh_hold + 0.85f * dev_kiss), 0.0f, 1.0f);
+    } else if (variant == KissVariant::JawlineCaressSway) {
+        // Hypnotic slow lateral embrace sway with sweeping jawline-to-shoulder hand caress and soft eyes-closed linger.
+        const float sway2 = std::sin((elapsed_sec - body_in_start) * 1.15f);
+        out.body_sway_m = hold_env * 0.038f * sway2;
+        out.torso_sway_rad = hold_env * (4.8f * kDegToRad) * sway2;
+        out.sway_rad = active_kiss_env * (5.4f * kDegToRad) * std::sin(elapsed_sec * 1.45f + 0.2f);
+        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.85f);
+        out.embrace_deepen = std::clamp(body_env * (0.40f + 0.55f * (0.5f + 0.5f * sway2)), 0.0f, 1.0f);
+    }
 
     if (cancel_elapsed_sec >= 0.0f) {
         const float fade = std::max(0.10f, cancel_fade_sec);
@@ -716,7 +785,8 @@ void compute_embrace_hand_targets(
     Vec3& out_left_elbow_pole_world,
     Vec3& out_right_elbow_pole_world,
     float embrace_deepen,
-    float caress_phase) noexcept {
+    float caress_phase,
+    KissVariant variant) noexcept {
     const Vec3 world_up{0.0f, 1.0f, 0.0f};
     const Vec3 own_fwd = is_player ? anchor.axis_p2s : vec_scale(anchor.axis_p2s, -1.0f);
     // Right-handed Y-up, -Z forward, +X left: own_left = own_fwd x world_up.
@@ -725,50 +795,102 @@ void compute_embrace_hand_targets(
     const float caress = std::clamp(caress_phase, -1.0f, 1.0f);
 
     if (is_player) {
-        // Kliff's right hand tenderly cups and gently caresses her lower jaw / cheek / side of neck
-        // (kept low and back enough that his gauntlet never hides their kissing lips);
-        // left hand wraps around her waist and draws her closer as the kiss deepens.
-        const Vec3 spouse_jaw = vec_add(
-            partner.head_world,
-            vec_add(
-                vec_scale(own_left, -0.105f + 0.008f * deep),
+        if (variant == KissVariant::PassionatePullIn) {
+            // Both of Kliff's hands draw her waist/lower back tightly against his chest.
+            const Vec3 l_waist = vec_add(partner.pelvis_world,
+                vec_add(vec_scale(own_left, 0.115f - 0.018f * deep),
+                    vec_add(vec_scale(own_fwd, 0.020f + 0.035f * deep), Vec3{0.0f, 0.140f, 0.0f})));
+            const Vec3 r_waist = vec_add(partner.pelvis_world,
+                vec_add(vec_scale(own_left, -0.115f + 0.018f * deep),
+                    vec_add(vec_scale(own_fwd, 0.020f + 0.035f * deep), Vec3{0.0f, 0.165f + 0.025f * caress, 0.0f})));
+            out_left_hand_world = l_waist;
+            out_right_hand_world = r_waist;
+            out_left_elbow_pole_world = vec_add(l_waist, vec_add(vec_scale(own_left, 0.36f), vec_add(vec_scale(own_fwd, -0.28f), Vec3{0.0f, -0.34f, 0.0f})));
+            out_right_elbow_pole_world = vec_add(r_waist, vec_add(vec_scale(own_left, -0.36f), vec_add(vec_scale(own_fwd, -0.28f), Vec3{0.0f, -0.34f, 0.0f})));
+        } else if (variant == KissVariant::CheekCuppedDeep || variant == KissVariant::ForeheadToLips) {
+            // Kliff cradles both sides of her jaw/cheeks tenderly.
+            const Vec3 l_jaw = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, 0.105f - 0.008f * deep),
+                    vec_add(vec_scale(own_fwd, 0.036f + 0.010f * caress), Vec3{0.0f, -0.095f + 0.012f * deep, 0.0f})));
+            const Vec3 r_jaw = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, -0.105f + 0.008f * deep),
+                    vec_add(vec_scale(own_fwd, 0.036f - 0.010f * caress), Vec3{0.0f, -0.095f + 0.012f * deep, 0.0f})));
+            out_left_hand_world = l_jaw;
+            out_right_hand_world = r_jaw;
+            out_left_elbow_pole_world = vec_add(l_jaw, vec_add(vec_scale(own_left, 0.30f), vec_add(vec_scale(own_fwd, -0.34f), Vec3{0.0f, -0.52f, 0.0f})));
+            out_right_elbow_pole_world = vec_add(r_jaw, vec_add(vec_scale(own_left, -0.30f), vec_add(vec_scale(own_fwd, -0.34f), Vec3{0.0f, -0.52f, 0.0f})));
+        } else {
+            // Classic / Playful / JawlineCaressSway: right hand cups & caresses jawline/neck, left wraps waist.
+            const float caress_amp = (variant == KissVariant::JawlineCaressSway) ? 1.55f : 1.0f;
+            const Vec3 spouse_jaw = vec_add(
+                partner.head_world,
                 vec_add(
-                    vec_scale(own_fwd, 0.044f + 0.012f * caress),
-                    Vec3{0.0f, -0.104f + 0.014f * deep + 0.022f * caress, 0.0f})));
-        const Vec3 spouse_waist = vec_add(
-            partner.pelvis_world,
-            vec_add(
-                vec_scale(own_left, 0.105f - 0.014f * deep),
+                    vec_scale(own_left, -0.105f + 0.008f * deep),
+                    vec_add(
+                        vec_scale(own_fwd, 0.044f + 0.014f * caress * caress_amp),
+                        Vec3{0.0f, -0.104f + 0.014f * deep + 0.024f * caress * caress_amp, 0.0f})));
+            const Vec3 spouse_waist = vec_add(
+                partner.pelvis_world,
                 vec_add(
-                    vec_scale(own_fwd, -0.012f + 0.030f * deep),
-                    Vec3{0.0f, 0.120f + 0.018f * std::sin(caress * 1.4f), 0.0f})));
+                    vec_scale(own_left, 0.105f - 0.014f * deep),
+                    vec_add(
+                        vec_scale(own_fwd, -0.012f + 0.030f * deep),
+                        Vec3{0.0f, 0.120f + 0.018f * std::sin(caress * 1.4f), 0.0f})));
 
-        out_left_hand_world = spouse_waist;
-        out_right_hand_world = spouse_jaw;
-        out_left_elbow_pole_world = vec_add(
-            spouse_waist,
-            vec_add(vec_scale(own_left, 0.35f), vec_add(vec_scale(own_fwd, -0.28f), Vec3{0.0f, -0.36f, 0.0f})));
-        out_right_elbow_pole_world = vec_add(
-            spouse_jaw,
-            vec_add(vec_scale(own_left, -0.28f), vec_add(vec_scale(own_fwd, -0.35f), Vec3{0.0f, -0.55f, 0.0f})));
+            out_left_hand_world = spouse_waist;
+            out_right_hand_world = spouse_jaw;
+            out_left_elbow_pole_world = vec_add(
+                spouse_waist,
+                vec_add(vec_scale(own_left, 0.35f), vec_add(vec_scale(own_fwd, -0.28f), Vec3{0.0f, -0.36f, 0.0f})));
+            out_right_elbow_pole_world = vec_add(
+                spouse_jaw,
+                vec_add(vec_scale(own_left, -0.28f), vec_add(vec_scale(own_fwd, -0.35f), Vec3{0.0f, -0.55f, 0.0f})));
+        }
     } else {
-        // Spouse actively embraces Kliff back: hands rise visibly onto his upper shoulders / collar / neck
-        // and glide slightly higher and tighter as the kiss deepens so her embrace reads clearly from side views.
+        // Spouse embrace hand placement tailored to each KissVariant.
         const Vec3 chest_base = partner.chest_world;
-        out_left_hand_world = vec_add(
-            chest_base,
-            vec_add(
-                vec_scale(own_left, 0.145f - 0.020f * deep),
+        if (variant == KissVariant::CheekCuppedDeep) {
+            // Both of her hands gently cup Kliff's cheeks/jawline.
+            out_left_hand_world = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, 0.105f - 0.006f * deep),
+                    vec_add(vec_scale(own_fwd, 0.030f + 0.010f * caress), Vec3{0.0f, -0.088f + 0.012f * deep, 0.0f})));
+            out_right_hand_world = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, -0.105f + 0.006f * deep),
+                    vec_add(vec_scale(own_fwd, 0.030f - 0.010f * caress), Vec3{0.0f, -0.088f + 0.012f * deep, 0.0f})));
+        } else if (variant == KissVariant::PassionatePullIn) {
+            // Left hand wraps behind Kliff's neck/nape pulling him close; right hand grips his upper shoulder/collar.
+            out_left_hand_world = vec_add(partner.head_world,
+                vec_add(vec_scale(own_left, 0.055f),
+                    vec_add(vec_scale(own_fwd, 0.085f + 0.025f * deep), Vec3{0.0f, -0.115f + 0.015f * deep, 0.0f})));
+            out_right_hand_world = vec_add(chest_base,
+                vec_add(vec_scale(own_left, -0.130f + 0.020f * deep),
+                    vec_add(vec_scale(own_fwd, 0.020f + 0.035f * deep), Vec3{0.0f, 0.215f + 0.035f * deep, 0.0f})));
+        } else if (variant == KissVariant::ForeheadToLips) {
+            // Hands rest warmly over Kliff's heart/chest, rising subtly toward his collar as they kiss.
+            out_left_hand_world = vec_add(chest_base,
+                vec_add(vec_scale(own_left, 0.110f),
+                    vec_add(vec_scale(own_fwd, -0.035f + 0.025f * deep), Vec3{0.0f, 0.095f + 0.055f * deep, 0.0f})));
+            out_right_hand_world = vec_add(chest_base,
+                vec_add(vec_scale(own_left, -0.110f),
+                    vec_add(vec_scale(own_fwd, -0.035f + 0.025f * deep), Vec3{0.0f, 0.085f + 0.055f * deep, 0.0f})));
+        } else {
+            // Classic / Playful / JawlineCaressSway: hands rise onto his shoulders/collar with active caress glide.
+            const float c_scale = (variant == KissVariant::JawlineCaressSway) ? 1.8f : 1.0f;
+            out_left_hand_world = vec_add(
+                chest_base,
                 vec_add(
-                    vec_scale(own_fwd, 0.010f + 0.036f * deep),
-                    Vec3{0.0f, 0.190f + 0.045f * deep + 0.016f * caress, 0.0f})));
-        out_right_hand_world = vec_add(
-            chest_base,
-            vec_add(
-                vec_scale(own_left, -0.145f + 0.020f * deep),
+                    vec_scale(own_left, 0.145f - 0.020f * deep),
+                    vec_add(
+                        vec_scale(own_fwd, 0.010f + 0.036f * deep),
+                        Vec3{0.0f, 0.190f + 0.045f * deep + 0.018f * caress * c_scale, 0.0f})));
+            out_right_hand_world = vec_add(
+                chest_base,
                 vec_add(
-                    vec_scale(own_fwd, -0.010f + 0.032f * deep),
-                    Vec3{0.0f, 0.165f + 0.045f * deep - 0.014f * caress, 0.0f})));
+                    vec_scale(own_left, -0.145f + 0.020f * deep),
+                    vec_add(
+                        vec_scale(own_fwd, -0.010f + 0.032f * deep),
+                        Vec3{0.0f, 0.165f + 0.045f * deep - 0.016f * caress * c_scale, 0.0f})));
+        }
         out_left_elbow_pole_world = vec_add(
             out_left_hand_world,
             vec_add(vec_scale(own_left, 0.32f), vec_add(vec_scale(own_fwd, -0.24f), Vec3{0.0f, -0.44f, 0.0f})));

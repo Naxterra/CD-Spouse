@@ -708,7 +708,7 @@ AutonomousDecision SpouseMindEngine::evaluate_utility_ai(
 
     // 5. Spouse-initiated affection: calm, out of combat, close, warm, after victory or reunion, off long cooldown.
     if (in.allow_autonomous_affection && !in_combat && !in.is_mounted &&
-        in.dist_to_player_m <= 2.4f && st.warmth >= 0.68f && st.mood >= 0.62f &&
+        in.dist_to_player_m <= 1.35f && st.warmth >= 0.68f && st.mood >= 0.62f &&
         emo != SpouseEmotion::Grumpy && emo != SpouseEmotion::Worried) {
         const bool affection_off_cd = (st.last_autonomous_affection_ms == 0 ||
             (in.now_ms >= st.last_autonomous_affection_ms &&
@@ -865,6 +865,82 @@ void SpouseMindEngine::commit_decision(uint16_t char_idx, AutonomousDecisionKind
     if (kind == AutonomousDecisionKind::InitiateAffection) {
         it->second.last_autonomous_affection_ms = now_ms;
     }
+}
+
+WitchSpellChoice select_witch_combat_spell(const WitchSpellContext& ctx) noexcept {
+    WitchSpellChoice out{};
+
+    const bool player_hp_valid = (ctx.player_hp_ratio >= 0.0f && ctx.player_hp_ratio <= 1.0f);
+    const bool spouse_hp_valid = (ctx.spouse_hp_ratio >= 0.0f && ctx.spouse_hp_ratio <= 1.0f);
+
+    float heal_thresh = 0.62f;
+    if (ctx.personality == SpousePersonality::Nurturing ||
+        ctx.emotion == SpouseEmotion::Worried ||
+        ctx.emotion == SpouseEmotion::Affectionate) {
+        heal_thresh = 0.75f;
+    } else if (ctx.personality == SpousePersonality::Fierce || ctx.emotion == SpouseEmotion::FiredUp) {
+        heal_thresh = 0.48f;
+    }
+    constexpr float kSupportHealThresh = 0.85f;
+
+    const bool player_needs_heal = player_hp_valid &&
+        ((ctx.player_hp_ratio < heal_thresh) || (ctx.prefer_support && ctx.player_hp_ratio < kSupportHealThresh));
+    const bool spouse_needs_heal = spouse_hp_valid && (ctx.spouse_hp_ratio < heal_thresh);
+
+    // 1. Heal when partner or spouse needs healing and heal is ready.
+    if (ctx.has_heal && ctx.heal_ready && (player_needs_heal || spouse_needs_heal)) {
+        out.kind = WitchSpellKind::Heal;
+        out.reason = player_needs_heal ? "healing injured partner" : "mending own wounds";
+        const float spouse_also_thresh = std::min(heal_thresh + 0.10f, 0.90f);
+        out.also_heal_spouse = spouse_hp_valid && (ctx.spouse_hp_ratio < spouse_also_thresh);
+        return out;
+    }
+
+    // 2. Combat buff when enemies are engaged and blessing is enabled & needed.
+    if (ctx.enemy_count > 0u && ctx.has_buff && ctx.allow_player_blessing && ctx.buff_needed) {
+        const bool wants_defensive_buff =
+            ctx.prefer_support ||
+            ctx.personality == SpousePersonality::Analytical ||
+            ctx.personality == SpousePersonality::Nurturing ||
+            ctx.personality == SpousePersonality::Guarded ||
+            ctx.emotion == SpouseEmotion::Worried ||
+            ctx.enemy_count >= 2u ||
+            (player_hp_valid && ctx.player_hp_ratio < kSupportHealThresh);
+        if (wants_defensive_buff) {
+            out.kind = WitchSpellKind::Buff;
+            out.reason = ctx.prefer_support ? "casting protective combat blessing" : "refreshing combat blessing";
+            return out;
+        }
+    }
+
+    // 3. Offensive spells (AoE for 2+ enemies, SingleTarget for 1 enemy, with AoE fallback).
+    if (ctx.allow_offense) {
+        if (ctx.enemy_count >= 2u && ctx.has_aoe) {
+            out.kind = WitchSpellKind::AoE;
+            out.reason = "blasting enemy pack with area magic";
+            return out;
+        }
+        if (ctx.enemy_count > 0u && ctx.has_single_target) {
+            out.kind = WitchSpellKind::SingleTarget;
+            out.reason = "striking target with focused magic";
+            return out;
+        }
+        if (ctx.enemy_count > 0u && ctx.has_aoe) {
+            out.kind = WitchSpellKind::AoE;
+            out.reason = "casting area magic fallback";
+            return out;
+        }
+    }
+
+    // 4. Support-only heal fallback when prefer_support is requested.
+    if (ctx.prefer_support && ctx.has_heal && ctx.heal_ready) {
+        out.kind = WitchSpellKind::Heal;
+        out.also_heal_spouse = spouse_hp_valid && (ctx.spouse_hp_ratio < 0.90f);
+        out.reason = "protective healing fallback";
+        return out;
+    }
+
+    return out;
 }
 
 } // namespace nax::sj

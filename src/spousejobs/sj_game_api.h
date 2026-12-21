@@ -3,6 +3,7 @@
 #include "sj_banter.h"
 #include "sj_config.h"
 #include "sj_kiss.h"
+#include "sj_loadout.h"
 #include "sj_mind.h"
 #include "sj_model.h"
 #include "sj_subtitle_overlay.h"
@@ -26,6 +27,8 @@ struct ResolvedSpouseSymbols {
     uint32_t image_size = 0;
     uintptr_t code_base = 0;
     size_t code_size = 0;
+    uintptr_t ecode_base = 0;
+    size_t ecode_size = 0;
 
     void** g_game_client = nullptr;
     void** g_client_net = nullptr;
@@ -71,6 +74,15 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_clear_aggro_a = 0;
     uintptr_t fn_clear_aggro_b = 0;
     uintptr_t fn_copy_aggro = 0;
+    uintptr_t fn_add_aggro_list = 0;      // v2.0.1: ServerAggroActorComponent::addAggroList (0x0255F2B0 via fn_copy_aggro+0x2ED)
+    uintptr_t fn_add_aggro_list_impl = 0; // v2.0.1: ServerAggroActorComponent::addAggroListImpl (0x0255F590 via fn_add_aggro_list+0x98)
+    uintptr_t fn_collect_aggro_list = 0;  // v2.0.1: ServerAggroActorComponent::collectAggroList (0x02562670 via fn_copy_aggro+0xCE)
+    uintptr_t fn_pa_pre_free = 0;        // v2.0.1: PA allocator thread-tag pre-free (0x01649010 via fn_copy_aggro+0x30A)
+    uintptr_t fn_pa_free_a = 0;          // v2.0.1: PA allocator free branch A (0x04D2D1E0 via fn_copy_aggro+0x324)
+    uintptr_t fn_pa_free_b = 0;          // v2.0.1: PA allocator free branch B (0x04D2D0E0 via fn_copy_aggro+0x32B)
+    uintptr_t fn_clear_detect_target = 0;
+    void** g_detect_reaction_info_mgr = nullptr;
+    uintptr_t fn_get_detect_reaction_info = 0;
     void** g_vehicle_info_mgr = nullptr;
     uintptr_t fn_ride_on_init = 0;
     uintptr_t fn_ride_on_execute = 0;
@@ -94,7 +106,9 @@ struct ResolvedSpouseSymbols {
     uintptr_t g_empty_part_opt_sentinel = 0;
     // Optional v1.9.12 ItemInfo -> Icon + Localized English Name -> PartPrefab enrichment (read-only InfoMgr tables).
     void** g_icon_info_mgr = nullptr;
+    uintptr_t fn_get_icon_info = 0;      // IconInfoManager::get(mgr, uint32_t idx) -> IconInfo* (lazy-loads on demand)
     void** g_item_part_mgr = nullptr;
+    uintptr_t fn_get_item_part_info = 0; // ItemPartInfoManager::get(mgr, uint32_t idx) -> ItemPartInfo* (lazy-loads on demand)
 
     // Optional v1.9.1 Marital condition vtables (ConditionData_CheckMaritalState / ConditionData_HasLivingTogether).
     uintptr_t vt_check_marital_state = 0;
@@ -110,8 +124,30 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_store_open_thunk = 0;
     uintptr_t fn_npc_buy_store_on_open = 0;
     uintptr_t fn_npc_sell_store_on_open = 0;
+    uintptr_t fn_npc_store_buy_sell_exec = 0; // v2.0.1: NpcStoreBuyView slot 118 (+0x3B0) Buy/Sell handler (0x00F46EE0)
+    uintptr_t fn_get_stage_type_info = 0;     // v2.0.1: Stage TypeInfo getter called by GetStageFromCompB0 (0x00711100)
+    uintptr_t fn_store_validate = 0;          // v2.0.1: vanilla client Buy/Sell validator (0x2532650)
+    uintptr_t g_store_err_stage = 0;          // v2.0.1: runtime error-code global for stage mismatch (0x702FE78)
+    uintptr_t g_store_err_field = 0;          // v2.0.1: runtime error-code global for invalid player field (0x702F764)
+    static constexpr size_t kMaxFearAiEventDescs = 64;
+    uintptr_t g_fear_ai_event_descs[kMaxFearAiEventDescs] = {}; // v2.0.1: Fear/Runaway/Danger/Warning/Alarm/Battle/Evade AI event descriptors
+    uint32_t fear_ai_event_desc_count = 0;
+    uintptr_t g_ac_ev_weapon_out = 0;          // v2.0.1: ActionChart OnWeaponOut event ID global (0x07032280)
+    uintptr_t g_ac_ev_attack_shake_nearby = 0; // v2.0.1: ActionChart OnAttackShakeNearby event ID global (0x0703229C)
     uintptr_t fn_item_socket_on_open = 0;
     uintptr_t fn_is_ui_view_open = 0;
+    uintptr_t fn_region_to_warehouse_key = 0; // v2.0.1: RegionKey -> WarehouseKey lookup (0x003EBB50 via 0x02F4E80A)
+
+    // Optional v2.0.1 In-place LivingTogether Witch combat AI re-initialization and read-only buff inspection symbols (zero code patches).
+    uintptr_t fn_initialize_ai = 0;         // 0x02381310: ServerAIActorComponent::initializeAI(ai_comp, uint8_t reinit, uint8_t flag)
+    uintptr_t fn_get_active_buff_entry = 0;      // 0x02527670: ActiveBuffElem::getBuffObj(elem) -> BuffObj* (+0x08 = BuffType)
+    uintptr_t fn_add_passive_skill_buff = 0;     // 0x0252B4F0: ServerBuffComponent::addPassiveSkillBuff (SkillInfo + 0x30)
+    uintptr_t fn_remove_passive_skill_buff = 0;  // 0x0252B8D0: ServerBuffComponent::removePassiveSkillBuff
+    uintptr_t fn_change_buff_level = 0;          // 0x021AD380: BuffLevelManager::changeBuffLevel (Buff 0x46 + Buff 0x47)
+    uintptr_t fn_update_share_value = 0;         // 0x0238F870: ServerAIActorComponent::updateShareValue
+    uintptr_t fn_is_weapon_out = 0;              // 0x023E6ED0: ServerEquipActorComponent::isWeaponOut
+    uintptr_t fn_equip_default_items = 0;        // 0x02F3EB60: ServerEquipActorComponent::equipDefaultItems
+    const uint32_t* g_passive_buff_default_tag = nullptr; // 0x07011CB8: default duration/tag dword for addPassiveSkillBuff
 
     // Optional v1.9.3 LoadingManager state layout (verified +0x254, terminal=25 in v2.07.01).
     uint32_t loading_state_offset = 0x254u;
@@ -130,6 +166,7 @@ struct ResolvedSpouseSymbols {
     uintptr_t g_time_offset = 0;
     uintptr_t fn_get_tick_time = 0;
     void** g_stat_config = nullptr;
+    void** g_stat_config_alt = nullptr;
     uintptr_t fn_get_current_stat = 0;
     uintptr_t fn_get_max_stat = 0;
     uintptr_t fn_get_actor_weather = 0;
@@ -139,6 +176,44 @@ struct ResolvedSpouseSymbols {
     // Optional read-only GameState loading/menu suppression sensor (mode_mgr + 0x30, verified from 0x785328: 4=ingame-global).
     uint32_t ui_mode_current_offset = 0x30u;
     bool ui_mode_layout_verified = false;
+
+    // Optional v2.0.1 Native Client VFX Spawner (EffectInfoManager + ClientSceneEffectCtrl, zero code patches).
+    void** g_effect_info_mgr = nullptr;
+    uintptr_t fn_get_effect_info_by_idx = 0;
+    uintptr_t fn_effect_desc_ctor = 0;
+    uintptr_t fn_effect_desc_init_from_info = 0;
+    uintptr_t fn_effect_desc_set_transform = 0;
+    uintptr_t fn_effect_desc_dtor = 0;
+    uintptr_t fn_client_add_effect_entry = 0;
+    uintptr_t fn_client_remove_effect = 0;
+    uintptr_t fn_effect_vec_grow_50 = 0;
+    uintptr_t fn_effect_desc_move_ctor = 0;
+
+    // Optional v2.0.1 Native CharacterScene .paa Animation Player (AnimationResourceManager + AnimationController, zero code patches).
+    void** g_resource_root = nullptr;
+    uintptr_t fn_make_pa_path = 0;
+    uintptr_t fn_anim_mgr_load = 0;
+    uintptr_t fn_pa_path_dtor = 0;
+    uintptr_t fn_anim_res_add_load_ref = 0;
+    uintptr_t fn_anim_res_remove_load_ref = 0;
+    uintptr_t fn_play_anim_desc_ctor = 0;
+    uintptr_t fn_char_scene_ensure_anim_ctrl = 0;
+    uintptr_t fn_anim_ctrl_play = 0;
+    uintptr_t fn_anim_sub210_play = 0;
+    uintptr_t fn_counted_ptr_release = 0;
+
+    // Optional v2.1.0 SpawnType = 1 Mercenary/Combat Witch Companion Pipeline (ServerField::spawnActors + fn_server_actor_despawn, zero code patches).
+    uintptr_t fn_get_server_field = 0;
+    uintptr_t fn_pa_alloc_a = 0;
+    uintptr_t fn_pa_alloc_b = 0;
+    uintptr_t fn_spawn_param_ctor = 0;
+    uintptr_t fn_spawn_param_set_pos = 0;
+    uintptr_t fn_spawn_param_set_char_key = 0;
+    uintptr_t fn_out_actor_vec_init = 0;
+    uintptr_t fn_out_actor_vec_dtor = 0;
+    uintptr_t fn_actor_ref_dtor = 0;
+    uintptr_t fn_server_actor_despawn = 0;
+    const uint32_t* g_unspawn_reason_ptr = nullptr;
 
     bool can_patch_char_tables() const noexcept {
         return g_game_client != nullptr &&
@@ -283,6 +358,47 @@ struct ResolvedSpouseSymbols {
     bool can_detect_cutscene() const noexcept {
         return g_ui_mode_holder != nullptr && ui_mode_layout_verified;
     }
+
+    bool can_spawn_client_vfx() const noexcept {
+        return g_effect_info_mgr != nullptr &&
+               fn_get_effect_info_by_idx != 0 &&
+               fn_effect_desc_ctor != 0 &&
+               fn_effect_desc_init_from_info != 0 &&
+               fn_effect_desc_set_transform != 0 &&
+               fn_effect_desc_dtor != 0 &&
+               fn_effect_vec_grow_50 != 0 &&
+               fn_effect_desc_move_ctor != 0 &&
+               fn_actor_write_lock != 0 &&
+               fn_actor_write_unlock != 0;
+    }
+
+    bool can_play_native_witch_anims() const noexcept {
+        return g_resource_root != nullptr &&
+               fn_make_pa_path != 0 &&
+               fn_anim_mgr_load != 0 &&
+               fn_pa_path_dtor != 0 &&
+               fn_anim_res_add_load_ref != 0 &&
+               fn_anim_res_remove_load_ref != 0 &&
+               fn_play_anim_desc_ctor != 0 &&
+               fn_char_scene_ensure_anim_ctrl != 0 &&
+               fn_anim_ctrl_play != 0 &&
+               fn_counted_ptr_release != 0;
+    }
+
+    bool can_spawn_witch_combat_ally() const noexcept {
+        return can_summon_spouse() &&
+               fn_get_server_field != 0 &&
+               fn_pa_alloc_a != 0 &&
+               fn_pa_alloc_b != 0 &&
+               fn_spawn_param_ctor != 0 &&
+               fn_spawn_param_set_pos != 0 &&
+               fn_spawn_param_set_char_key != 0 &&
+               fn_out_actor_vec_init != 0 &&
+               fn_out_actor_vec_dtor != 0 &&
+               fn_actor_ref_dtor != 0 &&
+               fn_server_actor_despawn != 0 &&
+               g_unspawn_reason_ptr != nullptr;
+    }
 };
 
 enum class SpouseServiceKind : uint8_t {
@@ -324,6 +440,32 @@ struct CharInteractionVecPatch {
     bool is_patched = false;
 };
 
+struct WitchCombatRuntimePatch {
+    uint16_t faction_80 = kInvalidIndex16;         // CharacterInfo + 0x80 (_factionInfo: Faction_Graymane from combat Witch idx=9)
+    uint16_t detect_reaction_60 = kInvalidIndex16; // CharacterInfo + 0x60 (_detectReactionInfo: 0=Battle from combat Witch idx=9)
+    uint16_t action_chart_78 = kInvalidIndex16;    // CharacterInfo + 0x78 (0x0015 from combat Witch idx=9)
+    uint16_t action_chart_7a = kInvalidIndex16;    // CharacterInfo + 0x7A (0x0037 from combat Witch idx=9)
+    uint16_t action_chart_8c = kInvalidIndex16;    // CharacterInfo + 0x8C (0x0016 from combat Witch idx=9)
+    uint16_t action_chart_98 = kInvalidIndex16;    // CharacterInfo + 0x98 (0x0039 from combat Witch idx=9)
+    uint32_t ai_focus_hash_d8 = 0;                 // CharacterInfo + 0xD8 (_aiScriptPathFocusHash: 0x0ECFAD86 from combat Witch idx=9)
+    uint32_t default_action_e0 = 0;                // CharacterInfo + 0xE0 (_defaultActionActionIndex: 0x4CB714A1 from combat Witch idx=9)
+    uint32_t share_value_hash_fc = 0;              // CharacterInfo + 0xFC (_shareValueNameHash from combat Witch idx=9)
+    uint64_t default_sv_ptr_228 = 0;               // CharacterInfo + 0x228 (_defaultShareValueIndex vector data from combat Witch idx=9)
+    uint64_t default_sv_cnt_230 = 0;               // CharacterInfo + 0x230 (_defaultShareValueIndex count/cap from combat Witch idx=9)
+    bool has_faction = false;
+    bool has_witch_ai_preset = false;
+    bool has_witch_action_charts = false;
+    // Read-only diagnostic & equip profile snapshots from Witch idx=9.
+    const uint8_t* ref_witch_char_info = nullptr;
+    uint32_t ref_witch_ai_cc = 0;
+    uint16_t ref_witch_socket_84 = kInvalidIndex16;      // CharacterInfo + 0x84 (_socketFileName, e.g. 0x001A)
+    uint16_t ref_witch_equip_info_9e = kInvalidIndex16;  // CharacterInfo + 0x9E (_equipInfo, e.g. 0x0005)
+    uint16_t ref_witch_weapon_260 = kInvalidIndex16;     // CharacterInfo + 0x260 (_characterWeaponType, e.g. 16)
+    uint64_t ref_witch_equip_list_298_ptr = 0;           // CharacterInfo + 0x298 (Witch idx=9 native 2-item list)
+    uint64_t ref_witch_equip_list_2a0_cnt = 0;           // CharacterInfo + 0x2A0 (count/cap)
+    bool has_witch_equip_profile = false;
+};
+
 struct PatchedCharTableEntry {
     uint16_t char_idx = kInvalidIndex16;
     uint8_t* char_info_ptr = nullptr;
@@ -332,6 +474,32 @@ struct PatchedCharTableEntry {
     bool has_ext_vec = false;
     bool is_job_catalog_npc = false;
     uint16_t injected_key = kInvalidIndex16;
+    // v2.0.1+: Witch-family-safe CharacterInfo backup (+0x78, +0x7A, +0x80, +0x84, +0x8C, +0x98,
+    // +0x9E, +0xD8, +0xE0, +0xFC, +0x1B0, +0x228/+0x230, +0x260, +0x298/+0x2A0; keeps +0x23, +0x60, and +0xCC vanilla).
+    uint16_t orig_action_chart_78 = kInvalidIndex16;
+    uint16_t orig_action_chart_7a = kInvalidIndex16;
+    uint16_t orig_faction_80 = kInvalidIndex16;
+    uint16_t orig_socket_84 = kInvalidIndex16;
+    uint16_t orig_action_chart_8c = kInvalidIndex16;
+    uint16_t orig_action_chart_98 = kInvalidIndex16;
+    uint16_t orig_equip_info_9e = kInvalidIndex16;
+    uint32_t orig_ai_focus_hash_d8 = 0;
+    uint32_t orig_default_action_e0 = 0;
+    uint32_t orig_share_value_hash_fc = 0;
+    uint64_t orig_default_sv_ptr_228 = 0;
+    uint64_t orig_default_sv_cnt_230 = 0;
+    uint16_t orig_weapon_type_260 = kInvalidIndex16;
+    uint64_t orig_equip_list_298_ptr = 0;
+    uint64_t orig_equip_list_2a0_cnt = 0;
+    uint16_t orig_det1b0 = 0;
+    uint8_t orig_battle_order_23 = 3u;
+    uint16_t orig_appearance_8e = kInvalidIndex16; // CharacterInfo + 0x8E (_appearanceName)
+    void* orig_display_name_110 = nullptr;         // CharacterInfo + 0x110 (LocalString* displayName)
+    bool has_combat_ai_backup = false;
+    bool combat_ai_patched = false;
+    // Retained 4-slot CharacterEquipmentData array for Gear tab weapon/offhand/armor/accessory equip (+0x298/+0x2A0).
+    std::array<CharacterEquipmentData, kMaxCustomEquipItems> custom_equip_items{};
+    uint32_t custom_equip_count = 0;
 };
 
 struct PatchedConditionEntry {
@@ -353,6 +521,7 @@ class SpouseJobsBridge {
 public:
     bool initialize(uintptr_t module_base);
     void notify_shutdown() noexcept;
+    void notify_process_detach_lockfree() noexcept;
 
     bool ensure_tick_vtable_hook(SimulationTickFn hook_fn, std::atomic<SimulationTickFn>& out_orig_fn);
     bool update_world_readiness(uint64_t now_ms, bool& out_world_ready, bool& out_is_loading, bool& out_left_world_cleanly) noexcept;
@@ -379,13 +548,15 @@ public:
 
     // Dispatches a server-shard command to summon the player's married spouse to the player's location
     // (and optionally join her into the player's native Party for follow + combat assist).
-    bool request_summon_spouse(bool auto_follow, uint64_t now_ms);
+    bool request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp = false);
 
     // Toggles native Party companion mode (follow + combat assist) on the player's spawned married spouse.
     bool request_toggle_spouse_follow(uint64_t now_ms);
 
-    // v1.5.0: Combat mode sync (Fight Together / Stay Out of Fights), INI weapon equip, and Horse/Wyvern co-riding.
+    // v1.5.0+: Combat mode sync (Fight Together / Stay Out of Fights), Gear/Weapon equip, and Horse/Wyvern co-riding.
     void update_spouse_combat_and_mount(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    void update_witch_spell_vfx_tick(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    bool request_equip_spouse_item_idx(uint16_t item_idx, uint32_t item_key, uint64_t now_ms, bool force = false);
     bool request_equip_spouse_weapon(const SpouseJobsConfig& cfg, uint64_t now_ms, bool force = false);
     bool request_sync_spouse_combat(const SpouseJobsConfig& cfg, uint64_t now_ms);
     bool request_toggle_spouse_ride(uint64_t now_ms);
@@ -407,6 +578,7 @@ public:
     // v1.13.1: Read-only cutscene and NPC dialogue suppression (silences banter, voice, subtitles, and expressions).
     void update_cutscene_suppression(uint64_t now_ms) noexcept;
     bool is_cutscene_suppressed_now() const noexcept { return cutscene_suppressed_; }
+    bool is_logout_ui_mode() const noexcept { return last_ui_mode_ == 5u; }
     bool is_cutscene_or_dialogue_suppressed(uint64_t now_ms, bool include_post_grace = true) const noexcept;
 
     // v1.6.0+: Unified Dark-Mode Hub & Live Spouse Wardrobe (zero code patches).
@@ -503,6 +675,55 @@ private:
     std::vector<CharacterJobRecord> catalog_;
     std::unordered_map<uint16_t, size_t> catalog_by_char_idx_;
     std::unordered_map<uint16_t, PatchedCharTableEntry> patched_entries_;
+    // Stable pointers to Witch store entries in patched_entries_ (populated once in build_static_catalog_once) for lock-free restore in notify_shutdown().
+    std::array<PatchedCharTableEntry*, 8> witch_patched_ptrs_{};
+    std::atomic<size_t> witch_patched_count_{0};
+    // Dedicated native female combat NPC donor (2_phw skeleton) metadata for Option 2 SpawnType = 1 swap.
+    uint8_t* combat_witch_char_info_ptr_ = nullptr;
+    uint16_t combat_witch_char_idx_ = kInvalidIndex16;
+    uint32_t combat_witch_char_key_ = 0u;
+    uint16_t combat_witch_orig_appearance_8e_ = kInvalidIndex16;
+    uint16_t combat_witch_orig_faction_80_ = kInvalidIndex16;
+    void* combat_witch_orig_name_110_ = nullptr;
+    uint16_t graymane_faction_80_ = kInvalidIndex16;
+    std::string combat_witch_donor_name_;
+    std::atomic<bool> combat_witch_appearance_mirrored_{false};
+    WitchCombatSwapState witch_swap_state_{};
+    WitchRangedAiState witch_ranged_ai_{};
+    WitchAnimWorkflowState witch_anim_workflow_{};
+    uint64_t last_witch_ai_tick_ms_ = 0u;
+    uint32_t witch_offense_casts_in_fight_ = 0u;
+    uint64_t last_witch_anim_log_ms_ = 0u;
+    WitchAnimMode last_witch_anim_logged_mode_ = WitchAnimMode::Relaxed;
+    float witch_anim_prev_pos_[3]{0.0f, 0.0f, 0.0f};
+    uint64_t witch_anim_prev_pos_ms_ = 0u;
+    bool witch_anim_has_prev_pos_ = false;
+    float witch_anim_smooth_speed_mps_ = 0.0f;
+    uint32_t witch_phase_step_seq_ = 0u;
+    void step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, uint64_t now_ms);
+    uint16_t witch_swap_spouse_char_idx_ = kInvalidIndex16;
+    uint32_t combat_ally_wardrobe_applied_key_ = 0u;
+    uint32_t combat_ally_gear_applied_key_ = 0u;
+    bool witch_swap_saved_following_ = false;
+    bool witch_swap_has_saved_pos_ = false;
+    float witch_swap_saved_pos_[3]{0.0f, 0.0f, 0.0f};
+    float witch_swap_saved_yaw_ = 0.0f;
+    bool mirror_combat_witch_appearance(uint16_t spouse_char_idx) noexcept;
+    void restore_combat_witch_appearance() noexcept;
+    bool read_spouse_head_fwd_world(float& out_x, float& out_z) const noexcept;
+    bool dispatch_witch_combat_ally_cmd(
+        uint8_t sub_op,
+        uint32_t self_actor_key,
+        uint32_t self_session_id,
+        uint16_t self_char_idx,
+        uint32_t ally_actor_key,
+        uint32_t spawn_char_key,
+        const float spawn_pos[3],
+        float spawn_yaw,
+        const uint32_t* nearby_keys,
+        uint8_t nearby_count,
+        uint64_t now_ms) noexcept;
+    void force_abort_witch_combat_swap(bool touch_server_actors, uint64_t now_ms, bool restore_lt = true) noexcept;
     // Retain every allocated uint16_t interaction buffer for process lifetime so concurrent readers never hit freed memory.
     std::vector<std::unique_ptr<uint16_t[]>> retired_interaction_buffers_;
     std::vector<PatchedConditionEntry> patched_conditions_;
@@ -516,6 +737,14 @@ private:
     void* radial_kiss_orig_loc70_ = nullptr;
     bool radial_kiss_label_patched_ = false;
     bool logged_radial_kiss_eval_ = false;
+    uint16_t calm_detect_reaction_idx_ = kInvalidIndex16;
+    uint16_t calm_detect_reaction_key_ = kInvalidIndex16;
+    bool calm_detect_probed_ = false;
+    uint16_t ally_combat_buff_skill_idx_ = kInvalidIndex16; // Vanilla 'Passive_AllyGroup_NPCAlly' (0x2A ChangeFaction + 0x26 ChangeAllyGroup)
+    uint32_t ally_combat_buff_skill_key_ = 0;               // SkillInfo + 0x00 key (e.g., 70023) for ctx16 in addPassiveSkillBuff
+    uint16_t player_ally_buff_skill_idx_ = kInvalidIndex16; // Vanilla 'Passive_PlayerAlly' (0x27 PlayerAlly)
+    uint32_t player_ally_buff_skill_key_ = 0;               // SkillInfo + 0x00 key (e.g., 70999) for ctx16 in addPassiveSkillBuff
+    WitchCombatRuntimePatch witch_combat_patch_{};
     std::unordered_map<uint16_t, uint64_t> married_char_table_sig_;
 
     // v1.5.0 Tier 3 VehicleInfo passenger-seat augmentation (zero code patches; retired buffers kept alive for process lifetime).
@@ -527,6 +756,7 @@ private:
     uint16_t cached_weapon_item_idx_ = kInvalidIndex16;
     uint32_t last_equipped_actor_key_ = 0;
     uint16_t last_equipped_item_idx_ = kInvalidIndex16;
+    uint64_t last_equipped_gear_sig_ = 0;
     uint32_t failed_auto_equip_actor_key_ = 0;
     uint16_t failed_auto_equip_item_idx_ = kInvalidIndex16;
     uint32_t failed_auto_mount_spouse_key_ = 0;
@@ -555,6 +785,13 @@ private:
     bool pending_open_shop_audit_ = false;
     uint64_t pending_open_shop_audit_after_ms_ = 0;
     bool spouse_following_ = false;
+    uint64_t pending_gear_resummon_after_ms_ = 0;
+    bool pending_gear_resummon_auto_follow_ = false;
+    bool was_married_for_combat_ = false;
+    bool logged_witch_startup_diag_ = false;
+    bool sync_spouse_gear_char_info(const SpouseJobsConfig& cfg);
+    bool request_despawn_spouse_for_gear_respawn(uint64_t now_ms);
+    bool apply_gear_item_visual_parts(uint16_t item_idx, uint32_t item_key);
     struct NativeServiceUiTarget {
         bool discovered = false;
         std::string root_name;
@@ -573,7 +810,11 @@ private:
     bool last_open_shop_mode_ok_ = false;
     bool last_open_shop_view_ok_ = false;
     uint32_t spouse_shop_self_actor_key_ = 0;
-    void exit_spouse_shop_session(bool force_close_view) noexcept;
+    uint32_t spouse_shop_bound_actor_key_ = 0;
+    bool spouse_shop_server_stage_bridged_ = false;
+    uint64_t last_shop_server_bridge_refresh_ms_ = 0;
+    bool dispatch_server_store_stage_bridge(uint32_t spouse_actor_key, bool enable, uint64_t now_ms) noexcept;
+    void exit_spouse_shop_session(bool force_close_view, bool allow_direct_server_fallback = true) noexcept;
 
     struct GenderedPromptSlot {
         uint32_t offset = 0;
@@ -594,6 +835,10 @@ private:
     std::vector<CheekKissPromptSlot> cheek_kiss_prompt_slots_;
     bool cheek_kiss_prompts_relabeled_ = false;
     void apply_cheek_kiss_prompt_relabel(bool relabel) noexcept;
+
+    bool gear_catalog_built_ = false;
+    std::array<std::vector<GearUiItem>, kGearCategoryCount> gear_catalog_by_cat_{};
+    void build_gear_catalog_once();
 
     // Banter state (simulation thread + click-through layered subtitle overlay).
     struct NativeDialogTypePool {
@@ -649,19 +894,153 @@ private:
     uint64_t last_wardrobe_snapshot_ms_ = 0;
     SpouseWardrobeOverlay wardrobe_overlay_{};
 
-    // v1.7.0 Witch Spouse Elemental Combat Magic state (resolved dynamically from SkillInfoManager).
+    // v1.7.0+ Witch Spouse 4-Slot Elemental Spellbook (resolved dynamically from SkillInfoManager).
     struct WitchSchoolSpells {
-        uint16_t offense_skill_idx = kInvalidIndex16;
-        uint32_t offense_skill_key = 0;
-        std::string offense_skill_name;
-        uint16_t blessing_skill_idx = kInvalidIndex16;
-        uint32_t blessing_skill_key = 0;
-        std::string blessing_skill_name;
+        uint16_t single_skill_idx = kInvalidIndex16;
+        uint32_t single_skill_key = 0;
+        int64_t single_skill_dmg = 0;
+        uint8_t single_exec_flags = 0; // bit0=b30(addPassiveSkillBuff), bit1=a0/c0(applySelfSkill)
+        bool single_skill_is_override = false;
+        std::string single_skill_name;
+        uint16_t aoe_skill_idx = kInvalidIndex16;
+        uint32_t aoe_skill_key = 0;
+        int64_t aoe_skill_dmg = 0;
+        uint8_t aoe_exec_flags = 0;    // bit0=b30(addPassiveSkillBuff), bit1=a0/c0(applySelfSkill)
+        bool aoe_skill_is_override = false;
+        std::string aoe_skill_name;
+        uint16_t heal_skill_idx = kInvalidIndex16;
+        uint32_t heal_skill_key = 0;
+        std::string heal_skill_name;
+        uint16_t buff_skill_idx = kInvalidIndex16;
+        uint32_t buff_skill_key = 0;
+        std::string buff_skill_name;
+        uint16_t damage_skill_idx = kInvalidIndex16;
+        uint32_t damage_skill_key = 0;
+        std::string damage_skill_name;
     };
     std::array<WitchSchoolSpells, 5> witch_spells_{}; // indexed by WitchSchool (1..4)
+    bool witch_spells_verified_with_hp_id_ = false;
     uint64_t last_witch_magic_ms_ = 0;
+    uint64_t last_witch_magic_attempt_ms_ = 0;
+    uint64_t last_witch_heal_ms_ = 0;
+    uint64_t last_witch_buff_ms_ = 0;
+    uint64_t last_witch_skip_log_ms_ = 0;
+    bool witch_combat_stance_active_ = false;
+    uint64_t witch_combat_stance_enter_ms_ = 0;
+    uint64_t witch_combat_stance_exit_ms_ = 0;
+    uint64_t last_witch_stance_publish_ms_ = 0;
+    uint32_t witch_cast_style_seq_ = 0u;
+    uint32_t witch_vfx_tag_seq_ = 1u;
+
+    struct TrackedClientVfx {
+        bool active = false;
+        uint32_t host_actor_key = 0u;
+        uint32_t effect_key = 0u;
+        uint32_t tag_id = 0u;
+        uint64_t expire_ms = 0u;
+    };
+    static constexpr size_t kMaxTrackedClientVfx = 12u;
+    std::array<TrackedClientVfx, kMaxTrackedClientVfx> tracked_client_vfx_{};
+
+    struct PendingWitchSpellCast {
+        bool active = false;
+        bool conjure_spawned = false;
+        bool release_fired = false;
+        bool impact_fired = false;
+        bool prefer_support = false;
+        bool heal_spouse = false;
+        bool blessing_enabled = false;
+        WitchSchool school = WitchSchool::None;
+        WitchSpellKind kind = WitchSpellKind::None;
+        WitchCastStyle style = WitchCastStyle::ArcaneLance;
+        WitchSpellVfxSet vfx{};
+        uint16_t offense_skill_idx = kInvalidIndex16;
+        uint16_t blessing_skill_idx = kInvalidIndex16;
+        uint16_t damage_skill_idx = kInvalidIndex16;
+        uint32_t offense_skill_key = 0u;
+        uint32_t damage_skill_key = 0u;
+        uint8_t offense_exec_flags = 0u;
+        uint8_t bonus_elemental_pulses = 0u;
+        uint8_t max_aoe_targets = 4u;
+        uint8_t ward_kind = 0u;
+        uint32_t spouse_actor_key = 0u;
+        uint32_t primary_target_key = 0u;
+        uint64_t start_ms = 0u;
+        uint32_t prepare_ms = 750u;
+        uint32_t travel_ms = 450u;
+        uint64_t last_conjure_refresh_ms = 0u;
+        uint64_t last_proj_step_ms = 0u;
+        float launch_pos[3]{0.0f, 0.0f, 0.0f};
+        float target_pos[3]{0.0f, 0.0f, 0.0f};
+        uint32_t conjure_tag_primary = 0u;
+        uint32_t conjure_tag_secondary = 0u;
+        std::array<uint32_t, 3> proj_ring_tags{};
+        uint32_t proj_ring_cursor = 0u;
+        uint16_t conjure_ok_cnt = 0u;
+        uint16_t proj_ok_cnt = 0u;
+        uint16_t impact_ok_cnt = 0u;
+        uint16_t conjure_eff_idx = kInvalidIndex16;
+        uint16_t proj_eff_idx = kInvalidIndex16;
+        uint16_t impact_eff_idx = kInvalidIndex16;
+        uint8_t last_vfx_fail_stage = 0u;
+        uint8_t native_prep_clip = 0u;
+        uint8_t native_ing_clip = 1u;
+        uint8_t native_rel_clip = 2u;
+        uint8_t native_end_clip = 3u;
+        bool native_prep_played = false;
+        bool native_ing_played = false;
+        bool native_rel_played = false;
+        bool native_end_attempted = false;
+        bool native_end_played = false;
+        uint64_t native_end_played_ms = 0u;
+        uint64_t release_fired_ms = 0u;
+        uint64_t impact_fired_ms = 0u;
+    };
+    PendingWitchSpellCast active_witch_spell_{};
+    uint64_t spouse_far_since_ms_ = 0u;
+    uint64_t last_auto_warp_ms_ = 0u;
+    uint8_t auto_catchup_consecutive_warps_ = 0u;
+    uint64_t auto_catchup_respawn_due_ms_ = 0u;
+    uint64_t last_loadout_aura_ms_ = 0u;
+    uint64_t last_loadout_regen_ms_ = 0u;
+
+    bool dispatch_server_face_spouse_yaw(uint32_t spouse_actor_key, float target_yaw, uint64_t now_ms) noexcept;
+    bool dispatch_server_phase_step_spouse(
+        uint32_t spouse_actor_key, float dx_m, float dy_m, float dz_m, float target_yaw, uint64_t now_ms) noexcept;
+    void cleanup_expired_client_vfx(
+        const void* actor_mgr,
+        const uint8_t* self_player,
+        uint32_t self_actor_key,
+        uint64_t now_ms,
+        bool force_all) noexcept;
+    void cancel_active_witch_spell(
+        const void* actor_mgr,
+        const uint8_t* self_player,
+        uint32_t self_actor_key,
+        uint64_t now_ms) noexcept;
+    void step_active_witch_spell_vfx(
+        const SpouseJobsConfig& cfg,
+        const void* actor_mgr,
+        const uint8_t* self_player,
+        uint32_t self_actor_key,
+        uint32_t self_session_id,
+        uint8_t* const* actors,
+        uint32_t actor_cnt,
+        const uint8_t* spouse_client,
+        uint32_t spouse_actor_key,
+        uint64_t now_ms);
+    bool dispatch_witch_spell_server_hit(
+        const PendingWitchSpellCast& cast,
+        const void* actor_mgr,
+        const uint8_t* self_player,
+        uint32_t self_actor_key,
+        uint32_t self_session_id,
+        uint64_t now_ms,
+        bool update_attempt_ts = true);
+    void clear_witch_combat_anim_state() noexcept;
     void resolve_witch_magic_skills(const SpouseJobsConfig& cfg);
-    bool request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms);
+    void resolve_calm_detect_reaction_idx();
+    bool request_cast_witch_magic(const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms, bool prefer_support = false);
 
     // v1.10.0 Real Lip-to-Lip Kiss runtime state.
     uint64_t last_kiss_request_ms_ = 0;
@@ -673,7 +1052,7 @@ private:
         float duration_sec,
         float head_tilt_deg,
         uint64_t now_ms) noexcept;
-    void stop_lip_kiss_and_restore_hooks() noexcept;
+    void stop_lip_kiss_and_restore_hooks(bool traverse_actors = true) noexcept;
 
     // v1.13.0 Companion Mind runtime state.
     mutable std::mutex mind_mutex_;
@@ -684,16 +1063,28 @@ private:
     std::string last_mind_decision_reason_;
     uint64_t last_mind_hud_push_ms_ = 0;
     uint64_t last_mind_aggro_probe_ms_ = 0;
+    uint64_t last_panic_clear_log_ms_ = 0;
+    uint64_t last_fear_detect_log_ms_ = 0;
+    uint32_t last_logged_unblocked_ai_seen_ = 0;
+    uint32_t last_unblocked_ai_seen_actor_key_ = 0;
+    uint64_t last_combat_probe_diag_log_ms_ = 0;
+    uint64_t last_fear_restore_req_ms_ = 0;
     uint64_t mind_hold_back_until_ms_ = 0;
     bool has_seen_combat_mode_ = false;
     SpouseCombatMode last_seen_combat_mode_ = SpouseCombatMode::Fight;
     bool logged_mind_sensors_once_ = false;
     bool cutscene_suppressed_ = false;
+    bool pause_menu_active_ = false;
     uint64_t cutscene_ended_ms_ = 0;
+    uint64_t last_sim_tick_val_ = 0;
+    uint64_t last_sim_tick_change_ms_ = 0;
     uint8_t last_ui_mode_ = 0xFFu;
     uint32_t last_cutscene_id_ = 0;
     uint16_t last_quest_dialog_idx_ = kInvalidIndex16;
     WitchSchool lookup_witch_school(uint16_t char_idx) const noexcept;
+    bool is_civilian_job_spouse(uint16_t char_idx) const noexcept;
+    bool is_unarmed_civilian_spouse(uint16_t char_idx, uint32_t spouse_actor_key, const SpouseJobsConfig& cfg) const noexcept;
+    bool request_restore_civilian_fear_detect(uint64_t now_ms) noexcept;
     void record_mind_event_for_active_spouse(MindEvent ev, uint64_t now_ms) noexcept;
     void log_companion_mind_diagnostics(const SpouseJobsConfig& cfg) noexcept;
 };

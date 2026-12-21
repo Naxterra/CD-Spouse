@@ -212,6 +212,18 @@ enum class KissSequenceMode : uint8_t {
     DirectEmbrace = 2,     // Triggered directly from Hub button or KissSpouse hotkey.
 };
 
+enum class KissVariant : uint8_t {
+    ClassicEmbrace = 0,    // 5-beat tender-to-deep lip kiss with Beat 3 breath micro-part and opposite tilt flip
+    CheekCuppedDeep = 1,   // Both of her hands cup Kliff's cheeks/jawline with slow deep pull-in and warm linger
+    PlayfulDoublePeck = 2, // Two teasing alternating-tilt pecks with a warm smile, then a deeper third lingering kiss
+    PassionatePullIn = 3,  // Bold fast pull-in with her hand behind Kliff's nape, stronger tilt, and intense pulse
+    ForeheadToLips = 4,    // Intimate forehead-to-forehead shared breath first, then gliding down into a devoted kiss
+    JawlineCaressSway = 5, // Hypnotic slow lateral embrace sway with sweeping jawline/collar caress and gentle double tilt
+    Count = 6,
+};
+
+const char* kiss_variant_name(KissVariant variant) noexcept;
+
 struct KissPhaseWeights {
     float body_w = 0.0f;         // Embrace + root glide + spine facing blend [0..1]
     float kiss_w = 0.0f;         // Lip-to-lip contact + head aim + lip closure blend [0..1]
@@ -305,13 +317,14 @@ Mat4 solve_local_aim_matrix(
     float max_angle_rad,
     float weight) noexcept;
 
-// Evaluates smooth C1 quintic choreography curves for the active lip-to-lip kiss phase.
+// Evaluates smooth C1 quintic choreography curves for the active lip-to-lip kiss phase and variant.
 KissPhaseWeights evaluate_kiss_phase(
     float elapsed_sec,
     float duration_sec,
     KissSequenceMode mode,
     float cancel_elapsed_sec = -1.0f,
-    float cancel_fade_sec = 0.35f) noexcept;
+    float cancel_fade_sec = 0.35f,
+    KissVariant variant = KissVariant::ClassicEmbrace) noexcept;
 
 // Computes a shared, height- and slope-adaptive world-space lip contact anchor from both actors' live telemetry.
 KissAnchor compute_kiss_anchor(
@@ -330,7 +343,7 @@ void compute_kiss_face_basis(
     float tilt_scale = 1.0f,
     float head_nod_rad = 0.0f) noexcept;
 
-// Computes world-space embrace hand targets for player (cheek/neck caress + waist wrap) or spouse (upper chest/shoulders).
+// Computes world-space embrace hand targets for player and spouse, adapted to the active KissVariant.
 void compute_embrace_hand_targets(
     const KissAnchor& anchor,
     bool is_player,
@@ -340,7 +353,8 @@ void compute_embrace_hand_targets(
     Vec3& out_left_elbow_pole_world,
     Vec3& out_right_elbow_pole_world,
     float embrace_deepen = 0.0f,
-    float caress_phase = 0.0f) noexcept;
+    float caress_phase = 0.0f,
+    KissVariant variant = KissVariant::ClassicEmbrace) noexcept;
 
 // Lightweight, NaN-proof 2-bone analytical arm IK returning blended local UpperArm and Forearm matrices.
 TwoBoneIkSolution solve_two_bone_arm_ik(

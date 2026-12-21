@@ -2,6 +2,22 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.1.0] - 2026-12-21
+
+### Added
+- Added a stat-driven Companion RPG Loadout system (`Focus`, `Relic`, `Vestment`, and `Talisman` slots with 80 curated items sorted alphabetically, live search, scrollbar, and real 2D DDS icons loaded directly from `0012/0.pamt`) while keeping Wardrobe strictly in charge of visible female `2_phw` outfits.
+- Wired Loadout stats directly into Witch combat: Spell Power triggers up to two bonus elemental damage pulses and stronger impact VFX, Cast Speed scales spell cooldowns and prepare times, AoE bonuses expand target caps up to 8 enemies, Defense and Vestments grant native server Wards (`Active_IceShield`, `Passive_Aura_ElectricityArea`, `Passive_Effect_Burn`, and `Passive_Effect_VoidKnight_Effect`), and Talismans grant Party Rush Aura (`Skill_RushAttackBuff`) and Regeneration Aura (`Active_Recovery_HP`), while keeping each Witch locked to her own canonical spellset.
+- Added a 20 Hz ranged Witch combat AI running directly on the married `LivingTogether` Witch actor, including 4-stage spellcasting (Prepare, Release, Travel, Impact) with native `2_phw` Witch casting and locomotion animations, 6 full-body `IPoseModifier` spellcasting choreographies (`ArcaneLance`, `TempestNova`, `SkyCall`, `DualBarrage`, `RadiantBlessing`, and `VoidVortex`), and aggressive lateral Arcane Flank-Step positioning.
+- Added 6 auto-rotating `RealLipKiss` embrace variants (`ClassicEmbrace`, `CheekCuppedDeep`, `PlayfulDoublePeck`, `PassionatePullIn`, `ForeheadToLips`, and `JawlineCaressSway`).
+- Updated default `[Witch]` combat banter with fearless partner-in-crime lines.
+
+### Fixed
+- Fixed Quit to Desktop and Logout stability after combat by removing redundant party calls on `AutoCatchUp` warps, guarding uninitialized `(0, 0, 0)` sector warps, removing unmanaged animation load refs, bumping the server session epoch on `uiMode == 5` Logout, and keeping live server-actor teardown lock-safe.
+- Restored normal hostile enemy aggro while keeping married Witches from cowering or screaming by limiting `AIState` ignore-list suppression strictly to pure civilian fear and runaway events and restoring original pools on actor destruction and Logout.
+- Hardened `AutoCatchUp` with post-warp distance verification, a `force=1` retry on the player's exact tile, `SpouseWarp diag` logging, and a clean 2-tick party-leave, despawn, and re-summon recovery path when a spouse remains stuck on steep terrain.
+- Added instant post-combat offensive spell VFX cleanup and paused the Witch animation workflow cleanly while the Pause Menu is open.
+- Blocked `CreateItemAndEquip` calls on female `2_phw` spouses so incompatible player gear never strips their visible NPC mesh, and removed lazy `IconInfoManager` loads from the server worker thread.
+
 ## [2.0.0] - 2026-12-14
 
 ### Added

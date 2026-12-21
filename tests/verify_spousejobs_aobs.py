@@ -86,7 +86,7 @@ def load_pe_import_dlls(dll_path: str):
     return dlls
 
 
-def run_all(exe_path: str) -> int:
+def run_all(exe_path: str, name_filter: str = "") -> int:
     cva, code, secs = load_pe_code_and_sections(exe_path)
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     dist_dir = os.path.join(repo_root, "dist")
@@ -107,10 +107,17 @@ def run_all(exe_path: str) -> int:
         raise AssertionError(f"{label} at 0x{rva:X} is outside all PE sections")
 
     def assert_in_code(rva: int, label: str):
-        assert cva <= rva < cva + len(code), f"{label} at 0x{rva:X} is outside primary code section"
+        if cva <= rva < cva + len(code):
+            return
+        for name, va, vs, _, rs, chars in secs:
+            if name == ".ecode" and (chars & 0x20000000) != 0 and va <= rva < va + max(vs, rs):
+                return
+        raise AssertionError(f"{label} at 0x{rva:X} is outside executable code sections")
 
     def check(name: str, fn):
         nonlocal passed, failed
+        if name_filter and name_filter not in name:
+            return
         try:
             fn()
             passed += 1
@@ -214,6 +221,62 @@ def run_all(exe_path: str) -> int:
         assert code[o_spawn + 0x5C] == 0xE8
         assert_in_code(rip_rel(code, cva, o_spawn + 0x5C, 1, 5), "fn_get_active_living_together_entry")
 
+        # In-place LivingTogether Witch combat: ServerAIActorComponent::initializeAI (0x02381310)
+        # and read-only active buff inspection helper ActiveBuffElem::getBuffObj (0x02527670).
+        assert_in_code(
+            cva + find_unique(
+                code, cva,
+                "48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D AC 24 B0 FB FF FF"
+            ),
+            "fn_initialize_ai",
+        )
+        assert_in_code(
+            cva + find_unique(
+                code, cva,
+                "40 53 48 83 EC 20 0F B7 91 EA 00 00 00 48 8B D9 81 FA FF FF 00 00 74 32"
+            ),
+            "fn_get_active_buff_entry",
+        )
+        o_add_pb = find_unique(
+            code, cva,
+            "E8 ?? ?? ?? ?? 84 C0 75 51 8B 05 ?? ?? ?? ?? 4C 8D 84 24 A8 00 00 00 48"
+        )
+        assert code[o_add_pb + 0x09 : o_add_pb + 0x0B] == bytes.fromhex("8B 05")
+        assert_in_module(rip_rel(code, cva, o_add_pb + 0x09, 2, 6), "g_passive_buff_default_tag")
+        assert code[o_add_pb + 0x55] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_add_pb + 0x55, 1, 5), "fn_add_passive_skill_buff")
+
+        o_rem_pb = find_unique(
+            code, cva,
+            "E8 ?? ?? ?? ?? 84 C0 74 15 4C 8D 4C 24 20 44 8B C5 48 8D 54 24 58 48 8B"
+        )
+        assert code[o_rem_pb + 0x19] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_rem_pb + 0x19, 1, 5), "fn_remove_passive_skill_buff")
+        assert_in_code(
+            cva + find_unique(
+                code, cva,
+                "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 70 49 8B D8 4C 8B"
+            ),
+            "fn_update_share_value",
+        )
+        rva_is_weapon_out = cva + find_unique(
+            code, cva,
+            "40 53 48 83 EC 20 33 DB 39 59 50 74 22 44 8B 41 50 8B D3 45 85 C0 74 17 4C 8B 49 48"
+        )
+        assert_in_code(rva_is_weapon_out, "fn_is_weapon_out")
+
+        rva_equip_default_items = cva + find_unique(
+            code, cva,
+            "48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 78 F7 FF FF 48 81 EC 88 09 00 00 4C 8B E9"
+        )
+        assert_in_code(rva_equip_default_items, "fn_equip_default_items")
+
+        rva_change_buff_level = cva + find_unique(
+            code, cva,
+            "48 89 5C 24 20 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 F0 FE FF FF 48 81 EC 10 02 00 00 49 8B F1 41 0F B7 D8 4C 8B E1 48 8B 01 48 8B 78 08 E8"
+        )
+        assert_in_code(rva_change_buff_level, "fn_change_buff_level")
+
         o_skill = find_unique(
             code, cva,
             "49 8B 4F 68 C6 44 24 28 01 C6 44 24 20 01 41 B1 01 4C 8D 45 7F 48 8D 55 8F 48 8B 89 F0 00 00 00 E8"
@@ -292,7 +355,30 @@ def run_all(exe_path: str) -> int:
             "48 8B 07 48 8B 48 08 48 8B 49 68 41 B0 0E 48 8B 54 24 28 48 8B 89 90 00 00 00 E8 ?? ?? ?? ??"
         )
         assert code[o_copy + 0x1A] == 0xE8
-        assert_in_code(rip_rel(code, cva, o_copy + 0x1A, 1, 5), "fn_copy_aggro")
+        rva_copy = rip_rel(code, cva, o_copy + 0x1A, 1, 5)
+        assert_in_code(rva_copy, "fn_copy_aggro")
+        off_copy_fn = rva_copy - cva
+        for rel_off, lbl in ((0xCE, "fn_collect_aggro_list"), (0x30A, "fn_pa_pre_free"), (0x324, "fn_pa_free_a"), (0x32B, "fn_pa_free_b")):
+            assert code[off_copy_fn + rel_off] == 0xE8, f"Expected E8 call at fn_copy_aggro+0x{rel_off:X} ({lbl})"
+            assert_in_code(rip_rel(code, cva, off_copy_fn + rel_off, 1, 5), lbl)
+
+        o_clear_det = find_unique(
+            code, cva,
+            "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 C0 48 81 EC 40 01 00 00 "
+            "44 0F B6 FA 48 8B F1 48 8B 41 08 48 8D 50 08 33 FF 48 85 C0 48 0F 44 D7 41 B0 01 48 8B 12 "
+            "48 8D 4C 24 20 E8 ?? ?? ?? ?? 90 8B 5E 18 44 0F B6 6E 6B"
+        )
+        assert_in_code(cva + o_clear_det, "fn_clear_detect_target")
+
+        o_dr_mgr = find_unique(
+            code, cva,
+            "0F B6 C0 41 0F A3 C7 0F 82 ?? ?? ?? ?? 0F B7 9D 20 01 00 00 8B D3 "
+            "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 3D"
+        )
+        assert code[o_dr_mgr + 0x16 : o_dr_mgr + 0x19] == bytes.fromhex("48 8B 0D")
+        assert code[o_dr_mgr + 0x1D] == 0xE8
+        assert_writable(rip_rel(code, cva, o_dr_mgr + 0x16, 3, 7), "g_detect_reaction_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_dr_mgr + 0x1D, 1, 5), "fn_get_detect_reaction_info")
 
         o_ride = find_unique(
             code, cva,
@@ -336,6 +422,53 @@ def run_all(exe_path: str) -> int:
         assert_in_code(rip_rel(code, cva, o_pfollow + 0x0B, 1, 5), "fn_make_ai_event_key")
         assert_in_code(rip_rel(code, cva, o_pfollow + 0x1A, 1, 5), "fn_init_ai_event_payload")
         assert_in_code(rip_rel(code, cva, o_pfollow + 0x48, 1, 5), "fn_send_actor_ai_event")
+
+        fear_pats = [
+            "8B 95 9C 0C 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 74 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 7C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 84 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 A4 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 94 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 9C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 64 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 6C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 74 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 84 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 2C 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 34 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 FC 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 04 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 0C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 1C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 C4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 CC 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 74 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 EC 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 24 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 44 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 4C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 2C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 34 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 74 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 04 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 9C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 5C 10 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 D4 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+            "8B 95 4C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D",
+        ]
+        for idx_fp, fp in enumerate(fear_pats):
+            o_fp = find_unique(code, cva, fp)
+            assert code[o_fp + 6 : o_fp + 9] == bytes.fromhex("48 8D 0D")
+            assert_writable(rip_rel(code, cva, o_fp + 6, 3, 7), f"g_fear_ai_event_descs[{idx_fp}]")
+
+        o_ac_wout = find_unique(code, cva, "8B 95 D0 08 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 25")
+        assert code[o_ac_wout + 6 : o_ac_wout + 9] == bytes.fromhex("48 8D 0D")
+        assert_writable(rip_rel(code, cva, o_ac_wout + 6, 3, 7), "g_ac_ev_weapon_out")
+
+        o_ac_shake = find_unique(code, cva, "8B 95 08 09 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 25")
+        assert code[o_ac_shake + 6 : o_ac_shake + 9] == bytes.fromhex("48 8D 0D")
+        assert_writable(rip_rel(code, cva, o_ac_shake + 6, 3, 7), "g_ac_ev_attack_shake_nearby")
 
     def test_spouse_wardrobe_part_prefab_aobs_resolve_uniquely():
         o_app = find_unique(
@@ -400,6 +533,29 @@ def run_all(exe_path: str) -> int:
         )
         assert_in_code(cva + o_sell, "fn_npc_sell_store_on_open")
 
+        o_store_exec = find_unique(
+            code, cva,
+            "48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 60 FE FF FF"
+        )
+        assert_in_code(cva + o_store_exec, "fn_npc_store_buy_sell_exec")
+
+        o_store_val = find_unique(
+            code, cva,
+            "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 D9 48 81 EC A0 00 00 00 49 8B D9"
+        )
+        assert_in_code(cva + o_store_val, "fn_store_validate")
+        assert code[o_store_val + 0x46 : o_store_val + 0x48] == bytes.fromhex("8B 05")
+        assert code[o_store_val + 0x186 : o_store_val + 0x188] == bytes.fromhex("8B 05")
+        assert_writable(rip_rel(code, cva, o_store_val + 0x46, 2, 6), "g_store_err_field")
+        assert_writable(rip_rel(code, cva, o_store_val + 0x186, 2, 6), "g_store_err_stage")
+
+        o_stage_ti = find_unique(
+            code, cva,
+            "48 8B 89 80 00 00 00 48 85 C9 74 4A 48 8B 01 FF 50 08 48 8B D8 E8 ?? ?? ?? ??"
+        )
+        assert code[o_stage_ti + 0x15] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_stage_ti + 0x15, 1, 5), "fn_get_stage_type_info")
+
         o_sock = find_unique(
             code, cva,
             "48 89 5C 24 08 57 48 83 EC 50 48 8B F9 C7 44 24 20 00 00 00 00 83 7A 08 00 0F 84 ?? ?? ?? ?? 48 8B 1A 48 8B 43 08 48 8B 50 68 48 8B 42 20 0F B7 50 30 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 43 08 8B 58 60 48 8B 40 68 48 8B 48 20 0F B7 41 30 66 89 87 18 04 00 00"
@@ -432,6 +588,13 @@ def run_all(exe_path: str) -> int:
             "48 89 5C 24 08 57 48 81 EC 90 00 00 00 48 8B FA 48 8B D9 48 85 D2 0F 84"
         )
         assert_in_code(cva + o_is_open, "fn_is_ui_view_open")
+
+        o_reg_wh = find_unique(
+            code, cva,
+            "0F B7 95 F0 01 00 00 48 8D 4C 24 60 E8 ?? ?? ?? ?? B8 FF FF 00 00 0F B7 5C 24 60 66 3B C3"
+        )
+        assert code[o_reg_wh + 0x0C] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_reg_wh + 0x0C, 1, 5), "fn_region_to_warehouse_key")
 
         o_ls = find_unique(
             code, cva,
@@ -498,6 +661,7 @@ def run_all(exe_path: str) -> int:
         assert_in_module(rip_rel(code, cva, o_hp_setup + 0x25, 3, 7), "g_time_offset")
         assert_in_code(rip_rel(code, cva, o_hp_setup + 0x37, 1, 5), "fn_get_tick_time")
         assert_in_module(rip_rel(code, cva, o_hp_setup + 0x3F, 3, 7), "g_stat_config")
+        assert_in_module(rip_rel(code, cva, o_hp_setup + 0x4A, 4, 8), "g_stat_config_alt")
 
         o_hp_calls = find_unique(
             code, cva,
@@ -549,6 +713,240 @@ def run_all(exe_path: str) -> int:
                     for tok in forbidden:
                         assert tok not in txt, f"Forbidden API '{tok}' found in {fn}"
 
+    def test_fear_ai_event_descriptor_aobs_resolve_uniquely():
+        fear_pats = [
+            ("ai_ev_enter_danger_area",          "8B 95 A4 0C 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_runaway",           "8B 95 7C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_warning_fear",      "8B 95 84 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_fear",              "8B 95 8C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_approach_fear",     "8B 95 AC 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_fear_indirect",     "8B 95 9C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_warn_fear_indirect","8B 95 A4 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_runaway",            "8B 95 6C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_warning_fear",       "8B 95 74 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_fear",               "8B 95 7C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_approach_fear",      "8B 95 8C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_fear_indirect",      "8B 95 34 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_warn_fear_indirect", "8B 95 3C 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_runaway",        "8B 95 04 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_warning_fear",   "8B 95 0C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_fear",           "8B 95 14 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_approach_fear",  "8B 95 24 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_fear_indirect",  "8B 95 CC 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_warn_fear_ind",  "8B 95 D4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_battle_alarm_start",         "8B 95 7C 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_area",               "8B 95 EC 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_warning",           "8B 95 24 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_attack",            "8B 95 44 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_attack_reaction",   "8B 95 4C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_projectile_react",  "8B 95 2C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_projectile_strong", "8B 95 34 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_help_witness",      "8B 95 74 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_warning",            "8B 95 04 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_warning",        "8B 95 9C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_impact_around",              "8B 95 5C 10 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_evade_trigger",              "8B 95 D4 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_battle",            "8B 95 4C 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_must_battle",       "8B 95 44 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_battle",         "8B 95 DC 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_must_battle",    "8B 95 D4 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_battle",             "8B 95 44 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_must_battle",        "8B 95 3C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning",                    "8B 95 84 0D 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_battle_damage",              "8B 95 EC 0A 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_battle_hit",                 "8B 95 F4 0A 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_battle_first_aggro",         "8B 95 5C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_relay_battle_start",         "8B 95 C4 18 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_search_deadbody",   "8B 95 BC 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_search_deadbody",    "8B 95 9C 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_search_deadbody","8B 95 34 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_help_ally",         "8B 95 94 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_help_ally",          "8B 95 84 13 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_help_ally",      "8B 95 1C 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_battle_knockout",            "8B 95 2C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_assassination",     "8B 95 3C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_criminal",          "8B 95 5C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_criminal_once",     "8B 95 64 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_buff",              "8B 95 8C 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detected_buff_strong",       "8B 95 94 12 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_buff",               "8B 95 24 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_warning_buff_strong",        "8B 95 2C 14 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_buff",           "8B 95 BC 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_buff_strong",    "8B 95 C4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_detect_done_attention",      "8B 95 F4 15 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_focus_char_start",           "8B 95 4C 0B 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_platform_shaken",            "8B 95 34 11 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_evade_stable_posture",       "8B 95 74 10 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_evade_blocked_area",         "8B 95 E4 17 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+            ("ai_ev_reaction_try_evade_path",    "8B 95 34 08 00 00 48 8D 0D ?? ?? ?? ?? 41 B0 01 E8 ?? ?? ?? ?? 4C 8D"),
+        ]
+        seen = set()
+        for label, pat in fear_pats:
+            o = find_unique(code, cva, pat)
+            assert code[o + 6 : o + 9] == bytes.fromhex("48 8D 0D")
+            desc = rip_rel(code, cva, o + 6, 3, 7)
+            assert_writable(desc, label)
+            assert desc not in seen, f"Duplicate descriptor 0x{desc:X} for {label}"
+            seen.add(desc)
+
+    def test_witch_client_vfx_aobs_resolve_uniquely():
+        o_vfx1 = find_unique(
+            code, cva,
+            "48 8D 8D B0 01 00 00 E8 ?? ?? ?? ?? 90 41 0F B7 17 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "4C 8B 0D ?? ?? ?? ?? 48 85 C0 4C 0F 45 C8 4C 8B C7 48 8D 8D B0 01 00 00 E8 ?? ?? ?? ?? "
+            "48 8D 44 24 48 48 89 44 24 20 4C 8D 0D ?? ?? ?? ?? 4C 8D 44 24 58 48 8D 54 24 48 "
+            "48 8D 8D B0 01 00 00 E8 ?? ?? ?? ??"
+        )
+        assert code[o_vfx1 + 0x07] == 0xE8
+        assert code[o_vfx1 + 0x11 : o_vfx1 + 0x14] == bytes.fromhex("48 8B 0D")
+        assert code[o_vfx1 + 0x18] == 0xE8
+        assert code[o_vfx1 + 0x35] == 0xE8
+        assert code[o_vfx1 + 0x5C] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_vfx1 + 0x07, 1, 5), "fn_effect_desc_ctor")
+        assert_writable(rip_rel(code, cva, o_vfx1 + 0x11, 3, 7), "g_effect_info_mgr")
+        assert_in_code(rip_rel(code, cva, o_vfx1 + 0x18, 1, 5), "fn_get_effect_info_by_idx")
+        assert_in_code(rip_rel(code, cva, o_vfx1 + 0x35, 1, 5), "fn_effect_desc_init_from_info")
+        assert_in_code(rip_rel(code, cva, o_vfx1 + 0x5C, 1, 5), "fn_effect_desc_set_transform")
+
+        o_vfx2 = find_unique(
+            code, cva,
+            "E8 ?? ?? ?? ?? C6 85 10 02 00 00 00 8B 03 89 45 10 33 DB 89 5D 14 "
+            "48 8B 44 24 50 48 8B 08 48 8D 55 10 48 8B 49 60 E8 ?? ?? ?? ??"
+        )
+        assert code[o_vfx2 + 0x26] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_vfx2 + 0x26, 1, 5), "fn_client_add_effect_entry")
+
+        o_vfx3 = find_unique(
+            code, cva,
+            "48 8D 4D 28 E8 ?? ?? ?? ?? EB 46 49 8D 42 08 48 85 C0 0F 84 0D FF FF FF "
+            "BA FF FF 00 00 0F B7 CA 66 3B 10 66 0F 45 08 E9 ?? ?? ?? ?? "
+            "48 8B 44 24 50 48 8B 00 48 8B 48 60 48 85 C9 74 12 "
+            "48 8D 53 0C 48 03 D6 41 B1 01 45 33 C0 E8 ?? ?? ?? ??"
+        )
+        assert code[o_vfx3 + 0x04] == 0xE8
+        assert code[o_vfx3 + 0x4A] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_vfx3 + 0x04, 1, 5), "fn_effect_desc_dtor")
+        assert_in_code(rip_rel(code, cva, o_vfx3 + 0x4A, 1, 5), "fn_client_remove_effect")
+
+        o_vfx4 = find_unique(
+            code, cva,
+            "49 8B 46 68 4C 8B 60 60 41 8B 54 24 58 41 39 54 24 5C 77 0A 49 8D 4C 24 50 E8 ?? ?? ?? ?? "
+            "41 8B 44 24 58 48 69 C8 E8 01 00 00 49 03 4C 24 50 48 8D 95 F0 05 00 00 E8 ?? ?? ?? ?? "
+            "41 FF 44 24 58 49 8B 4C 24 08 48 8B 01 41 B0 01 B2 05 FF 90 B0 01 00 00"
+        )
+        assert code[o_vfx4 + 0x19] == 0xE8
+        assert code[o_vfx4 + 0x36] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_vfx4 + 0x19, 1, 5), "fn_effect_vec_grow_50")
+        assert_in_code(rip_rel(code, cva, o_vfx4 + 0x36, 1, 5), "fn_effect_desc_move_ctor")
+
+    def test_witch_native_anim_aobs_resolve_uniquely():
+        o_na1 = find_unique(
+            code, cva,
+            "48 8B 05 ?? ?? ?? ?? 48 8B 48 18 48 8B 99 18 10 00 00 48 8D 55 30 48 8D 4D 48 "
+            "E8 ?? ?? ?? ?? 90 C6 44 24 28 01 44 88 7C 24 20 45 0F B6 CC 4C 8D 45 48 "
+            "48 8D 55 E0 48 8B CB E8 ?? ?? ?? ?? 90 48 8D 45 48 48 89 45 E8 48 8D 4D 48 "
+            "E8 ?? ?? ?? ?? 45 0F B6 7E 38 48 8B 5D E0 48 85 DB 74 12 41 80 FF 02 7D 0C "
+            "41 0F B6 D7 48 8B CB E8 ?? ?? ?? ?? "
+            "49 8B 4E 30 48 85 C9 74 0F 41 0F B6 56 38 80 FA 02 7D 05 E8 ?? ?? ?? ??"
+        )
+        assert code[o_na1 + 0x00 : o_na1 + 0x03] == bytes.fromhex("48 8B 05")
+        assert code[o_na1 + 0x1A] == 0xE8
+        assert code[o_na1 + 0x39] == 0xE8
+        assert code[o_na1 + 0x4B] == 0xE8
+        assert code[o_na1 + 0x6B] == 0xE8
+        assert code[o_na1 + 0x83] == 0xE8
+        assert_writable(rip_rel(code, cva, o_na1 + 0x00, 3, 7), "g_resource_root")
+        assert_in_code(rip_rel(code, cva, o_na1 + 0x1A, 1, 5), "fn_make_pa_path")
+        assert_in_code(rip_rel(code, cva, o_na1 + 0x39, 1, 5), "fn_anim_mgr_load")
+        assert_in_code(rip_rel(code, cva, o_na1 + 0x4B, 1, 5), "fn_pa_path_dtor")
+        assert_in_code(rip_rel(code, cva, o_na1 + 0x6B, 1, 5), "fn_anim_res_add_load_ref")
+        assert_in_code(rip_rel(code, cva, o_na1 + 0x83, 1, 5), "fn_anim_res_remove_load_ref")
+
+        o_na3 = find_unique(
+            code, cva,
+            "48 8D 4C 24 70 E8 ?? ?? ?? ?? 90 C6 44 24 70 00 48 8B 87 10 02 00 00 48 85 C0 74 06 "
+            "80 78 15 01 75 39 48 8B 8F A8 00 00 00 48 8B 41 18 48 89 44 24 30 48 8B 41 20 48 89 44 24 38 "
+            "0F B6 41 28 48 8B 4C C4 30 48 8B 41 68 48 85 C0 74 23 80 78 15 01 74 1D 48 8B CF E8 ?? ?? ?? ?? "
+            "41 B0 01 48 8D 54 24 70 48 8B 8F 10 02 00 00 E8 ?? ?? ?? ?? 90 48 8D 45 F8 48 89 85 E0 00 00 00 "
+            "48 8D 4D F8 E8 ?? ?? ?? ??"
+        )
+        assert code[o_na3 + 0x05] == 0xE8
+        assert code[o_na3 + 0x56] == 0xE8
+        assert code[o_na3 + 0x6A] == 0xE8
+        assert code[o_na3 + 0x7F] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_na3 + 0x05, 1, 5), "fn_play_anim_desc_ctor")
+        assert_in_code(rip_rel(code, cva, o_na3 + 0x56, 1, 5), "fn_char_scene_ensure_anim_ctrl")
+        assert_in_code(rip_rel(code, cva, o_na3 + 0x6A, 1, 5), "fn_anim_ctrl_play")
+        assert_in_code(rip_rel(code, cva, o_na3 + 0x7F, 1, 5), "fn_counted_ptr_release")
+        o_na4 = find_unique(
+            code,
+            "native_anim_sub210_play",
+            "48 8B 89 10 02 00 00 45 0F B6 4F 18 45 8B C2 48 8D 55 80 48 8B 89 10 02 00 00 E8 ?? ?? ?? ??",
+        )
+        assert code[o_na4 + 0x1A] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_na4 + 0x1A, 1, 5), "fn_anim_sub210_play")
+
+    def test_witch_combat_ally_spawn_type1_aobs_resolve_uniquely():
+        o_alloc = find_unique(
+            code, cva,
+            "BA 10 00 00 00 B9 18 05 00 00 41 80 7D 00 00 74 07 E8 ?? ?? ?? ?? EB 05 E8 ?? ?? ?? ?? 48 8B D8 48 85 C0"
+        )
+        assert code[o_alloc + 0x11] == 0xE8
+        assert code[o_alloc + 0x18] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_alloc + 0x11, 1, 5), "fn_pa_alloc_a")
+        assert_in_code(rip_rel(code, cva, o_alloc + 0x18, 1, 5), "fn_pa_alloc_b")
+
+        o_pos = find_unique(
+            code, cva,
+            "4C 8D 85 04 01 00 00 48 8D 95 14 01 00 00 48 8B CB E8 ?? ?? ?? ?? 41 8B 16 48 8B CB E8 ?? ?? ?? ?? "
+            "48 8B 4D 38 8B 41 60 89 83 F0 03 00 00"
+        )
+        assert code[o_pos + 0x11] == 0xE8
+        assert code[o_pos + 0x1C] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_pos + 0x11, 1, 5), "fn_spawn_param_set_pos")
+        assert_in_code(rip_rel(code, cva, o_pos + 0x1C, 1, 5), "fn_spawn_param_set_char_key")
+
+        o_ctor = find_unique(
+            code, cva,
+            "4C 8B DC 49 89 5B 18 49 89 53 10 49 89 4B 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B F9 "
+            "48 8D 05 ?? ?? ?? ?? 48 89 01 41 BE FF FF 00 00"
+        )
+        assert_in_code(cva + o_ctor, "fn_spawn_param_ctor")
+
+        o_field = find_unique(
+            code, cva,
+            "48 89 54 24 10 53 48 83 EC 30 48 8B DA C7 44 24 20 00 00 00 00 48 8B 41 68 48 8B 88 A0 01 00 00 "
+            "48 81 C1 18 05 00 00 E8 ?? ?? ?? ??"
+        )
+        assert_in_code(cva + o_field, "fn_get_server_field")
+
+        o_ref = find_unique(
+            code, cva,
+            "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B F1 80 79 10 00 74 74 48 8B 79 08 80 79 11 00 "
+            "75 0E 48 8B 07 48 8B CF FF 50 08"
+        )
+        assert_in_code(cva + o_ref, "fn_actor_ref_dtor")
+
+        o_out = find_unique(
+            code, cva,
+            "48 8D 4D 30 E8 ?? ?? ?? ?? 90 48 89 7D 20 48 8D 45 20 48 89 45 E0 44 89 65 E8 48 8B 4D 10 48 8B 01 "
+            "4C 8D 4D 30 4C 8D 45 E0 48 8D 54 24 60 FF 90 88 00 00 00 8B 00 85 C0 74 0F 41 89 45 00 "
+            "48 8D 4D 30 E8 ?? ?? ?? ??"
+        )
+        assert code[o_out + 0x04] == 0xE8
+        assert code[o_out + 0x42] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_out + 0x04, 1, 5), "fn_out_actor_vec_init")
+        assert_in_code(rip_rel(code, cva, o_out + 0x42, 1, 5), "fn_out_actor_vec_dtor")
+
+        o_desp = find_unique(
+            code, cva,
+            "44 8B 0D ?? ?? ?? ?? 41 B0 02 48 8D 94 24 10 01 00 00 48 8B CD E8 ?? ?? ?? ?? 44 89 3E"
+        )
+        assert code[o_desp : o_desp + 3] == bytes.fromhex("44 8B 0D")
+        assert code[o_desp + 0x15] == 0xE8
+        assert_in_module(rip_rel(code, cva, o_desp, 3, 7), "g_unspawn_reason_ptr")
+        assert_in_code(rip_rel(code, cva, o_desp + 0x15, 1, 5), "fn_server_actor_despawn")
+
     def test_spousejobs_asi_static_crt_and_safe_load_unload():
         asi_path = os.path.join(dist_dir, "NaxSpouseJobs.asi")
         assert os.path.exists(asi_path), f"Built ASI not found: {asi_path}"
@@ -589,6 +987,10 @@ def run_all(exe_path: str) -> int:
     check("real_lip_kiss_pose_modifier_aobs_resolve_uniquely", test_real_lip_kiss_pose_modifier_aobs_resolve_uniquely)
     check("companion_mind_hp_weather_and_time_aobs_resolve_uniquely", test_companion_mind_hp_weather_and_time_aobs_resolve_uniquely)
     check("cutscene_and_quest_dialog_detection_aobs_resolve_uniquely", test_cutscene_and_quest_dialog_detection_aobs_resolve_uniquely)
+    check("fear_ai_event_descriptor_aobs_resolve_uniquely", test_fear_ai_event_descriptor_aobs_resolve_uniquely)
+    check("witch_client_vfx_aobs_resolve_uniquely", test_witch_client_vfx_aobs_resolve_uniquely)
+    check("witch_native_anim_aobs_resolve_uniquely", test_witch_native_anim_aobs_resolve_uniquely)
+    check("witch_combat_ally_spawn_type1_aobs_resolve_uniquely", test_witch_combat_ally_spawn_type1_aobs_resolve_uniquely)
     check("spousejobs_source_contains_zero_code_patching_apis", test_spousejobs_source_contains_zero_code_patching_apis)
     check("spousejobs_asi_static_crt_and_safe_load_unload", test_spousejobs_asi_static_crt_and_safe_load_unload)
 
@@ -598,6 +1000,9 @@ def run_all(exe_path: str) -> int:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: verify_spousejobs_aobs.py <path-to-CrimsonDesert.exe>")
+        print("Usage: verify_spousejobs_aobs.py <path-to-CrimsonDesert.exe> [--filter <substr>]")
         sys.exit(2)
-    sys.exit(run_all(sys.argv[1]))
+    flt = ""
+    if len(sys.argv) >= 4 and sys.argv[2] == "--filter":
+        flt = sys.argv[3]
+    sys.exit(run_all(sys.argv[1], flt))

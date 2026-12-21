@@ -799,6 +799,50 @@ bool SpouseWardrobeOverlay::resolve_item_icon(
     return icon_archive_.resolve_icon_for_part(item.name, slot, out_key, out_exact);
 }
 
+bool SpouseWardrobeOverlay::resolve_gear_icon(const GearUiItem& item, std::string& out_key) const {
+    out_key.clear();
+    if (!icon_archive_.is_open()) {
+        return false;
+    }
+    if (!item.icon_key.empty() && icon_archive_.has_icon_key(item.icon_key)) {
+        out_key = item.icon_key;
+        return true;
+    }
+    if (!item.internal_name.empty()) {
+        std::string low = item.internal_name;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string prefixes[2] = {"itemicon_", "cd_itemicon_"};
+        for (const std::string& pfx : prefixes) {
+            const std::string direct = pfx + low;
+            if (icon_archive_.has_icon_key(direct)) {
+                out_key = direct;
+                return true;
+            }
+            // Strip trailing tier/variant suffix (_i, _ii, _iii, _iv, _v, _vi, _vii, _viii, _01, _02, etc.)
+            const size_t us = low.rfind('_');
+            if (us != std::string::npos && us >= 4u) {
+                const std::string base = pfx + low.substr(0, us);
+                if (icon_archive_.has_icon_key(base)) {
+                    out_key = base;
+                    return true;
+                }
+            }
+        }
+    }
+    // Clean category fallback icon so Gear cards never show a leather glove for weapons.
+    if (selected_gear_cat_ == GearCategory::Weapon) {
+        return false;
+    }
+    WardrobeSlot fallback_slot = WardrobeSlot::UpperBody;
+    switch (selected_gear_cat_) {
+        case GearCategory::Offhand: fallback_slot = WardrobeSlot::Cloak; break;
+        case GearCategory::Armor: fallback_slot = WardrobeSlot::UpperBody; break;
+        case GearCategory::Accessory: fallback_slot = WardrobeSlot::Accessory; break;
+        default: return false;
+    }
+    return icon_archive_.resolve_slot_category_icon(fallback_slot, out_key);
+}
+
 std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector<WardrobeUiItem>& items) const {
     std::vector<int> with_preview;
     std::vector<int> without_preview;
@@ -844,39 +888,45 @@ std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector
 }
 
 void SpouseWardrobeOverlay::handle_char(wchar_t ch) {
-    if (!search_focused_ || static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
+    const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
+    if (!search_focused_ || (cur_tab != HubTab::Wardrobe && cur_tab != HubTab::Gear)) {
         return;
     }
-    if (ch >= 0x20 && ch <= 0x7E && search_query_.size() < 40u) {
-        search_query_.push_back(static_cast<char>(ch));
-        scroll_offset_ = 0;
+    std::string& q = (cur_tab == HubTab::Gear) ? gear_search_query_ : search_query_;
+    int& sc = (cur_tab == HubTab::Gear) ? gear_scroll_offset_ : scroll_offset_;
+    if (ch >= 0x20 && ch <= 0x7E && q.size() < 40u) {
+        q.push_back(static_cast<char>(ch));
+        sc = 0;
         handle_paint();
     }
 }
 
 void SpouseWardrobeOverlay::handle_keydown(unsigned int vk) {
-    if (!search_focused_ || static_cast<HubTab>(active_tab_.load(std::memory_order_acquire)) != HubTab::Wardrobe) {
+    const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
+    if (!search_focused_ || (cur_tab != HubTab::Wardrobe && cur_tab != HubTab::Gear)) {
         return;
     }
+    std::string& q = (cur_tab == HubTab::Gear) ? gear_search_query_ : search_query_;
+    int& sc = (cur_tab == HubTab::Gear) ? gear_scroll_offset_ : scroll_offset_;
     if (vk == VK_BACK) {
-        if (!search_query_.empty()) {
-            search_query_.pop_back();
-            scroll_offset_ = 0;
+        if (!q.empty()) {
+            q.pop_back();
+            sc = 0;
             handle_paint();
         }
     } else if (vk == VK_DELETE) {
-        if (!search_query_.empty()) {
-            search_query_.clear();
-            scroll_offset_ = 0;
+        if (!q.empty()) {
+            q.clear();
+            sc = 0;
             handle_paint();
         }
     } else if (vk == VK_RETURN) {
         set_search_focused(false);
         handle_paint();
     } else if (vk == VK_ESCAPE) {
-        if (!search_query_.empty()) {
-            search_query_.clear();
-            scroll_offset_ = 0;
+        if (!q.empty()) {
+            q.clear();
+            sc = 0;
         } else {
             set_search_focused(false);
         }
@@ -905,11 +955,14 @@ void SpouseWardrobeOverlay::handle_mouse_move(int x, int y) {
         const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
         const int max_scroll = (cur_tab == HubTab::Wardrobe)
             ? std::max(0, (last_filtered_count_ + kGridCols - 1) / kGridCols - kGridRows)
-            : std::max(0, kSettingsItemCount - kSettingsVisibleRows);
+            : ((cur_tab == HubTab::Gear)
+                ? std::max(0, last_filtered_count_ - 5)
+                : std::max(0, kSettingsItemCount - kSettingsVisibleRows));
         const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
         const int rel = std::clamp(y - scroll_track_top_ - scroll_drag_offset_, 0, travel);
         const int next_off = (max_scroll > 0) ? static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel) : 0;
-        int& target_scroll = (cur_tab == HubTab::Wardrobe) ? scroll_offset_ : settings_scroll_;
+        int& target_scroll = (cur_tab == HubTab::Wardrobe) ? scroll_offset_ :
+            ((cur_tab == HubTab::Gear) ? gear_scroll_offset_ : settings_scroll_);
         if (next_off != target_scroll) {
             target_scroll = std::clamp(next_off, 0, max_scroll);
             handle_paint();
@@ -973,6 +1026,10 @@ void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
         const int max_scroll = std::max(0, total_rows - kGridRows);
         scroll_offset_ = std::clamp(scroll_offset_ + step, 0, max_scroll);
         handle_paint();
+    } else if (cur_tab == HubTab::Gear) {
+        const int max_scroll = std::max(0, last_filtered_count_ - 5);
+        gear_scroll_offset_ = std::clamp(gear_scroll_offset_ + ((delta > 0) ? -1 : 1), 0, max_scroll);
+        handle_paint();
     } else if (cur_tab == HubTab::Settings) {
         const int max_scroll = std::max(0, kSettingsItemCount - kSettingsVisibleRows);
         settings_scroll_ = std::clamp(settings_scroll_ + step, 0, max_scroll);
@@ -1012,12 +1069,74 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 return;
             }
             case HitRect::Kind::NavTab:
-                if (hr.index >= 0 && hr.index <= 3) {
+                if (hr.index >= 0 && hr.index <= 4) {
                     active_tab_.store(hr.index, std::memory_order_release);
                     hover_hit_idx_ = -1;
                     handle_paint();
                 }
                 return;
+            case HitRect::Kind::GearCatTab:
+                if (hr.index >= 0 && hr.index < static_cast<int>(kGearCategoryCount)) {
+                    selected_gear_cat_ = static_cast<GearCategory>(hr.index);
+                    gear_scroll_offset_ = 0;
+                    handle_paint();
+                }
+                return;
+            case HitRect::Kind::GearRow: {
+                GearUiItem chosen{};
+                bool ok_item = false;
+                bool has_sp = false;
+                bool api_ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    has_sp = snap_.has_live_spouse;
+                    api_ok = snap_.equip_gear_api_ready;
+                    const auto& list = snap_.gear_by_cat[static_cast<size_t>(selected_gear_cat_)];
+                    if (hr.index >= 0 && hr.index < static_cast<int>(list.size())) {
+                        chosen = list[static_cast<size_t>(hr.index)];
+                        ok_item = true;
+                        switch (selected_gear_cat_) {
+                            case GearCategory::Weapon: snap_.config.spouse_weapon_item_key = chosen.item_key; break;
+                            case GearCategory::Offhand: snap_.config.spouse_offhand_item_key = chosen.item_key; break;
+                            case GearCategory::Armor: snap_.config.spouse_armor_item_key = chosen.item_key; break;
+                            case GearCategory::Accessory: snap_.config.spouse_accessory_item_key = chosen.item_key; break;
+                        }
+                        snap_.loadout_stats = compute_companion_loadout_stats(
+                            snap_.config, snap_.spouse_native_school);
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::EquipGearItem;
+                        cmd.gear_cat = static_cast<uint8_t>(selected_gear_cat_);
+                        cmd.gear_item_idx = chosen.item_idx;
+                        cmd.gear_item_key = chosen.item_key;
+                        if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    }
+                }
+                if (ok_item) {
+                    show_toast(L"Equipped " + utf8_to_wide(chosen.label), false);
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::BtnClearGearSlot: {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    switch (selected_gear_cat_) {
+                        case GearCategory::Weapon: snap_.config.spouse_weapon_item_key = 0u; break;
+                        case GearCategory::Offhand: snap_.config.spouse_offhand_item_key = 0u; break;
+                        case GearCategory::Armor: snap_.config.spouse_armor_item_key = 0u; break;
+                        case GearCategory::Accessory: snap_.config.spouse_accessory_item_key = 0u; break;
+                    }
+                    snap_.loadout_stats = compute_companion_loadout_stats(
+                        snap_.config, snap_.spouse_native_school);
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::ClearGearSlot;
+                    cmd.gear_cat = static_cast<uint8_t>(selected_gear_cat_);
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                }
+                show_toast(L"Cleared loadout slot (reverted to native defaults)", false);
+                handle_paint();
+                return;
+            }
             case HitRect::Kind::SlotTab:
                 if (hr.index >= 0 && hr.index < static_cast<int>(kWardrobeSlotCount)) {
                     selected_slot_ = static_cast<WardrobeSlot>(hr.index);
@@ -1033,13 +1152,20 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 }
                 handle_paint();
                 return;
-            case HitRect::Kind::SearchClear:
-                search_query_.clear();
+            case HitRect::Kind::SearchClear: {
+                const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
+                if (cur_tab == HubTab::Gear) {
+                    gear_search_query_.clear();
+                    gear_scroll_offset_ = 0;
+                } else {
+                    search_query_.clear();
+                    scroll_offset_ = 0;
+                }
                 set_search_focused(false);
                 hover_hit_idx_ = -1;
-                scroll_offset_ = 0;
                 handle_paint();
                 return;
+            }
             case HitRect::Kind::BtnPreviewsOnly:
                 previews_only_ = !previews_only_;
                 scroll_offset_ = 0;
@@ -1053,13 +1179,14 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 return;
             case HitRect::Kind::ScrollTrack: {
                 const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
-                const int max_scroll = (cur_tab == HubTab::Wardrobe)
+                const int max_scroll = (cur_tab == HubTab::Wardrobe || cur_tab == HubTab::Gear)
                     ? std::max(0, (last_filtered_count_ + kGridCols - 1) / kGridCols - kGridRows)
                     : std::max(0, kSettingsItemCount - kSettingsVisibleRows);
                 const int travel = std::max(1, (scroll_track_bot_ - scroll_track_top_) - scroll_thumb_h_);
                 const int rel = std::clamp(y - scroll_track_top_ - scroll_thumb_h_ / 2, 0, travel);
                 const int val = (max_scroll > 0) ? std::clamp(static_cast<int>((static_cast<int64_t>(rel) * max_scroll + travel / 2) / travel), 0, max_scroll) : 0;
                 if (cur_tab == HubTab::Wardrobe) scroll_offset_ = val;
+                else if (cur_tab == HubTab::Gear) gear_scroll_offset_ = val;
                 else settings_scroll_ = val;
                 handle_paint();
                 return;
@@ -1429,7 +1556,7 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             snap.spouse_is_witch ? L"Witch Shop & Workshop" : L"Spouse Merchant Shop", kColText);
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 26.0f, rc.right - 18.0f, rc.top + 44.0f),
             snap.spouse_is_witch
-                ? L"Buy / Sell goods, unlock sockets, embed & extract Abyss Gears"
+                ? L"Buy / Sell goods, embed & extract Abyss Gears"
                 : L"Buy or sell items directly with your married merchant spouse",
             kColMuted);
 
@@ -1439,7 +1566,6 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             pills = {
                 {L"Buy Shop",   HubActionId::OpenSpouseShop},
                 {L"Sell",       HubActionId::OpenSpouseSellShop},
-                {L"Add Socket", HubActionId::OpenWitchSocketAdd},
                 {L"Embed",      HubActionId::OpenWitchSocketEquip},
                 {L"Extract",    HubActionId::OpenWitchSocketUnequip},
             };
@@ -1993,6 +2119,217 @@ void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnap
     br->Release();
 }
 
+void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
+    auto* rt = reinterpret_cast<ID2D1DCRenderTarget*>(rt_ptr);
+    ID2D1SolidColorBrush* br = nullptr;
+    if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
+
+    auto* f_bold  = reinterpret_cast<IDWriteTextFormat*>(tf_bold_);
+    auto* f_small = reinterpret_cast<IDWriteTextFormat*>(tf_small_);
+    auto* f_tiny  = reinterpret_cast<IDWriteTextFormat*>(tf_tiny_);
+
+    auto push_hit = [&](const D2D1_RECT_F& r, HitRect::Kind k, int idx = 0) {
+        hit_rects_.push_back({static_cast<int>(r.left), static_cast<int>(r.top),
+                              static_cast<int>(r.right), static_cast<int>(r.bottom), k, idx});
+    };
+    auto is_hov = [&]() -> bool { return hover_hit_idx_ == static_cast<int>(hit_rects_.size()); };
+
+    const float x0 = kPad;
+    const float x1 = static_cast<float>(kWinW) - kPad;
+    float y = body_top + 4.0f;
+
+    // 1. Live Companion RPG Stats Summary Card
+    const auto& ls = snap.loadout_stats;
+    const float stat_h = 54.0f;
+    const D2D1_RECT_F stat_rc = D2D1::RectF(x0, y, x1, y + stat_h);
+    draw_rrect(rt, br, stat_rc, 7.0f, kColPanel, kColBorder, 1.0f);
+    const std::wstring school_w = (ls.native_school != WitchSchool::None)
+        ? utf8_to_wide(witch_school_name(ls.native_school))
+        : L"Native";
+    wchar_t line1[220]{};
+    swprintf_s(line1, L"Spellset: %ls   |   Power: %u%% (+%u pulse)   |   Haste: %u%% (%.1fs CD)   |   AoE: %u",
+        school_w.c_str(),
+        static_cast<unsigned>(ls.spell_power_pct),
+        static_cast<unsigned>(ls.bonus_elemental_pulses),
+        static_cast<unsigned>(ls.cast_speed_pct),
+        static_cast<double>(ls.effective_cooldown_ms) / 1000.0,
+        static_cast<unsigned>(ls.max_aoe_targets));
+    draw_text_d2d(rt, br, f_small, D2D1::RectF(x0 + 10.0f, y + 6.0f, x1 - 10.0f, y + 26.0f),
+        line1, kColGoldBright);
+
+    std::wstring aura_str = L"None";
+    if (ls.has_party_rush_aura && ls.has_regen_aura) aura_str = L"Party Rush + Regen";
+    else if (ls.has_party_rush_aura) aura_str = L"Party Rush";
+    else if (ls.has_regen_aura) aura_str = L"Regen";
+    wchar_t line2[220]{};
+    swprintf_s(line2, L"Ward: %ls   |   Aura: %ls   |   Defense: %u%%   |   Support: %u%% (Heal <%u%%)",
+        utf8_to_wide(loadout_ward_name(ls.active_ward)).c_str(),
+        aura_str.c_str(),
+        static_cast<unsigned>(ls.defense_pct),
+        static_cast<unsigned>(ls.support_power_pct),
+        static_cast<unsigned>(ls.heal_threshold_pct));
+    draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, y + 28.0f, x1 - 10.0f, y + 48.0f),
+        line2, kColMuted);
+    y += stat_h + 8.0f;
+
+    // 2. Slot pills: Focus | Relic | Vestment | Talisman
+    static constexpr const wchar_t* kCatLabels[4] = { L"Focus", L"Relic", L"Vestment", L"Talisman" };
+    const float pill_gap = 6.0f;
+    const float pill_w = (x1 - x0 - 3.0f * pill_gap) / 4.0f;
+    const float pill_h = 26.0f;
+    for (int c = 0; c < 4; ++c) {
+        const D2D1_RECT_F pr = D2D1::RectF(x0 + c * (pill_w + pill_gap), y, x0 + c * (pill_w + pill_gap) + pill_w, y + pill_h);
+        const bool sel = (static_cast<int>(selected_gear_cat_) == c);
+        const bool hov = is_hov();
+        draw_rrect(rt, br, pr, 6.0f, sel ? kColCardActive : (hov ? kColCardHover : kColPanel),
+            sel ? kColGoldBright : (hov ? kColGold : kColBorderDim), sel ? 1.25f : 1.0f);
+        wchar_t cbuf[64]{};
+        swprintf_s(cbuf, L"%ls (%zu)", kCatLabels[c], snap.gear_by_cat[static_cast<size_t>(c)].size());
+        draw_text_d2d(rt, br, f_tiny, pr, cbuf, sel ? kColGoldBright : (hov ? kColText : kColMuted), DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(pr, HitRect::Kind::GearCatTab, c);
+    }
+    y += pill_h + 8.0f;
+
+    // 3. Search box + Clear Slot button + Active equipped line
+    const float search_h = 26.0f;
+    const float clear_btn_w = 104.0f;
+    const D2D1_RECT_F sb = D2D1::RectF(x0, y, x1 - clear_btn_w - 8.0f, y + search_h);
+    draw_rrect(rt, br, sb, 6.0f, kColPanel, search_focused_ ? kColGoldBright : kColBorder, search_focused_ ? 1.25f : 1.0f);
+    const std::wstring q_disp = gear_search_query_.empty()
+        ? (search_focused_ ? L"|" : L"Filter loadout items by name or stat...")
+        : (utf8_to_wide(gear_search_query_) + (search_focused_ ? L"|" : L""));
+    draw_text_d2d(rt, br, f_small, D2D1::RectF(sb.left + 10.0f, sb.top, sb.right - 26.0f, sb.bottom),
+        q_disp, gear_search_query_.empty() ? kColDimText : kColText);
+    push_hit(sb, HitRect::Kind::SearchBox);
+    if (!gear_search_query_.empty()) {
+        const D2D1_RECT_F sc = D2D1::RectF(sb.right - 22.0f, sb.top + 2.0f, sb.right - 4.0f, sb.bottom - 2.0f);
+        const bool hov = is_hov();
+        draw_text_d2d(rt, br, f_tiny, sc, L"x", hov ? kColGoldBright : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(sc, HitRect::Kind::SearchClear);
+    }
+    const D2D1_RECT_F clr_rc = D2D1::RectF(x1 - clear_btn_w, y, x1, y + search_h);
+    const bool clr_hov = is_hov();
+    draw_rrect(rt, br, clr_rc, 6.0f, clr_hov ? kColCrimsonBg : kColPanel, clr_hov ? kColCrimson : kColBorderDim, 1.0f);
+    draw_text_d2d(rt, br, f_tiny, clr_rc, L"Clear Slot", clr_hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    push_hit(clr_rc, HitRect::Kind::BtnClearGearSlot);
+    y += search_h + 6.0f;
+
+    uint32_t active_key = 0u;
+    switch (selected_gear_cat_) {
+        case GearCategory::Weapon: active_key = snap.config.spouse_weapon_item_key; break;
+        case GearCategory::Offhand: active_key = snap.config.spouse_offhand_item_key; break;
+        case GearCategory::Armor: active_key = snap.config.spouse_armor_item_key; break;
+        case GearCategory::Accessory: active_key = snap.config.spouse_accessory_item_key; break;
+    }
+    const auto& items = snap.gear_by_cat[static_cast<size_t>(selected_gear_cat_)];
+    std::string active_label = "None (Native Defaults)";
+    if (active_key != 0u) {
+        for (const auto& it : items) {
+            if (it.item_key == active_key) {
+                active_label = it.label;
+                break;
+            }
+        }
+    }
+    wchar_t cur_buf[192]{};
+    swprintf_s(cur_buf, L"Equipped %ls: %ls",
+        kCatLabels[static_cast<size_t>(selected_gear_cat_)], utf8_to_wide(active_label).c_str());
+    draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 2.0f, y, x1, y + 16.0f),
+        cur_buf, active_key != 0u ? kColGold : kColMuted);
+    y += 20.0f;
+
+    // 4. Filter alphabetically sorted items by search query (matches name or stats)
+    std::string qlow = gear_search_query_;
+    for (char& ch : qlow) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    std::vector<int> filtered;
+    filtered.reserve(items.size());
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        const auto& it = items[static_cast<size_t>(i)];
+        if (!qlow.empty()) {
+            std::string hay = it.label + " " + it.subtitle;
+            for (char& ch : hay) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (hay.find(qlow) == std::string::npos) {
+                continue;
+            }
+        }
+        filtered.push_back(i);
+    }
+
+    // 5. Rich RPG Item Cards with Scrollbar (1 column, 60px tall cards with 46x46 verified 0012/0.pamt DDS icons)
+    const float footer_note_h = 20.0f;
+    const float list_y1 = body_bot - footer_note_h - 4.0f;
+    const float card_h = 58.0f;
+    const float card_gap = 5.0f;
+    const float sb_w = 10.0f;
+    const float card_x1 = x1 - sb_w - 6.0f;
+    const int visible_cards = std::max(1, static_cast<int>((list_y1 - y + card_gap) / (card_h + card_gap)));
+    last_filtered_count_ = static_cast<int>(filtered.size());
+    const int max_scroll = std::max(0, last_filtered_count_ - visible_cards);
+    gear_scroll_offset_ = std::clamp(gear_scroll_offset_, 0, max_scroll);
+
+    for (int row = 0; row < visible_cards; ++row) {
+        const int fidx = gear_scroll_offset_ + row;
+        if (fidx >= static_cast<int>(filtered.size())) break;
+        const int orig_idx = filtered[static_cast<size_t>(fidx)];
+        const float cy0 = y + static_cast<float>(row) * (card_h + card_gap);
+        if (cy0 + card_h > list_y1) break;
+        const auto& it = items[static_cast<size_t>(orig_idx)];
+        const bool sel = (active_key != 0u && it.item_key == active_key);
+        const bool hov = is_hov();
+
+        const D2D1_RECT_F card = D2D1::RectF(x0, cy0, card_x1, cy0 + card_h);
+        draw_rrect(rt, br, card, 7.0f, sel ? kColCardActive : (hov ? kColCardHover : kColCard),
+            sel ? kColGoldBright : (hov ? kColGold : kColBorderDim), (sel || hov) ? 1.35f : 1.0f);
+
+        const float icon_sz = 44.0f;
+        const float ix = x0 + 8.0f;
+        const float iy = cy0 + (card_h - icon_sz) * 0.5f;
+        const D2D1_RECT_F icon_box = D2D1::RectF(ix - 1.0f, iy - 1.0f, ix + icon_sz + 1.0f, iy + icon_sz + 1.0f);
+        draw_rrect(rt, br, icon_box, 5.0f, kColPanel, sel ? kColGold : kColBorderDim, 1.0f);
+        if (!it.icon_key.empty() && icon_archive_.has_icon_key(it.icon_key)) {
+            if (auto* bmp = reinterpret_cast<ID2D1Bitmap*>(get_or_load_d2d_icon(it.icon_key, static_cast<int>(icon_sz)))) {
+                rt->DrawBitmap(bmp, D2D1::RectF(ix, iy, ix + icon_sz, iy + icon_sz));
+            }
+        }
+
+        const float tx0 = ix + icon_sz + 12.0f;
+        const float tx1 = card_x1 - (sel ? 86.0f : 12.0f);
+        draw_text_d2d(rt, br, f_bold, D2D1::RectF(tx0, cy0 + 6.0f, tx1, cy0 + 27.0f),
+            utf8_to_wide(it.label), sel ? kColGoldBright : kColText);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(tx0, cy0 + 28.0f, tx1, cy0 + 50.0f),
+            utf8_to_wide(it.subtitle), sel ? kColGreen : kColMuted);
+
+        if (sel) {
+            const D2D1_RECT_F badge = D2D1::RectF(card_x1 - 78.0f, cy0 + 17.0f, card_x1 - 10.0f, cy0 + 41.0f);
+            draw_rrect(rt, br, badge, 5.0f, kColGreenBg, kColGreen, 1.0f);
+            draw_text_d2d(rt, br, f_tiny, badge, L"EQUIPPED", kColGreen, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        push_hit(card, HitRect::Kind::GearRow, orig_idx);
+    }
+
+    // Scrollbar
+    scroll_track_top_ = static_cast<int>(y);
+    scroll_track_bot_ = static_cast<int>(list_y1);
+    const D2D1_RECT_F track = D2D1::RectF(x1 - sb_w, y, x1, list_y1);
+    draw_rrect(rt, br, track, 4.0f, kColPanel, kColBorderDim, 0.75f);
+    push_hit(track, HitRect::Kind::ScrollTrack);
+    if (max_scroll > 0) {
+        const float track_h = list_y1 - y;
+        const float thumb_h = std::max(28.0f, track_h * (static_cast<float>(visible_cards) / static_cast<float>(last_filtered_count_)));
+        scroll_thumb_h_ = static_cast<int>(thumb_h);
+        const float thumb_y = y + (track_h - thumb_h) * (static_cast<float>(gear_scroll_offset_) / static_cast<float>(max_scroll));
+        const D2D1_RECT_F thumb = D2D1::RectF(x1 - sb_w + 1.0f, thumb_y, x1 - 1.0f, thumb_y + thumb_h);
+        draw_rrect(rt, br, thumb, 4.0f, dragging_scroll_ ? kColGoldBright : kColGoldMuted, kColGold, 0.75f);
+        push_hit(thumb, HitRect::Kind::ScrollThumb);
+    }
+
+    draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0, body_bot - footer_note_h, x1, body_bot),
+        L"Wardrobe owns visuals; Loadout boosts her native spellset with power, haste, wards & auras.",
+        kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    br->Release();
+}
+
 void SpouseWardrobeOverlay::handle_paint() {
     HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
     if (!h || !IsWindow(h)) return;
@@ -2093,21 +2430,22 @@ void SpouseWardrobeOverlay::handle_paint() {
     push_hit(close_rc, HitRect::Kind::CloseBtn);
     push_hit(D2D1::RectF(1.0f, 1.0f, static_cast<float>(kWinW) - 46.0f, kHeaderH), HitRect::Kind::TitleBar);
 
-    // Clean Crimson Desert underline tabs: Companion | Wardrobe | Settings | Hotkeys.
+    // Clean Crimson Desert underline tabs: Companion | Wardrobe | Loadout | Settings | Hotkeys.
     const int cur_tab = active_tab_.load(std::memory_order_acquire);
     struct NavDef { int id; const wchar_t* label; };
-    const NavDef navs[4] = {
+    const NavDef navs[5] = {
         {static_cast<int>(HubTab::Companion), L"Companion"},
         {static_cast<int>(HubTab::Wardrobe),  L"Wardrobe"},
+        {static_cast<int>(HubTab::Gear),      L"Loadout"},
         {static_cast<int>(HubTab::Settings),  L"Settings"},
         {static_cast<int>(HubTab::Hotkeys),   L"Hotkeys"},
     };
     const float tab_y0 = kHeaderH + 4.0f;
     const float tab_y1 = tab_y0 + kTabBarH;
-    const float tw = (static_cast<float>(kWinW) - 2.0f * kPad) / 4.0f;
+    const float tw = (static_cast<float>(kWinW) - 2.0f * kPad) / 5.0f;
     br->SetColor(kColBorderDim);
     rt->DrawLine(D2D1::Point2F(kPad, tab_y1), D2D1::Point2F(static_cast<float>(kWinW) - kPad, tab_y1), br, 1.0f);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const D2D1_RECT_F tr = D2D1::RectF(kPad + i * tw, tab_y0, kPad + (i + 1) * tw, tab_y1);
         const bool sel = (cur_tab == navs[i].id);
         const bool hov = is_hov();
@@ -2115,7 +2453,7 @@ void SpouseWardrobeOverlay::handle_paint() {
             sel ? kColGoldBright : (hov ? kColText : kColMuted), DWRITE_TEXT_ALIGNMENT_CENTER);
         if (sel) {
             br->SetColor(kColGoldBright);
-            rt->DrawLine(D2D1::Point2F(tr.left + 14.0f, tab_y1 - 1.0f), D2D1::Point2F(tr.right - 14.0f, tab_y1 - 1.0f), br, 2.0f);
+            rt->DrawLine(D2D1::Point2F(tr.left + 10.0f, tab_y1 - 1.0f), D2D1::Point2F(tr.right - 10.0f, tab_y1 - 1.0f), br, 2.0f);
         }
         push_hit(tr, HitRect::Kind::NavTab, navs[i].id);
     }
@@ -2125,6 +2463,8 @@ void SpouseWardrobeOverlay::handle_paint() {
 
     if (cur_tab == static_cast<int>(HubTab::Wardrobe)) {
         paint_wardrobe_tab(rt, snap, body_top, body_bot);
+    } else if (cur_tab == static_cast<int>(HubTab::Gear)) {
+        paint_gear_tab(rt, snap, body_top, body_bot);
     } else if (cur_tab == static_cast<int>(HubTab::Settings)) {
         paint_settings_tab(rt, snap, body_top, body_bot);
     } else if (cur_tab == static_cast<int>(HubTab::Hotkeys)) {
@@ -2143,7 +2483,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.0.0", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.1.0", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

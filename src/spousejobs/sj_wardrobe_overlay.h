@@ -2,6 +2,7 @@
 
 #include "sj_config.h"
 #include "sj_icon_loader.h"
+#include "sj_loadout.h"
 #include "sj_mind.h"
 #include "sj_wardrobe.h"
 
@@ -19,6 +20,25 @@ enum class HubTab : uint8_t {
     Companion = 1,
     Hotkeys = 2,
     Settings = 3,
+    Gear = 4,
+};
+
+enum class GearCategory : uint8_t {
+    Weapon = 0,
+    Offhand = 1,
+    Armor = 2,
+    Accessory = 3,
+};
+constexpr size_t kGearCategoryCount = 4;
+
+struct GearUiItem {
+    uint32_t item_key = 0;
+    uint16_t item_idx = kInvalidIndex16;
+    uint16_t icon_idx = kInvalidIndex16;
+    std::string label;
+    std::string subtitle;
+    std::string internal_name;
+    std::string icon_key;
 };
 
 enum class HubActionId : uint8_t {
@@ -66,6 +86,10 @@ struct WardrobeUiSnapshot {
     size_t total_catalog_parts = 0;
     SpouseJobsConfig config{};
     std::array<std::vector<WardrobeUiItem>, kWardrobeSlotCount> items_by_slot{};
+    std::array<std::vector<GearUiItem>, kGearCategoryCount> gear_by_cat{};
+    WitchSchool spouse_native_school = WitchSchool::None;
+    CompanionLoadoutStats loadout_stats{};
+    bool equip_gear_api_ready = false;
     SpouseOutfitPreset active_preset{};
     std::array<std::string, kWardrobeSlotCount> live_attached_part{};
 };
@@ -80,12 +104,17 @@ struct WardrobeUiCommand {
         ToggleConfigField = 5,
         StepConfigField = 6,
         ClearHotkeySlot = 7,
+        EquipGearItem = 8,
+        ClearGearSlot = 9,
     };
     Kind kind = Kind::SelectPart;
     WardrobeSlot slot = WardrobeSlot::UpperBody;
     HubActionId action = HubActionId::SummonSpouse;
     int field_id = 0;
     int step_delta = 0;
+    uint8_t gear_cat = 0;
+    uint16_t gear_item_idx = kInvalidIndex16;
+    uint32_t gear_item_key = 0;
     std::string part_name;
 };
 
@@ -121,6 +150,7 @@ private:
     void run_ui_loop();
     void handle_paint();
     void paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    void paint_gear_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_companion_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_settings_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
@@ -138,6 +168,7 @@ private:
     void handle_keydown(unsigned int vk);
     void set_search_focused(bool focused) noexcept;
     bool resolve_item_icon(const WardrobeUiItem& item, WardrobeSlot slot, std::string& out_key, bool& out_exact) const;
+    bool resolve_gear_icon(const GearUiItem& item, std::string& out_key) const;
     std::vector<int> build_filtered_indices(const std::vector<WardrobeUiItem>& items) const;
     void position_window();
     void step_slot_item(int delta);
@@ -172,6 +203,9 @@ private:
             HotkeyRow,
             HotkeyClear,
             TitleBar,
+            GearCatTab,
+            GearRow,
+            BtnClearGearSlot,
         };
         int left = 0;
         int top = 0;
@@ -210,9 +244,12 @@ private:
     std::vector<WardrobeUiCommand> pending_cmds_;
 
     WardrobeSlot selected_slot_ = WardrobeSlot::UpperBody;
+    GearCategory selected_gear_cat_ = GearCategory::Weapon;
     int scroll_offset_ = 0;
+    int gear_scroll_offset_ = 0;
     int settings_scroll_ = 0;
     std::string search_query_;
+    std::string gear_search_query_;
     bool search_focused_ = false;
     bool previews_only_ = true;
     bool dragging_scroll_ = false;
