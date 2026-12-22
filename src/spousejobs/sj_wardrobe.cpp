@@ -235,7 +235,7 @@ bool classify_part_prefab_name(
         slot = WardrobeSlot::LowerBody;
     } else if (has_token(low, "hand") || has_token(low, "glove") || has_token(low, "gloves")) {
         slot = WardrobeSlot::Gloves;
-    } else if (has_token(low, "foot") || has_token(low, "boot") || has_token(low, "boots") || has_token(low, "shoe")) {
+    } else if (has_token(low, "foot") || has_token(low, "boot") || has_token(low, "boots") || has_token(low, "shoe") || has_token(low, "shoes")) {
         slot = WardrobeSlot::Boots;
     } else if (has_token(low, "hel") || has_token(low, "helm") || has_token(low, "helmet") || has_token(low, "hat")) {
         slot = WardrobeSlot::Helm;

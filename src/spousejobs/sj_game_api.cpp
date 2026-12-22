@@ -23657,7 +23657,7 @@ void SpouseJobsBridge::snapshot_spouse_vanilla_parts_once(void* part_mgr, uint16
         }
     }
     std::string sample_parts;
-    for (size_t i = 0; i < attached_cnt && i < 4u; ++i) {
+    for (size_t i = 0; i < attached_cnt && i < 16u; ++i) {
         if (!sample_parts.empty()) sample_parts += ", ";
         sample_parts += attached[i].name;
         sample_parts += "[slot=" + std::to_string(attached[i].engine_slot_id) + "]";
@@ -23700,6 +23700,17 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
     };
     if (choice.mode == WardrobeSlotMode::Custom) {
         collect_part_slot_ids(choice.part_name);
+    } else if (choice.mode == WardrobeSlotMode::Hidden) {
+        // Also collect canonical engine part_slot_ids for this UI slot from the catalog so Hidden (NONE)
+        // reliably strips vanilla NPC parts occupying that engine slot even if their filename uses an unusual token.
+        for (const auto& item : wardrobe_catalog_) {
+            if (item.slot == slot) {
+                collect_part_slot_ids(item.name);
+                if (!target_engine_slot_ids.empty()) {
+                    break;
+                }
+            }
+        }
     }
     const auto oit_prev = overridden_slot_ids_by_char_idx_.find(spouse_char_idx);
     if (oit_prev != overridden_slot_ids_by_char_idx_.end()) {
