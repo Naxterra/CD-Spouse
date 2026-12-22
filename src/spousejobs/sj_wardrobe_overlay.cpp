@@ -27,7 +27,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
-constexpr int kSettingsItemCount = 40;
+constexpr int kSettingsItemCount = 41;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -2016,6 +2016,7 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L""},
         {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L""},
         {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L""},
+        {false, 31, L"Witch Ambient Idle Aura (Subtle)", c.witch_ambient_aura_idle, 0, L""},
         {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L""},
         {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L""},
         {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L""},

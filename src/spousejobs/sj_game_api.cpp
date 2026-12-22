@@ -17816,48 +17816,107 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         witch_offense_casts_in_fight_ = 0u;
     }
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
-    // Single actor-attached subtle Witch elemental aura (free_world_space=false with local offset {0,0.90,0}):
-    // spawns ONCE per actor/ward (never stacks on a timer, moves cleanly with her body, zero ground trails),
-    // and removes cleanly during kisses, cutscenes, or logout.
+    // Layered subtle Witch elemental aura (zero ground-candle projectile orbs 1001369/1001368):
+    // - Combat-only by default (completely off during idle, exploration, dialogue, kisses, and cutscenes).
+    // - Optional Settings toggle (WitchAmbientAuraIdle) enables a conservative 25-35% ambient idle glow.
+    // - Layers: (1) Silhouette Rim glow (1000578), (2) Rising Ethereal Wisps / dark shadow smoke
+    //   (1000097 / 1001054), (3) Sparse rising motes (1000523 in combat), and (4) Hand/wrist focal
+    //   accents in combat (Frost Cyan 1001039 + Electric Violet 1001676 for Wisdom/Elowen).
     if (syms_.can_spawn_client_vfx() && spouse_client != nullptr) {
+        const bool in_combat_aura = has_live_enemies || active_witch_spell_.active;
         const bool want_aura = cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
-            lstats.active_ward != LoadoutWardKind::None;
-        uint32_t aura_key = 0u;
-        float aura_scale = 0.32f;
-        switch (lstats.active_ward) {
-            case LoadoutWardKind::FrostWard: aura_key = 1001369u; aura_scale = 0.35f; break; // fx_object_projectile_c_ice_wait1 (looping frost aura)
-            case LoadoutWardKind::FlameWard: aura_key = 1000578u; aura_scale = 0.28f; break; // fx_glow_aura_b_aura1 (single looping glow)
-            case LoadoutWardKind::StormAura: aura_key = 1001368u; aura_scale = 0.35f; break; // fx_object_projectile_c_electric_wait1 (looping storm aura)
-            case LoadoutWardKind::VoidWard:  aura_key = 1000578u; aura_scale = 0.26f; break; // fx_glow_aura_b_aura1 (single looping glow, zero crows)
-            default: break;
-        }
-        if (!want_aura || aura_key == 0u) {
+            lstats.active_ward != LoadoutWardKind::None &&
+            (in_combat_aura || cfg.witch_ambient_aura_idle);
+        auto clear_layered_aura = [&]() {
             if (ambient_aura_tag_ != 0u) {
                 seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
                 ambient_aura_tag_ = 0u;
                 ambient_aura_eff_key_ = 0u;
-                ambient_aura_host_key_ = 0u;
             }
+            if (ambient_aura_wisp_tag_ != 0u) {
+                seh_remove_client_effect(syms_, spouse_client, ambient_aura_wisp_key_, ambient_aura_wisp_tag_);
+                ambient_aura_wisp_tag_ = 0u;
+                ambient_aura_wisp_key_ = 0u;
+            }
+            if (ambient_aura_mote_tag_ != 0u) {
+                seh_remove_client_effect(syms_, spouse_client, ambient_aura_mote_key_, ambient_aura_mote_tag_);
+                ambient_aura_mote_tag_ = 0u;
+                ambient_aura_mote_key_ = 0u;
+            }
+            ambient_aura_host_key_ = 0u;
+            ambient_aura_in_combat_ = false;
+        };
+        if (!want_aura) {
+            clear_layered_aura();
         } else {
-            const bool need_attach = (ambient_aura_tag_ == 0u) ||
-                (ambient_aura_eff_key_ != aura_key) ||
-                (ambient_aura_host_key_ != spouse_actor_key);
-            if (need_attach) {
-                if (ambient_aura_tag_ != 0u) {
-                    seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
-                    ambient_aura_tag_ = 0u;
-                }
-                const float local_off[3] = {0.0f, 0.90f, 0.0f};
+            // Layer 1: Soft Silhouette Rim glow (keeps face and clothing sharp, conservative scale for HDR)
+            const uint32_t rim_key = 1000578u; // fx_glow_aura_b_aura1
+            const float rim_scale = in_combat_aura ? 0.34f : 0.22f;
+            // Layer 2: Rising ethereal wisps / dark shadow smoke base
+            const uint32_t wisp_key = (lstats.active_ward == LoadoutWardKind::VoidWard)
+                ? 1001054u // fx_abyss_hand_cannon_casting (dark shadow smoke)
+                : 1000097u; // fx_common_aura_b_switch_01 (rising translucent wisps)
+            const float wisp_scale = in_combat_aura ? 0.30f : 0.19f;
+            // Layer 3: Combat-only ambient rising motes
+            const uint32_t mote_key = in_combat_aura ? 1000523u : 0u; // fx_cc_heal_b_gpu3
+            const float mote_scale = 0.24f;
+
+            const bool need_reattach = (ambient_aura_tag_ == 0u) ||
+                (ambient_aura_eff_key_ != rim_key) ||
+                (ambient_aura_wisp_key_ != wisp_key) ||
+                (ambient_aura_mote_key_ != mote_key) ||
+                (ambient_aura_host_key_ != spouse_actor_key) ||
+                (ambient_aura_in_combat_ != in_combat_aura);
+            if (need_reattach) {
+                clear_layered_aura();
+                const float torso_off[3] = {0.0f, 1.05f, 0.0f};
+                const float shoulder_off[3] = {0.0f, 1.22f, 0.0f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                const uint32_t seq = witch_vfx_tag_seq_++;
-                const uint32_t new_tag = 0x4E420000u | ((seq % 0xFFFFu) + 1u);
+                const uint32_t t_rim = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
-                        syms_, spouse_client, aura_key, new_tag, local_off, local_rot, aura_scale, false, nullptr, nullptr)) {
-                    ambient_aura_tag_ = new_tag;
-                    ambient_aura_eff_key_ = aura_key;
-                    ambient_aura_host_key_ = spouse_actor_key;
-                    ambient_aura_last_pulse_ms_ = now_ms;
+                        syms_, spouse_client, rim_key, t_rim, torso_off, local_rot, rim_scale, false, nullptr, nullptr)) {
+                    ambient_aura_tag_ = t_rim;
+                    ambient_aura_eff_key_ = rim_key;
                 }
+                const uint32_t t_wisp = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+                if (seh_spawn_client_world_effect(
+                        syms_, spouse_client, wisp_key, t_wisp, shoulder_off, local_rot, wisp_scale, false, nullptr, nullptr)) {
+                    ambient_aura_wisp_tag_ = t_wisp;
+                    ambient_aura_wisp_key_ = wisp_key;
+                }
+                if (mote_key != 0u) {
+                    const uint32_t t_mote = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+                    if (seh_spawn_client_world_effect(
+                            syms_, spouse_client, mote_key, t_mote, torso_off, local_rot, mote_scale, false, nullptr, nullptr)) {
+                        ambient_aura_mote_tag_ = t_mote;
+                        ambient_aura_mote_key_ = mote_key;
+                    }
+                }
+                ambient_aura_host_key_ = spouse_actor_key;
+                ambient_aura_in_combat_ = in_combat_aura;
+                ambient_aura_last_pulse_ms_ = now_ms;
+            }
+            // Layer 4: Combat-only Hand & Wrist Focal Accents (Frost Cyan + Electric Violet for Wisdom/Elowen)
+            if (in_combat_aura && !active_witch_spell_.active &&
+                (ambient_aura_last_pulse_ms_ == 0u ||
+                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 1200u))) {
+                const float left_hand[3]  = {-0.34f, 1.08f, 0.22f};
+                const float right_hand[3] = {0.34f, 1.08f, 0.22f};
+                const float id_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                uint32_t focal_left = 1001039u;  // Frost Cyan (fx_icearrow_casting_charge)
+                uint32_t focal_right = 1001676u; // Electric Violet/Blue (fx_lightning_cast_b_cast2)
+                switch (lstats.active_ward) {
+                    case LoadoutWardKind::FlameWard: focal_left = 1000343u; focal_right = 1000343u; break;
+                    case LoadoutWardKind::StormAura: focal_left = 1001990u; focal_right = 1001676u; break;
+                    case LoadoutWardKind::VoidWard:  focal_left = 1001054u; focal_right = 1001054u; break;
+                    case LoadoutWardKind::FrostWard:
+                    default: break;
+                }
+                const uint32_t tl = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+                const uint32_t tr = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+                seh_spawn_client_world_effect(syms_, spouse_client, focal_left, tl, left_hand, id_q, 0.30f, false, nullptr, nullptr);
+                seh_spawn_client_world_effect(syms_, spouse_client, focal_right, tr, right_hand, id_q, 0.28f, false, nullptr, nullptr);
+                ambient_aura_last_pulse_ms_ = now_ms;
             }
         }
     }
@@ -24166,26 +24225,29 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
         if (low_n == "cd_phw_00_ub_00_0163_index01" || low_n == "cd_phw_00_ub_00_0163_index02") {
             return true;
         }
-        // Filter out generic peasant/villager/commoner NPC outfits (cd_nhw_{so,no,de}_ub_0000..19999);
-        // keep all Unique Witch / Noble / Royal 20000+ NPC gowns and all playable Heroine (cd_phw_) outfits.
+        // Filter out generic regional NPC outfits (cd_nhw_{so,no,de}_ub_*) including burlap/commoner 20000+
+        // sacks such as Southern Outfit #20169 (U); keep only explicitly noble/witch/royal/sorceress NPC gowns
+        // alongside all playable Heroine (cd_phw_) outfits.
         if (low_n.rfind("cd_nhw_", 0) == 0) {
-            const size_t ub_pos = low_n.find("_ub_");
-            if (ub_pos != std::string::npos) {
-                size_t p = ub_pos + 4;
-                while (p < low_n.size() && (low_n[p] < '0' || low_n[p] > '9')) ++p;
-                unsigned long num = 0;
-                while (p < low_n.size() && low_n[p] >= '0' && low_n[p] <= '9') {
-                    num = num * 10ul + static_cast<unsigned long>(low_n[p] - '0');
-                    ++p;
+            static constexpr const char* kNobleKeepWords[] = {
+                "witch", "noble", "royal", "queen", "princess", "duchess", "lady",
+                "sorcer", "mage", "priestess", "gown", "corset", "velvet", "silk",
+                "areciel", "elowen", "bari", "lyseleah", "hexe"
+            };
+            bool keep_noble = false;
+            for (const char* kw : kNobleKeepWords) {
+                if (low_l.find(kw) != std::string::npos || low_n.find(kw) != std::string::npos) {
+                    keep_noble = true;
+                    break;
                 }
-                if (num < 20000ul) {
-                    return true;
-                }
+            }
+            if (!keep_noble) {
+                return true;
             }
         }
         static constexpr const char* kPeasantWords[] = {
             "peasant", "villager", "farmer", "commoner", "citizen", "worker",
-            "beggar", "apron", "servant", "maid", "cook", "miner", "fisherman", "rags"
+            "beggar", "apron", "servant", "maid", "cook", "miner", "fisherman", "rags", "burlap"
         };
         for (const char* w : kPeasantWords) {
             if (low_l.find(w) != std::string::npos || low_n.find(w) != std::string::npos) {
@@ -24193,12 +24255,6 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
             }
         }
         return false;
-    };
-    auto custom_witch_dress_priority = [](const std::string& name, std::string& out_label) -> int {
-        if (name == "cd_phw_00_ub_00_0170_u") { out_label = "* Crimson Sovereign (Havok)"; return 1; }
-        if (name == "cd_phw_00_ub_00_0204_u") { out_label = "* Scarlet Empress (Havok)"; return 2; }
-        if (name == "cd_phw_00_ub_00_0184_u") { out_label = "* Nocturne Train (Havok)"; return 3; }
-        return 99;
     };
     for (const auto& item : wardrobe_catalog_) {
         if (item.gender != target_gender) {
@@ -24209,19 +24265,8 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
         }
         const size_t sidx = static_cast<size_t>(item.slot);
         if (sidx < kWardrobeSlotCount) {
-            std::string display_label = item.label;
-            if (snap.spouse_is_witch && item.slot == WardrobeSlot::UpperBody) {
-                custom_witch_dress_priority(item.name, display_label);
-            }
-            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, std::move(display_label), item.icon_key});
+            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, item.label, item.icon_key});
         }
-    }
-    if (snap.spouse_is_witch) {
-        auto& tops = snap.items_by_slot[static_cast<size_t>(WardrobeSlot::UpperBody)];
-        std::stable_sort(tops.begin(), tops.end(), [&](const WardrobeUiItem& a, const WardrobeUiItem& b) {
-            std::string da, db;
-            return custom_witch_dress_priority(a.name, da) < custom_witch_dress_priority(b.name, db);
-        });
     }
 
     wardrobe_overlay_.update_snapshot(snap);

@@ -935,7 +935,12 @@ private:
     uint64_t ambient_aura_last_pulse_ms_ = 0u;
     uint32_t ambient_aura_tag_ = 0u;
     uint32_t ambient_aura_eff_key_ = 0u;
+    uint32_t ambient_aura_wisp_tag_ = 0u;
+    uint32_t ambient_aura_wisp_key_ = 0u;
+    uint32_t ambient_aura_mote_tag_ = 0u;
+    uint32_t ambient_aura_mote_key_ = 0u;
     uint32_t ambient_aura_host_key_ = 0u;
+    bool ambient_aura_in_combat_ = false;
 
     struct TrackedClientVfx {
         bool active = false;

@@ -982,26 +982,26 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
 
         case WitchSchool::Wisdom: // Elowen: Frost & Lightning
             if (is_aoe || alt) {
-                // Frost orb conjure -> glowing ice projectile -> crystalline shatter + frost ring explosion.
+                // Frost conjure -> crystalline ice surge -> shatter + frost ring explosion (zero ground-candle orbs).
                 out.conjure_key = 1001039u;           // fx_icearrow_casting_charge
-                out.conjure_secondary_key = 1001369u; // fx_object_projectile_c_ice_wait1
-                out.projectile_key = 1001369u;        // fx_object_projectile_c_ice_wait1
+                out.conjure_secondary_key = 1000523u; // fx_cc_heal_b_gpu3 (frost mist wisps)
+                out.projectile_key = 1001039u;        // fx_icearrow_casting_charge
                 out.impact_key = 1001616u;            // fx_gimmick_break_c_ice_break2
                 out.impact_secondary_key = 1000379u;  // fx_gimmick_troll_ring_a_ice1
-                out.conjure_scale = 1.35f;
-                out.projectile_scale = is_aoe ? 1.55f : 1.38f;
-                out.impact_scale = is_aoe ? 1.72f : 1.50f;
+                out.conjure_scale = 1.25f;
+                out.projectile_scale = is_aoe ? 1.45f : 1.30f;
+                out.impact_scale = is_aoe ? 1.65f : 1.45f;
                 out.arc_height_m = is_aoe ? 0.55f : 0.28f;
             } else {
-                // Crackling lightning sphere conjure -> electric bolt orb -> lightning detonation + shock burst.
+                // Electric violet/cyan conjure -> lightning arc -> detonation + shock burst (zero ground-candle orbs).
                 out.conjure_key = 1001676u;           // fx_lightning_cast_b_cast2
-                out.conjure_secondary_key = 1001368u; // fx_object_projectile_c_electric_wait1
-                out.projectile_key = 1001368u;        // fx_object_projectile_c_electric_wait1
+                out.conjure_secondary_key = 1000097u; // fx_common_aura_b_switch_01
+                out.projectile_key = 1001676u;        // fx_lightning_cast_b_cast2
                 out.impact_key = 1000681u;            // fx_lightning_exp_d_exp5
                 out.impact_secondary_key = 1000052u;  // CC_Shock_Hit2
-                out.conjure_scale = 1.35f;
-                out.projectile_scale = 1.45f;
-                out.impact_scale = 1.58f;
+                out.conjure_scale = 1.25f;
+                out.projectile_scale = 1.35f;
+                out.impact_scale = 1.52f;
                 out.arc_height_m = 0.24f;
             }
             break;

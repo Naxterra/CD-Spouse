@@ -2975,6 +2975,32 @@ TEST_CASE(witch_void_embrace_stays_grounded_exposes_whisper_window_and_banter_ha
     REQUIRE(!rt.enable_kiss_whispers);
 }
 
+TEST_CASE(witch_aura_defaults_combat_only_toggles_and_strips_projectile_orbs) {
+    auto cfg = nax::sj::default_config();
+    REQUIRE(!cfg.witch_ambient_aura_idle);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
+    REQUIRE(cfg.witch_ambient_aura_idle);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.witch_ambient_aura_idle);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
+    REQUIRE(!cfg.witch_ambient_aura_idle);
+
+    for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
+                              nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {
+        for (const auto kind : {nax::sj::WitchSpellKind::SingleTarget, nax::sj::WitchSpellKind::AoE,
+                                nax::sj::WitchSpellKind::Heal, nax::sj::WitchSpellKind::Buff}) {
+            for (uint32_t v = 0u; v < 2u; ++v) {
+                const auto vfx = nax::sj::select_witch_vfx_keys_for_school(school, kind, v);
+                REQUIRE(vfx.conjure_key != 1001369u && vfx.conjure_key != 1001368u);
+                REQUIRE(vfx.conjure_secondary_key != 1001369u && vfx.conjure_secondary_key != 1001368u);
+                REQUIRE(vfx.projectile_key != 1001369u && vfx.projectile_key != 1001368u);
+                REQUIRE(vfx.impact_key != 1001369u && vfx.impact_key != 1001368u);
+                REQUIRE(vfx.impact_secondary_key != 1001369u && vfx.impact_secondary_key != 1001368u);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

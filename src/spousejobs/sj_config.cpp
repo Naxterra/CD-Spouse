@@ -291,6 +291,7 @@ bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
         case 28: cfg.enable_mind_autonomy = !cfg.enable_mind_autonomy; break;
         case 29: cfg.mind_allow_autonomous_combat = !cfg.mind_allow_autonomous_combat; break;
         case 30: cfg.mind_allow_autonomous_affection = !cfg.mind_allow_autonomous_affection; break;
+        case 31: cfg.witch_ambient_aura_idle = !cfg.witch_ambient_aura_idle; break;
         default: return false;
     }
     cfg = clamp_config(cfg);
@@ -467,6 +468,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "syncplayeraggroinfightmode") cfg.sync_player_aggro_in_fight_mode = parse_bool(val, cfg.sync_player_aggro_in_fight_mode);
             else if (key == "enablewitchcombatmagic") cfg.enable_witch_combat_magic = parse_bool(val, cfg.enable_witch_combat_magic);
             else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
+            else if (key == "witchambientauraidle") cfg.witch_ambient_aura_idle = parse_bool(val, cfg.witch_ambient_aura_idle);
             else if (key == "witchmagiccooldownseconds") cfg.witch_magic_cooldown_seconds = parse_u32(val, cfg.witch_magic_cooldown_seconds);
             else if (key == "witchdivinepowerpercent" || key == "divinepowerpercent") cfg.witch_divine_power_percent = parse_u32(val, cfg.witch_divine_power_percent);
             else if (key == "witchpowerspellkey") cfg.witch_power_spell_key = parse_u32(val, cfg.witch_power_spell_key);
@@ -580,6 +582,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableWitchCombatMagic=" << (cfg.enable_witch_combat_magic ? 1 : 0) << "\n";
     out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
     out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";
+    out << "; Enable subtle ambient idle Witch aura outside combat (0 = combat-only by default, 1 = subtle idle glow).\n";
+    out << "WitchAmbientAuraIdle=" << (cfg.witch_ambient_aura_idle ? 1 : 0) << "\n";
     out << "WitchMagicCooldownSeconds=" << cfg.witch_magic_cooldown_seconds << "\n";
     out << "; Witch spell power, cast speed, AoE, and bonus pulse scaling percentage (100-250).\n";
     out << "WitchDivinePowerPercent=" << cfg.witch_divine_power_percent << "\n";
