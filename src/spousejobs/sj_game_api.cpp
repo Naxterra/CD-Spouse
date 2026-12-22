@@ -985,6 +985,7 @@ std::atomic<uint32_t> g_active_witch_vfx_key1{0u};
 std::atomic<uint16_t> g_active_witch_vfx_idx2{kInvalidIndex16};
 std::atomic<uint32_t> g_active_witch_vfx_key2{0u};
 std::atomic<uint64_t> g_active_witch_vfx_expire_ms{0ull};
+std::atomic<uint8_t> g_desired_witch_ambient_aura_school{0u};
 std::atomic<uint32_t> g_last_witch_vfx_applied_flag{0u};
 std::atomic<uint16_t> g_immune_dmg_skill_idx{kInvalidIndex16};
 std::atomic<uint32_t> g_immune_dmg_skill_key{0u};
@@ -8653,13 +8654,28 @@ void seh_sync_live_witch_combat_on_actor(
             spouse_actor_key, buff_diag_cnt, agbuf, ai_cur_state_hash, static_cast<unsigned>(ai_cur_state_type), bbuf);
     }
 
-    // v10: Expire temporary Witch casting VFX aura after its 2.4s pulse window so she returns to normal outside casts.
+    // Always-on Witch ambient elemental aura: Witches visibly radiate their signature elemental ward
+    // (or equipped Loadout Vestment ward) whenever active in the world; expire cleanly when suppressed.
     {
-        const uint64_t vfx_exp = g_active_witch_vfx_expire_ms.load(std::memory_order_acquire);
-        if (vfx_exp != 0ull && GetTickCount64() >= vfx_exp &&
-            g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == spouse_actor_key &&
-            buff_comp_for_apply && reinterpret_cast<uintptr_t>(buff_comp_for_apply) >= 0x10000u) {
-            seh_remove_witch_cast_vfx_on_buff_comp(syms, buff_comp_for_apply);
+        const uint8_t ambient_school = g_desired_witch_ambient_aura_school.load(std::memory_order_acquire);
+        if (ambient_school >= 1u && ambient_school <= 4u &&
+            !g_server_shutdown.load(std::memory_order_acquire) &&
+            spouse_actor != nullptr && spouse_actor_key != 0u) {
+            uint32_t default_tag = 0u;
+            __try {
+                if (syms.g_passive_buff_default_tag) {
+                    default_tag = *syms.g_passive_buff_default_tag;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            seh_pulse_witch_cast_vfx_on_spouse(syms, spouse_actor, spouse_actor_key, ambient_school, default_tag);
+        } else {
+            const uint64_t vfx_exp = g_active_witch_vfx_expire_ms.load(std::memory_order_acquire);
+            if (vfx_exp != 0ull && GetTickCount64() >= vfx_exp &&
+                g_active_witch_vfx_actor_key.load(std::memory_order_acquire) == spouse_actor_key &&
+                buff_comp_for_apply && reinterpret_cast<uintptr_t>(buff_comp_for_apply) >= 0x10000u) {
+                seh_remove_witch_cast_vfx_on_buff_comp(syms, buff_comp_for_apply);
+            }
         }
     }
 
@@ -16785,6 +16801,15 @@ uint8_t seh_collect_nearby_combat_candidates(
 bool SpouseJobsBridge::request_cast_witch_magic(
     const SpouseJobsConfig& cfg, WitchSchool school, uint64_t now_ms, bool prefer_support) {
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
+    {
+        static constexpr uint8_t kWardToSchoolAmbient[5] = {0u, 2u, 3u, 1u, 4u};
+        const uint8_t ward_u8 = static_cast<uint8_t>(lstats.active_ward);
+        const uint8_t ambient_school =
+            (cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() && ward_u8 >= 1u && ward_u8 <= 4u)
+                ? kWardToSchoolAmbient[ward_u8]
+                : 0u;
+        g_desired_witch_ambient_aura_school.store(ambient_school, std::memory_order_release);
+    }
     const int sidx = static_cast<int>(school);
     if (!cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic || sidx < 1 || sidx > 4 ||
         !syms_.can_dispatch_server_dynamic_guard() ||
@@ -17801,6 +17826,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             ? lookup_witch_school(sp_char_idx)
             : WitchSchool::None;
     if (school == WitchSchool::None) {
+        g_desired_witch_ambient_aura_school.store(0u, std::memory_order_release);
         return;
     }
     if (!witch_spells_verified_with_hp_id_ && syms_.g_stat_config) {
@@ -17816,6 +17842,15 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         witch_offense_casts_in_fight_ = 0u;
     }
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
+    {
+        static constexpr uint8_t kWardToSchoolAmbient[5] = {0u, 2u, 3u, 1u, 4u};
+        const uint8_t ward_u8 = static_cast<uint8_t>(lstats.active_ward);
+        const uint8_t ambient_school =
+            (cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() && ward_u8 >= 1u && ward_u8 <= 4u)
+                ? kWardToSchoolAmbient[ward_u8]
+                : 0u;
+        g_desired_witch_ambient_aura_school.store(ambient_school, std::memory_order_release);
+    }
     const uint64_t cd_ms = static_cast<uint64_t>(lstats.effective_cooldown_ms);
     const bool cast_cd_ready = (last_witch_magic_ms_ == 0 ||
         (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms));
