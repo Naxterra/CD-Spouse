@@ -24154,14 +24154,74 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     }
 
     const NpcGender target_gender = (snap.spouse_gender == NpcGender::Male) ? NpcGender::Male : NpcGender::Female;
+    auto is_peasant_or_duplicate_for_witch = [](const std::string& name, const std::string& label, WardrobeSlot slot) -> bool {
+        if (slot != WardrobeSlot::UpperBody) {
+            return false;
+        }
+        std::string low_n = name;
+        std::string low_l = label;
+        for (char& c : low_n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : low_l) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // Remove duplicate 0163 index clones.
+        if (low_n == "cd_phw_00_ub_00_0163_index01" || low_n == "cd_phw_00_ub_00_0163_index02") {
+            return true;
+        }
+        // Filter out generic peasant/villager/commoner NPC outfits (cd_nhw_{so,no,de}_ub_0000..19999);
+        // keep all Unique Witch / Noble / Royal 20000+ NPC gowns and all playable Heroine (cd_phw_) outfits.
+        if (low_n.rfind("cd_nhw_", 0) == 0) {
+            const size_t ub_pos = low_n.find("_ub_");
+            if (ub_pos != std::string::npos) {
+                size_t p = ub_pos + 4;
+                while (p < low_n.size() && (low_n[p] < '0' || low_n[p] > '9')) ++p;
+                unsigned long num = 0;
+                while (p < low_n.size() && low_n[p] >= '0' && low_n[p] <= '9') {
+                    num = num * 10ul + static_cast<unsigned long>(low_n[p] - '0');
+                    ++p;
+                }
+                if (num < 20000ul) {
+                    return true;
+                }
+            }
+        }
+        static constexpr const char* kPeasantWords[] = {
+            "peasant", "villager", "farmer", "commoner", "citizen", "worker",
+            "beggar", "apron", "servant", "maid", "cook", "miner", "fisherman", "rags"
+        };
+        for (const char* w : kPeasantWords) {
+            if (low_l.find(w) != std::string::npos || low_n.find(w) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto custom_witch_dress_priority = [](const std::string& name, std::string& out_label) -> int {
+        if (name == "cd_phw_00_ub_00_0170_u") { out_label = "* Crimson Sovereign (Havok)"; return 1; }
+        if (name == "cd_phw_00_ub_00_0204_u") { out_label = "* Scarlet Empress (Havok)"; return 2; }
+        if (name == "cd_phw_00_ub_00_0184_u") { out_label = "* Nocturne Train (Havok)"; return 3; }
+        return 99;
+    };
     for (const auto& item : wardrobe_catalog_) {
         if (item.gender != target_gender) {
             continue;
         }
+        if (snap.spouse_is_witch && is_peasant_or_duplicate_for_witch(item.name, item.label, item.slot)) {
+            continue;
+        }
         const size_t sidx = static_cast<size_t>(item.slot);
         if (sidx < kWardrobeSlotCount) {
-            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, item.label, item.icon_key});
+            std::string display_label = item.label;
+            if (snap.spouse_is_witch && item.slot == WardrobeSlot::UpperBody) {
+                custom_witch_dress_priority(item.name, display_label);
+            }
+            snap.items_by_slot[sidx].push_back(WardrobeUiItem{item.name, std::move(display_label), item.icon_key});
         }
+    }
+    if (snap.spouse_is_witch) {
+        auto& tops = snap.items_by_slot[static_cast<size_t>(WardrobeSlot::UpperBody)];
+        std::stable_sort(tops.begin(), tops.end(), [&](const WardrobeUiItem& a, const WardrobeUiItem& b) {
+            std::string da, db;
+            return custom_witch_dress_priority(a.name, da) < custom_witch_dress_priority(b.name, db);
+        });
     }
 
     wardrobe_overlay_.update_snapshot(snap);
