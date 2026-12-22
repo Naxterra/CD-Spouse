@@ -2938,7 +2938,7 @@ TEST_CASE(witch_daemoness_personality_never_retreats_and_triggers_jealousy_calme
     REQUIRE(j_st.jealousy < before_kiss);
 }
 
-TEST_CASE(witch_void_embrace_levitates_exposes_whisper_window_and_banter_has_jealousy_and_whispers) {
+TEST_CASE(witch_void_embrace_stays_grounded_exposes_whisper_window_and_banter_has_jealousy_and_whispers) {
     bool saw_whisper = false;
     float max_levitate = 0.0f;
     for (int i = 0; i <= 74; ++i) {
@@ -2952,7 +2952,7 @@ TEST_CASE(witch_void_embrace_levitates_exposes_whisper_window_and_banter_has_jea
             max_levitate = w.levitate_m;
         }
     }
-    REQUIRE(max_levitate >= 0.12f && max_levitate <= 0.22f);
+    REQUIRE(max_levitate == 0.0f);
     REQUIRE(saw_whisper);
 
     const auto pack = nax::sj::build_default_banter_pack();

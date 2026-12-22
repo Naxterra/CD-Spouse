@@ -671,9 +671,9 @@ KissPhaseWeights evaluate_kiss_phase(
         out.finger_curl = std::clamp(body_env * (0.82f + 0.18f * out.embrace_deepen), 0.0f, 1.0f);
         out.whisper_window = (catch_b >= 0.45f);
     } else if (variant == KissVariant::VoidEmbrace) {
-        // Signature Witch outworldly multi-beat embrace:
+        // Signature Witch grounded multi-beat embrace:
         // Slow magnetic draw-in, deep unhurried lip lock, Beat-3 breathless micro-part for a whisper,
-        // shared 16 cm anti-gravity levitation, and a deeper possessive second wave on the opposite tilt.
+        // and a deeper possessive second wave on the opposite tilt with both feet planted on the ground.
         const float wave1 = hold_env * quintic_smoothstep(0.05f, 0.16f, u) * (1.0f - quintic_smoothstep(0.36f, 0.43f, u));
         const float whisper_b = hold_env * quintic_smoothstep(0.39f, 0.46f, u) * (1.0f - quintic_smoothstep(0.51f, 0.59f, u));
         const float wave2 = hold_env * quintic_smoothstep(0.54f, 0.64f, u) * (1.0f - quintic_smoothstep(0.87f, 0.97f, u));
@@ -698,8 +698,7 @@ KissPhaseWeights evaluate_kiss_phase(
         out.embrace_deepen = std::clamp(body_env * (0.70f + 0.30f * quintic_smoothstep(0.05f, 0.42f, u)), 0.0f, 1.0f);
         out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 0.88f);
         out.finger_curl = std::clamp(body_env * (0.85f + 0.15f * out.embrace_deepen), 0.0f, 1.0f);
-        const float hover_wave = 1.0f + 0.12f * std::sin((elapsed_sec - kiss_in_start) * 1.40f);
-        out.levitate_m = std::clamp(hold_env * 0.16f * hover_wave, 0.0f, 0.22f);
+        out.levitate_m = 0.0f;
         out.whisper_window = (whisper_b >= 0.40f);
     } else {
         out.whisper_window = (breath_pause >= 0.45f);
