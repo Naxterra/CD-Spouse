@@ -184,6 +184,11 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     } else if (cfg.witch_magic_cooldown_seconds > 120u) {
         cfg.witch_magic_cooldown_seconds = 120u;
     }
+    if (cfg.witch_divine_power_percent < 100u) {
+        cfg.witch_divine_power_percent = 100u;
+    } else if (cfg.witch_divine_power_percent > 250u) {
+        cfg.witch_divine_power_percent = 250u;
+    }
     if (cfg.witch_power_spell_key > 99999999u) cfg.witch_power_spell_key = 0u;
     if (cfg.witch_wisdom_spell_key > 99999999u) cfg.witch_wisdom_spell_key = 0u;
     if (cfg.witch_goodness_spell_key > 99999999u) cfg.witch_goodness_spell_key = 0u;
@@ -463,6 +468,7 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "enablewitchcombatmagic") cfg.enable_witch_combat_magic = parse_bool(val, cfg.enable_witch_combat_magic);
             else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
             else if (key == "witchmagiccooldownseconds") cfg.witch_magic_cooldown_seconds = parse_u32(val, cfg.witch_magic_cooldown_seconds);
+            else if (key == "witchdivinepowerpercent" || key == "divinepowerpercent") cfg.witch_divine_power_percent = parse_u32(val, cfg.witch_divine_power_percent);
             else if (key == "witchpowerspellkey") cfg.witch_power_spell_key = parse_u32(val, cfg.witch_power_spell_key);
             else if (key == "witchwisdomspellkey") cfg.witch_wisdom_spell_key = parse_u32(val, cfg.witch_wisdom_spell_key);
             else if (key == "witchgoodnessspellkey") cfg.witch_goodness_spell_key = parse_u32(val, cfg.witch_goodness_spell_key);
@@ -575,6 +581,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
     out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";
     out << "WitchMagicCooldownSeconds=" << cfg.witch_magic_cooldown_seconds << "\n";
+    out << "; Witch spell power, cast speed, AoE, and bonus pulse scaling percentage (100-250).\n";
+    out << "WitchDivinePowerPercent=" << cfg.witch_divine_power_percent << "\n";
     out << "; Optional SkillInfo key overrides per Witch school (0 = auto-discover elemental spell from SkillInfo).\n";
     out << "WitchPowerSpellKey=" << cfg.witch_power_spell_key << "\n";
     out << "WitchWisdomSpellKey=" << cfg.witch_wisdom_spell_key << "\n";

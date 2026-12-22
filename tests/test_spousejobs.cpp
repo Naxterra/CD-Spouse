@@ -2817,13 +2817,14 @@ TEST_CASE(companion_loadout_catalog_icons_unique_and_slot_matched) {
 TEST_CASE(companion_loadout_stats_scale_power_haste_wards_and_preserve_native_spellset) {
     auto cfg = nax::sj::default_config();
     cfg.witch_magic_cooldown_seconds = 8u;
+    cfg.witch_divine_power_percent = 160u;
 
     const auto base = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Wisdom);
     REQUIRE(base.native_school == nax::sj::WitchSchool::Wisdom);
-    REQUIRE(base.spell_power_pct == 100u && base.cast_speed_pct == 100u);
-    REQUIRE(base.bonus_elemental_pulses == 0u && base.max_aoe_targets == 4u);
-    REQUIRE(base.effective_cooldown_ms == 8000u);
-    REQUIRE(base.active_ward == nax::sj::LoadoutWardKind::None);
+    REQUIRE(base.spell_power_pct == 160u && base.cast_speed_pct == 130u);
+    REQUIRE(base.bonus_elemental_pulses == 1u && base.max_aoe_targets == 6u);
+    REQUIRE(base.effective_cooldown_ms < 8000u && base.effective_cooldown_ms >= 2000u);
+    REQUIRE(base.active_ward == nax::sj::LoadoutWardKind::FrostWard);
     REQUIRE(!base.has_party_rush_aura && !base.has_regen_aura);
 
     // Equip high-power Emberbound Flameblade + Active Abyss Artifact + Abyssal Reaper Raiment + Hexe Marie's Signet:
@@ -2835,11 +2836,11 @@ TEST_CASE(companion_loadout_stats_scale_power_haste_wards_and_preserve_native_sp
 
     const auto built = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Wisdom);
     REQUIRE(built.native_school == nax::sj::WitchSchool::Wisdom);
-    REQUIRE(built.spell_power_pct == 235u);
-    REQUIRE(built.bonus_elemental_pulses == 2u);
-    REQUIRE(built.cast_speed_pct == 140u);
-    REQUIRE(built.effective_cooldown_ms < 6000u && built.effective_cooldown_ms >= 2500u);
-    REQUIRE(built.max_aoe_targets == 5u);
+    REQUIRE(built.spell_power_pct == 280u);
+    REQUIRE(built.bonus_elemental_pulses == 3u);
+    REQUIRE(built.cast_speed_pct == 170u);
+    REQUIRE(built.effective_cooldown_ms < 5000u && built.effective_cooldown_ms >= 2000u);
+    REQUIRE(built.max_aoe_targets == 7u);
     REQUIRE(built.active_ward == nax::sj::LoadoutWardKind::VoidWard);
     REQUIRE(built.has_party_rush_aura);
     REQUIRE(built.vfx_impact_scale_mult > 1.15f && built.vfx_impact_scale_mult <= 1.25f);
@@ -2847,11 +2848,12 @@ TEST_CASE(companion_loadout_stats_scale_power_haste_wards_and_preserve_native_sp
     REQUIRE(nax::sj::scale_witch_prepare_ms(820u, 220u) >= 520u);
     REQUIRE(nax::sj::scale_witch_prepare_ms(400u, 150u) <= 400u);
 
-    // High defense without an explicit Vestment automatically grants FrostWard barrier.
+    // Innate school-matched auras activate automatically when no Vestment overrides them.
     auto def_cfg = nax::sj::default_config();
-    nax::sj::set_config_loadout_id(def_cfg, nax::sj::LoadoutSlot::Focus, 105u);
-    const auto def_st = nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Wisdom);
-    REQUIRE(def_st.defense_pct == 115u && def_st.active_ward == nax::sj::LoadoutWardKind::FrostWard);
+    REQUIRE(nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Power).active_ward == nax::sj::LoadoutWardKind::FlameWard);
+    REQUIRE(nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Wisdom).active_ward == nax::sj::LoadoutWardKind::FrostWard);
+    REQUIRE(nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Goodness).active_ward == nax::sj::LoadoutWardKind::StormAura);
+    REQUIRE(nax::sj::compute_companion_loadout_stats(def_cfg, nax::sj::WitchSchool::Modesty).active_ward == nax::sj::LoadoutWardKind::VoidWard);
 
     // Switch to Legendary Hexe Earring and verify both Party Rush + Regen auras while preserving native school.
     nax::sj::set_config_loadout_id(cfg, nax::sj::LoadoutSlot::Focus, 104u);
@@ -2871,9 +2873,9 @@ TEST_CASE(companion_loadout_ignores_legacy_raw_item_keys_and_cross_slot_ids) {
 
     const auto stats = nax::sj::compute_companion_loadout_stats(cfg, nax::sj::WitchSchool::Power);
     REQUIRE(stats.native_school == nax::sj::WitchSchool::Power);
-    REQUIRE(stats.spell_power_pct == 100u);
-    REQUIRE(stats.cast_speed_pct == 100u);
-    REQUIRE(stats.active_ward == nax::sj::LoadoutWardKind::None);
+    REQUIRE(stats.spell_power_pct == 160u);
+    REQUIRE(stats.cast_speed_pct == 130u);
+    REQUIRE(stats.active_ward == nax::sj::LoadoutWardKind::FlameWard);
     REQUIRE(!stats.has_party_rush_aura && !stats.has_regen_aura);
     for (size_t s = 0u; s < nax::sj::kLoadoutSlotCount; ++s) {
         REQUIRE(stats.equipped_ids[s] == 0u);

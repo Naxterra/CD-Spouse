@@ -52,7 +52,8 @@ struct SpouseJobsConfig {
     // v1.7.0 Witch Spouse Elemental Combat Magic
     bool enable_witch_combat_magic = true;
     bool witch_magic_blessing_player = true;
-    uint32_t witch_magic_cooldown_seconds = 8u;
+    uint32_t witch_magic_cooldown_seconds = 5u;
+    uint32_t witch_divine_power_percent = 160u; // 100..250: scales Witch spell power, cast speed, AoE, and bonus pulses
     uint32_t witch_power_spell_key = 0u;    // 0 = auto-discover Fire spell from SkillInfo
     uint32_t witch_wisdom_spell_key = 0u;   // 0 = auto-discover Frost/Lightning spell from SkillInfo
     uint32_t witch_goodness_spell_key = 0u; // 0 = auto-discover Wind/Support spell from SkillInfo

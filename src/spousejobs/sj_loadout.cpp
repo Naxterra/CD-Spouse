@@ -180,11 +180,13 @@ CompanionLoadoutStats compute_companion_loadout_stats(
     CompanionLoadoutStats stats{};
     stats.native_school = native_school;
 
-    uint32_t power = 100u;
-    uint32_t haste = 100u;
-    uint32_t support = 100u;
-    uint32_t defense = 100u;
-    uint32_t extra_aoe = 0u;
+    const bool is_witch = (native_school != WitchSchool::None);
+    const uint32_t divine_base = is_witch ? std::clamp(cfg.witch_divine_power_percent, 100u, 250u) : 100u;
+    uint32_t power = divine_base;
+    uint32_t haste = is_witch ? (100u + (divine_base - 100u) / 2u) : 100u;
+    uint32_t support = is_witch ? (100u + (divine_base - 100u) / 3u) : 100u;
+    uint32_t defense = is_witch ? 115u : 100u;
+    uint32_t extra_aoe = is_witch ? ((divine_base >= 140u) ? 2u : 1u) : 0u;
 
     for (size_t s = 0; s < kLoadoutSlotCount; ++s) {
         const auto slot = static_cast<LoadoutSlot>(s);
@@ -211,17 +213,29 @@ CompanionLoadoutStats compute_companion_loadout_stats(
         }
     }
 
-    stats.spell_power_pct = std::clamp(power, 100u, 250u);
-    stats.cast_speed_pct = std::clamp(haste, 100u, 220u);
-    stats.support_power_pct = std::clamp(support, 100u, 220u);
-    stats.defense_pct = std::clamp(defense, 100u, 220u);
-    if (stats.active_ward == LoadoutWardKind::None && stats.defense_pct >= 115u) {
-        stats.active_ward = LoadoutWardKind::FrostWard;
+    stats.spell_power_pct = std::clamp(power, 100u, 280u);
+    stats.cast_speed_pct = std::clamp(haste, 100u, 240u);
+    stats.support_power_pct = std::clamp(support, 100u, 240u);
+    stats.defense_pct = std::clamp(defense, 100u, 240u);
+    if (stats.active_ward == LoadoutWardKind::None) {
+        if (native_school == WitchSchool::Power) {
+            stats.active_ward = LoadoutWardKind::FlameWard;
+        } else if (native_school == WitchSchool::Wisdom) {
+            stats.active_ward = LoadoutWardKind::FrostWard;
+        } else if (native_school == WitchSchool::Goodness) {
+            stats.active_ward = LoadoutWardKind::StormAura;
+        } else if (native_school == WitchSchool::Modesty) {
+            stats.active_ward = LoadoutWardKind::VoidWard;
+        } else if (stats.defense_pct >= 115u) {
+            stats.active_ward = LoadoutWardKind::FrostWard;
+        }
     }
-    stats.max_aoe_targets = static_cast<uint8_t>(std::clamp(4u + extra_aoe, 4u, 8u));
-    if (stats.spell_power_pct >= 175u) {
+    stats.max_aoe_targets = static_cast<uint8_t>(std::clamp(4u + extra_aoe, 4u, 10u));
+    if (stats.spell_power_pct >= 210u) {
+        stats.bonus_elemental_pulses = 3u;
+    } else if (stats.spell_power_pct >= 165u) {
         stats.bonus_elemental_pulses = 2u;
-    } else if (stats.spell_power_pct >= 135u) {
+    } else if (stats.spell_power_pct >= 130u) {
         stats.bonus_elemental_pulses = 1u;
     } else {
         stats.bonus_elemental_pulses = 0u;
@@ -229,7 +243,7 @@ CompanionLoadoutStats compute_companion_loadout_stats(
 
     const uint32_t base_cd_ms = std::clamp(cfg.witch_magic_cooldown_seconds, 3u, 60u) * 1000u;
     const uint32_t scaled_cd_ms = (base_cd_ms * 100u) / stats.cast_speed_pct;
-    stats.effective_cooldown_ms = std::clamp(scaled_cd_ms, 2500u, base_cd_ms);
+    stats.effective_cooldown_ms = std::clamp(scaled_cd_ms, 2000u, base_cd_ms);
 
     uint32_t heal_thresh = 72u;
     if (stats.support_power_pct >= 130u) {
