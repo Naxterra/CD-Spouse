@@ -17839,17 +17839,18 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         if (!want_aura) {
             clear_layered_aura();
         } else {
-            // Layer 1: Soft Silhouette Rim glow (keeps face and clothing sharp, conservative scale for HDR)
-            const uint32_t rim_key = 1000578u; // fx_glow_aura_b_aura1
-            const float rim_scale = in_combat_aura ? 0.34f : 0.22f;
-            // Layer 2: Rising ethereal wisps / dark shadow smoke base
-            const uint32_t wisp_key = (lstats.active_ward == LoadoutWardKind::VoidWard)
-                ? 1001054u // fx_abyss_hand_cannon_casting (dark shadow smoke)
-                : 1000097u; // fx_common_aura_b_switch_01 (rising translucent wisps)
-            const float wisp_scale = in_combat_aura ? 0.30f : 0.19f;
-            // Layer 3: Combat-only ambient rising motes
-            const uint32_t mote_key = in_combat_aura ? 1000523u : 0u; // fx_cc_heal_b_gpu3
-            const float mote_scale = 0.24f;
+            // Layer 1: Dark shadow smoke base trailing softly off lower body/hem (no giant glowing orbs)
+            const bool use_void_mist = (lstats.active_ward == LoadoutWardKind::VoidWard);
+            const uint32_t rim_key = 1001054u; // fx_abyss_hand_cannon_casting (dark shadow/void smoke base)
+            const float rim_scale = in_combat_aura ? 0.24f : 0.16f;
+            // Layer 2: Wispy crimson arcane embers (or dark violet void mist for VoidWard) trailing off hem/torso
+            const uint32_t wisp_key = use_void_mist
+                ? 1001353u // fx_Battle_Hexe_Purple_Bomb_wait1 (dark violet void mist)
+                : 1002031u; // fx_firearrow_casting_charge_lv3 (wispy crimson embers + smoke)
+            const float wisp_scale = in_combat_aura ? 0.22f : 0.14f;
+            // Layer 3: Combat-only subtle rising crimson embers along lower dress hem
+            const uint32_t mote_key = in_combat_aura ? (use_void_mist ? 1001054u : 1000343u) : 0u;
+            const float mote_scale = 0.19f;
 
             const bool need_reattach = (ambient_aura_tag_ == 0u) ||
                 (ambient_aura_eff_key_ != rim_key) ||
@@ -17859,25 +17860,25 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                 (ambient_aura_in_combat_ != in_combat_aura);
             if (need_reattach) {
                 clear_layered_aura();
-                const float torso_off[3] = {0.0f, 1.05f, 0.0f};
-                const float shoulder_off[3] = {0.0f, 1.22f, 0.0f};
+                const float hem_off[3] = {0.0f, 0.42f, -0.06f};
+                const float torso_off[3] = {0.0f, 0.92f, 0.0f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
                 const uint32_t t_rim = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
-                        syms_, spouse_client, rim_key, t_rim, torso_off, local_rot, rim_scale, false, nullptr, nullptr)) {
+                        syms_, spouse_client, rim_key, t_rim, hem_off, local_rot, rim_scale, false, nullptr, nullptr)) {
                     ambient_aura_tag_ = t_rim;
                     ambient_aura_eff_key_ = rim_key;
                 }
                 const uint32_t t_wisp = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
-                        syms_, spouse_client, wisp_key, t_wisp, shoulder_off, local_rot, wisp_scale, false, nullptr, nullptr)) {
+                        syms_, spouse_client, wisp_key, t_wisp, torso_off, local_rot, wisp_scale, false, nullptr, nullptr)) {
                     ambient_aura_wisp_tag_ = t_wisp;
                     ambient_aura_wisp_key_ = wisp_key;
                 }
                 if (mote_key != 0u) {
                     const uint32_t t_mote = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                     if (seh_spawn_client_world_effect(
-                            syms_, spouse_client, mote_key, t_mote, torso_off, local_rot, mote_scale, false, nullptr, nullptr)) {
+                            syms_, spouse_client, mote_key, t_mote, hem_off, local_rot, mote_scale, false, nullptr, nullptr)) {
                         ambient_aura_mote_tag_ = t_mote;
                         ambient_aura_mote_key_ = mote_key;
                     }
@@ -17886,26 +17887,23 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                 ambient_aura_in_combat_ = in_combat_aura;
                 ambient_aura_last_pulse_ms_ = now_ms;
             }
-            // Layer 4: Combat-only Hand & Wrist Focal Accents (Frost Cyan + Electric Violet for Wisdom/Elowen)
+            // Layer 4: Combat-only Hand & Wrist Focal Accents (wispy crimson arcane smoke/embers, or dark violet mist)
             if (in_combat_aura && !active_witch_spell_.active &&
                 (ambient_aura_last_pulse_ms_ == 0u ||
-                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 1200u))) {
-                const float left_hand[3]  = {-0.34f, 1.08f, 0.22f};
-                const float right_hand[3] = {0.34f, 1.08f, 0.22f};
+                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 1400u))) {
+                const float left_hand[3]  = {-0.34f, 1.06f, 0.20f};
+                const float right_hand[3] = {0.34f, 1.06f, 0.20f};
                 const float id_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                uint32_t focal_left = 1001039u;  // Frost Cyan (fx_icearrow_casting_charge)
-                uint32_t focal_right = 1001676u; // Electric Violet/Blue (fx_lightning_cast_b_cast2)
-                switch (lstats.active_ward) {
-                    case LoadoutWardKind::FlameWard: focal_left = 1000343u; focal_right = 1000343u; break;
-                    case LoadoutWardKind::StormAura: focal_left = 1001990u; focal_right = 1001676u; break;
-                    case LoadoutWardKind::VoidWard:  focal_left = 1001054u; focal_right = 1001054u; break;
-                    case LoadoutWardKind::FrostWard:
-                    default: break;
+                uint32_t focal_left = 1000343u;  // Crimson arcane ember wisp (fx_fire_cast_a_cast2)
+                uint32_t focal_right = 1002031u; // Rising crimson embers/smoke (fx_firearrow_casting_charge_lv3)
+                if (use_void_mist) {
+                    focal_left = 1001054u;       // Dark shadow/void smoke (fx_abyss_hand_cannon_casting)
+                    focal_right = 1001353u;      // Dark violet mist (fx_Battle_Hexe_Purple_Bomb_wait1)
                 }
                 const uint32_t tl = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 const uint32_t tr = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
-                seh_spawn_client_world_effect(syms_, spouse_client, focal_left, tl, left_hand, id_q, 0.30f, false, nullptr, nullptr);
-                seh_spawn_client_world_effect(syms_, spouse_client, focal_right, tr, right_hand, id_q, 0.28f, false, nullptr, nullptr);
+                seh_spawn_client_world_effect(syms_, spouse_client, focal_left, tl, left_hand, id_q, 0.22f, false, nullptr, nullptr);
+                seh_spawn_client_world_effect(syms_, spouse_client, focal_right, tr, right_hand, id_q, 0.20f, false, nullptr, nullptr);
                 ambient_aura_last_pulse_ms_ = now_ms;
             }
         }
