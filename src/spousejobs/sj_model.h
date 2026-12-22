@@ -347,6 +347,7 @@ struct SpouseCatchUpWarpInput {
     float distance_m = 0.0f;       // valid when spouse_client_loaded == true
     uint64_t far_since_ms = 0u;    // timestamp when spouse first became unloaded or beyond threshold
     uint64_t last_warp_ms = 0u;
+    uint64_t last_summon_ms = 0u;  // post-summon settle grace so fresh spawns are never despawned
     uint64_t now_ms = 0u;
 };
 

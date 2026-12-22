@@ -1513,12 +1513,20 @@ SpouseCatchUpWarpEval evaluate_spouse_catchup_warp(const SpouseCatchUpWarpInput&
         return out;
     }
 
+    // Give freshly summoned spouses 6 seconds for client actor coordinates and AI to settle.
+    if (in.last_summon_ms != 0u && in.now_ms >= in.last_summon_ms &&
+        (in.now_ms - in.last_summon_ms) < 6000u) {
+        return out;
+    }
+
     uint64_t required_dwell_ms = 0u;
     if (!in.spouse_client_loaded) {
         out.is_far = true;
         required_dwell_ms = in.in_combat ? 400u : 900u;
     } else {
-        if (!std::isfinite(in.distance_m) || in.distance_m < 0.0f) {
+        // A loaded client actor inside ActorManager is already within the streamed bubble;
+        // readings > 1000m indicate an uninitialized sector_x/sector_z coordinate desync, not distance.
+        if (!std::isfinite(in.distance_m) || in.distance_m < 0.0f || in.distance_m > 1000.0f) {
             return out;
         }
         const float dist_thresh_m = in.in_combat ? 24.0f : 38.0f;

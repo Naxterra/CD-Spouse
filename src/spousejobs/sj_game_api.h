@@ -1009,6 +1009,7 @@ private:
     PendingWitchSpellCast active_witch_spell_{};
     uint64_t spouse_far_since_ms_ = 0u;
     uint64_t last_auto_warp_ms_ = 0u;
+    uint64_t last_fresh_summon_ms_ = 0u;
     uint8_t auto_catchup_consecutive_warps_ = 0u;
     uint64_t auto_catchup_respawn_due_ms_ = 0u;
     uint64_t last_loadout_aura_ms_ = 0u;

@@ -18214,6 +18214,10 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
         spouse_following_ = true;
     }
     if (!is_auto_warp) {
+        last_fresh_summon_ms_ = now_ms;
+        auto_catchup_respawn_due_ms_ = 0u;
+        auto_catchup_consecutive_warps_ = 0u;
+        spouse_far_since_ms_ = 0u;
         nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
             static_cast<unsigned>(ps.self_char_idx), auto_follow ? 1 : 0);
     }
@@ -19191,6 +19195,19 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                 request_summon_spouse(want_follow, now_ms);
             }
         }
+        if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_ && now_ms >= auto_catchup_respawn_due_ms_) {
+            last_summon_ms_ = 0u;
+            if (request_summon_spouse(true, now_ms, false)) {
+                auto_catchup_respawn_due_ms_ = 0u;
+                auto_catchup_consecutive_warps_ = 0u;
+                last_auto_warp_ms_ = now_ms;
+                spouse_far_since_ms_ = 0u;
+                nax::Logger::instance().info(
+                    "SummonSpouse [AutoCatchUp]: completed 2-tick stuck-spouse recovery summon (from despawned state).");
+            } else {
+                auto_catchup_respawn_due_ms_ = now_ms + 250u;
+            }
+        }
         return;
     }
     if (pending_gear_resummon_after_ms_ != 0u && now_ms > pending_gear_resummon_after_ms_ + 5000u) {
@@ -19320,14 +19337,15 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         SpouseCatchUpWarpInput win{};
         win.spouse_following = spouse_following_;
         win.spouse_spawned = (spouse_actor_key != 0u);
-        win.spouse_client_loaded = (spouse_client != nullptr && have_spouse_pos);
+        win.spouse_client_loaded = (spouse_client != nullptr);
         win.player_mounted = (player_veh_key_warp != 0u);
         win.cutscene_suppressed = cutscene_suppressed_;
         win.kiss_active = is_lip_kiss_active();
         win.in_combat = (enemies_now > 0u);
-        win.distance_m = dist_to_player_m;
+        win.distance_m = have_spouse_pos ? dist_to_player_m : -1.0f;
         win.far_since_ms = spouse_far_since_ms_;
         win.last_warp_ms = last_auto_warp_ms_;
+        win.last_summon_ms = last_fresh_summon_ms_;
         win.now_ms = now_ms;
 
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_) {
@@ -19354,7 +19372,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     spouse_far_since_ms_ = now_ms;
                 }
                 if (wev.should_warp) {
-                    if ((auto_catchup_consecutive_warps_ >= 2u || dist_to_player_m > 150.0f) &&
+                    if (auto_catchup_consecutive_warps_ >= 2u &&
                         request_despawn_spouse_for_gear_respawn(now_ms)) {
                         auto_catchup_consecutive_warps_ = 0u;
                         auto_catchup_respawn_due_ms_ = now_ms + 450u;

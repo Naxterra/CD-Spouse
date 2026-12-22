@@ -2354,6 +2354,36 @@ TEST_CASE(spouse_catchup_warp_triggers_fast_in_combat_and_blocks_unsafe_states) 
     REQUIRE(!ev.is_far && !ev.should_warp);
 }
 
+TEST_CASE(spouse_catchup_warp_ignores_post_summon_grace_and_sector_desync_distances) {
+    nax::sj::SpouseCatchUpWarpInput in{};
+    in.spouse_following = true;
+    in.spouse_spawned = true;
+    in.spouse_client_loaded = true;
+    in.in_combat = true;
+    in.distance_m = 46.5f;
+    in.far_since_ms = 10000u;
+    in.last_summon_ms = 9000u;
+    in.now_ms = 12000u; // 3000ms after summon (< 6000ms settle grace)
+
+    auto ev = nax::sj::evaluate_spouse_catchup_warp(in);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    // Past the 6000ms grace, a sane loaded distance triggers normally.
+    in.now_ms = 15500u;
+    ev = nax::sj::evaluate_spouse_catchup_warp(in);
+    REQUIRE(ev.is_far && ev.should_warp);
+
+    // Loaded client actor reporting > 1000m (sector-origin desync, e.g. 4607.7m) must never trigger warp or despawn.
+    in.distance_m = 4607.7f;
+    ev = nax::sj::evaluate_spouse_catchup_warp(in);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+
+    // Loaded client actor with uninitialized negative sentinel distance (-1.0m) must also be ignored.
+    in.distance_m = -1.0f;
+    ev = nax::sj::evaluate_spouse_catchup_warp(in);
+    REQUIRE(!ev.is_far && !ev.should_warp);
+}
+
 TEST_CASE(normalize_sector_world_offset_wraps_1000m_sector_boundaries_cleanly) {
     float ox = 0.0f, oy = 0.0f, oz = 0.0f;
     int16_t osx = 0, osz = 0;
