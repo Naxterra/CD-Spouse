@@ -10463,8 +10463,9 @@ static bool seh_cast_witch_offense_on_enemy(
     };
 
     if (prefer_b30) {
-        // Prefer player_actor as b30 damage source so enemies keep aggro on Kliff instead of turning on
-        // the Witch's civilian store-NPC actor and triggering Fear/Runaway cowering.
+        // Always cast via player_actor (b30Player) when available and never fall back to spouse_actor
+        // (b30Spouse) or applySelf on enemies: NPC-owned or enemy-owned ground AoE rings such as
+        // Skill_JiJeongTa_Ice treat Kliff as a hostile target and freeze/hit the player.
         void* primary_caster = player_actor
             ? const_cast<uint8_t*>(player_actor)
             : const_cast<uint8_t*>(spouse_actor);
@@ -10474,18 +10475,7 @@ static bool seh_cast_witch_offense_on_enemy(
             seh_invoke_b30_offense_buff(syms, enemy_buff_comp, primary_caster, skill_idx, skill_key, default_tag, err);
             refresh_after();
         }
-        if ((err != 0u || !had_observable_effect()) && player_actor && spouse_actor && spouse_actor != player_actor) {
-            uint32_t sp_err = 0xFFFFFFFFu;
-            attempted = true;
-            seh_invoke_b30_offense_buff(
-                syms, enemy_buff_comp, const_cast<uint8_t*>(spouse_actor), skill_idx, skill_key, default_tag, sp_err);
-            refresh_after();
-            if (sp_err == 0u || err != 0u) {
-                err = sp_err;
-                method = 2u;
-            }
-        }
-        if ((err != 0u || !had_observable_effect()) && syms.fn_apply_self_skill != 0) {
+        if (!player_actor && (err != 0u || !had_observable_effect()) && syms.fn_apply_self_skill != 0) {
             uint32_t self_err = 0xFFFFFFFFu;
             attempted = true;
             seh_invoke_apply_self_offense(syms, enemy_buff_comp, skill_idx, self_err);
