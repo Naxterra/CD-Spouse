@@ -17816,57 +17816,13 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         witch_offense_casts_in_fight_ = 0u;
     }
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
-    // Continuous subtle Client VFX ambient elemental aura around Witches while standing/walking/fighting,
-    // cleanly removed without any burst flash during cutscenes, kisses, or logout.
-    if (syms_.can_spawn_client_vfx() && spouse_client != nullptr) {
-        const bool want_aura = cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
-            lstats.active_ward != LoadoutWardKind::None;
-        uint32_t aura_key = 0u;
-        float aura_scale = 0.28f;
-        switch (lstats.active_ward) {
-            case LoadoutWardKind::FrostWard: aura_key = 1001039u; aura_scale = 0.28f; break; // fx_icearrow_casting_charge (subtle frost sparkle)
-            case LoadoutWardKind::FlameWard: aura_key = 1000578u; aura_scale = 0.30f; break; // fx_glow_aura_b_aura1 (soft warm glow)
-            case LoadoutWardKind::StormAura: aura_key = 1000097u; aura_scale = 0.30f; break; // fx_common_aura_b_switch_01 (clean arcane shimmer)
-            case LoadoutWardKind::VoidWard:  aura_key = 1000578u; aura_scale = 0.28f; break; // fx_glow_aura_b_aura1 (clean glow, zero crows)
-            default: break;
-        }
-        if (!want_aura || aura_key == 0u) {
-            if (ambient_aura_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
-                ambient_aura_tag_ = 0u;
-                ambient_aura_eff_key_ = 0u;
-                ambient_aura_host_key_ = 0u;
-            }
-        } else {
-            const bool need_pulse = (ambient_aura_tag_ == 0u) ||
-                (ambient_aura_eff_key_ != aura_key) ||
-                (ambient_aura_host_key_ != spouse_actor_key) ||
-                (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 2600u);
-            if (need_pulse) {
-                EngineWorldPosition sp_wpos{};
-                if (seh_read_actor_world_pos_locked(syms_, spouse_client, sp_wpos)) {
-                    if (ambient_aura_tag_ != 0u) {
-                        seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
-                        ambient_aura_tag_ = 0u;
-                    }
-                    const float apos[3] = {
-                        static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x,
-                        sp_wpos.y + 0.14f,
-                        static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z,
-                    };
-                    const float arot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                    const uint32_t seq = witch_vfx_tag_seq_++;
-                    const uint32_t new_tag = 0x4E420000u | ((seq % 0xFFFFu) + 1u);
-                    if (seh_spawn_client_world_effect(
-                            syms_, spouse_client, aura_key, new_tag, apos, arot, aura_scale, false, nullptr, nullptr)) {
-                        ambient_aura_tag_ = new_tag;
-                        ambient_aura_eff_key_ = aura_key;
-                        ambient_aura_host_key_ = spouse_actor_key;
-                        ambient_aura_last_pulse_ms_ = now_ms;
-                    }
-                }
-            }
-        }
+    // Clean up any previously spawned ambient aura handle; combat casts and Loadout wards
+    // provide elemental VFX without leaving stacked world-space particle trails while walking.
+    if (ambient_aura_tag_ != 0u && spouse_client != nullptr && syms_.can_spawn_client_vfx()) {
+        seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
+        ambient_aura_tag_ = 0u;
+        ambient_aura_eff_key_ = 0u;
+        ambient_aura_host_key_ = 0u;
     }
     const uint64_t cd_ms = static_cast<uint64_t>(lstats.effective_cooldown_ms);
     const bool cast_cd_ready = (last_witch_magic_ms_ == 0 ||
