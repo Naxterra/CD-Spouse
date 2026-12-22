@@ -932,6 +932,10 @@ private:
     uint64_t last_witch_stance_publish_ms_ = 0;
     uint32_t witch_cast_style_seq_ = 0u;
     uint32_t witch_vfx_tag_seq_ = 1u;
+    uint64_t ambient_aura_last_pulse_ms_ = 0u;
+    uint32_t ambient_aura_tag_ = 0u;
+    uint32_t ambient_aura_eff_key_ = 0u;
+    uint32_t ambient_aura_host_key_ = 0u;
 
     struct TrackedClientVfx {
         bool active = false;
