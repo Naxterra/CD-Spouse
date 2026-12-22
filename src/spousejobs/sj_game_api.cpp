@@ -19273,13 +19273,16 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
 
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_) {
             if (now_ms >= auto_catchup_respawn_due_ms_) {
-                auto_catchup_respawn_due_ms_ = 0u;
-                auto_catchup_consecutive_warps_ = 0u;
-                last_auto_warp_ms_ = now_ms;
-                spouse_far_since_ms_ = 0u;
+                last_summon_ms_ = 0u; // Bypass cooldown for our own 2-tick stuck-spouse recovery summon!
                 if (request_summon_spouse(true, now_ms, false)) {
+                    auto_catchup_respawn_due_ms_ = 0u;
+                    auto_catchup_consecutive_warps_ = 0u;
+                    last_auto_warp_ms_ = now_ms;
+                    spouse_far_since_ms_ = 0u;
                     nax::Logger::instance().info(
                         "SummonSpouse [AutoCatchUp]: completed 2-tick stuck-spouse recovery summon.");
+                } else {
+                    auto_catchup_respawn_due_ms_ = now_ms + 250u;
                 }
             }
         } else {
@@ -19318,12 +19321,15 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
     } else {
         spouse_far_since_ms_ = 0u;
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_ && now_ms >= auto_catchup_respawn_due_ms_) {
-            auto_catchup_respawn_due_ms_ = 0u;
-            auto_catchup_consecutive_warps_ = 0u;
-            last_auto_warp_ms_ = now_ms;
+            last_summon_ms_ = 0u; // Bypass cooldown for our own 2-tick stuck-spouse recovery summon!
             if (request_summon_spouse(true, now_ms, false)) {
+                auto_catchup_respawn_due_ms_ = 0u;
+                auto_catchup_consecutive_warps_ = 0u;
+                last_auto_warp_ms_ = now_ms;
                 nax::Logger::instance().info(
                     "SummonSpouse [AutoCatchUp]: completed 2-tick stuck-spouse recovery summon.");
+            } else {
+                auto_catchup_respawn_due_ms_ = now_ms + 250u;
             }
         }
     }
