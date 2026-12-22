@@ -17823,12 +17823,12 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         const bool want_aura = cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
             lstats.active_ward != LoadoutWardKind::None;
         uint32_t aura_key = 0u;
-        float aura_scale = 0.24f;
+        float aura_scale = 0.32f;
         switch (lstats.active_ward) {
-            case LoadoutWardKind::FrostWard: aura_key = 1001039u; aura_scale = 0.24f; break; // subtle icy frost motes
-            case LoadoutWardKind::FlameWard: aura_key = 1000343u; aura_scale = 0.22f; break; // subtle floating embers
-            case LoadoutWardKind::StormAura: aura_key = 1000097u; aura_scale = 0.24f; break; // subtle arcane ring shimmer
-            case LoadoutWardKind::VoidWard:  aura_key = 1000097u; aura_scale = 0.24f; break; // subtle arcane shimmer (zero crows)
+            case LoadoutWardKind::FrostWard: aura_key = 1001369u; aura_scale = 0.35f; break; // fx_object_projectile_c_ice_wait1 (looping frost aura)
+            case LoadoutWardKind::FlameWard: aura_key = 1000578u; aura_scale = 0.28f; break; // fx_glow_aura_b_aura1 (single looping glow)
+            case LoadoutWardKind::StormAura: aura_key = 1001368u; aura_scale = 0.35f; break; // fx_object_projectile_c_electric_wait1 (looping storm aura)
+            case LoadoutWardKind::VoidWard:  aura_key = 1000578u; aura_scale = 0.26f; break; // fx_glow_aura_b_aura1 (single looping glow, zero crows)
             default: break;
         }
         if (!want_aura || aura_key == 0u) {
