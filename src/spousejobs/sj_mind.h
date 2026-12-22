@@ -36,8 +36,9 @@ enum class SpousePersonality : uint8_t {
     Fierce = 1,     // Witch of Power: bold, thrives in fights, dislikes being benched
     Analytical = 2, // Witch of Wisdom: composed, observant, witty
     Nurturing = 3,  // Witch of Goodness: protective, warm, reacts strongly to injury
-    Guarded = 4,    // Witch of Modesty: slow to warm up, deeply devoted once close
-    Count = 5,
+    Guarded = 4,    // Slow to warm up, deeply devoted once close
+    Daemoness = 5,  // Witches: fearless, remorseless, merciless, jealous, devoted strictly to one
+    Count = 6,
 };
 
 enum class MindEvent : uint8_t {
@@ -63,6 +64,7 @@ enum class MindEvent : uint8_t {
     ReunionLong = 19,
     WitchMagicCast = 20,
     ManualBanter = 21,
+    Jealousy = 22,
 };
 
 enum class AutonomousDecisionKind : uint8_t {
@@ -79,6 +81,7 @@ struct SpouseMindState {
     float mood = 0.62f;         // [0..1] current emotional valence (low=grumpy, high=delighted)
     float tension = 0.0f;       // [0..1] combat adrenaline / danger stress
     float social_need = 0.18f;  // [0..1] grows slowly when unengaged or apart
+    float jealousy = 0.0f;      // [0..1] spikes when player lingers near other female NPCs
     SpousePersonality personality = SpousePersonality::Balanced;
     bool personality_overridden = false;
 
@@ -101,6 +104,8 @@ struct SpouseMindState {
     uint64_t last_decision_ms = 0;
     uint64_t last_autonomous_affection_ms = 0;
     uint64_t last_near_player_ms = 0;
+    uint64_t last_jealousy_react_ms = 0;
+    float other_female_linger_sec = 0.0f;
     uint32_t peak_combat_enemies = 0;
     bool was_in_combat = false;
     bool last_weather_harsh = false;
@@ -146,6 +151,9 @@ struct MindSensorInput {
     bool has_configured_weapon = false;
     bool weapon_already_equipped = false;
     uint32_t autonomy_cooldown_sec = 25u;
+    bool enable_jealousy = false;
+    bool other_female_near_player = false;
+    uint32_t jealousy_cooldown_sec = 45u;
 };
 
 struct MindReactionSignal {

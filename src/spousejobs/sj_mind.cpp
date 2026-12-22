@@ -114,6 +114,8 @@ PersonalityWeights weights_for(SpousePersonality p) noexcept {
             return PersonalityWeights{1.20f, 1.00f, -0.02f, 0.01f, 1.35f, +0.12f, -0.05f, +0.20f};
         case SpousePersonality::Guarded:
             return PersonalityWeights{0.75f, 0.85f, +0.04f, 0.05f, 1.05f, -0.06f, +0.08f, +0.12f};
+        case SpousePersonality::Daemoness:
+            return PersonalityWeights{0.92f, 1.05f, +0.14f, 0.14f, 0.70f, +0.08f, +0.26f, +0.06f};
         case SpousePersonality::Balanced:
         default:
             return PersonalityWeights{1.00f, 1.00f, +0.02f, 0.04f, 1.00f, 0.00f, +0.04f, +0.05f};
@@ -156,6 +158,7 @@ const char* spouse_personality_name(SpousePersonality p) noexcept {
         case SpousePersonality::Analytical: return "Analytical";
         case SpousePersonality::Nurturing: return "Nurturing";
         case SpousePersonality::Guarded: return "Guarded";
+        case SpousePersonality::Daemoness: return "Daemoness";
         default: return "Balanced";
     }
 }
@@ -167,15 +170,17 @@ bool parse_spouse_personality_name(std::string_view name, SpousePersonality& out
     if (k == "analytical" || k == "wise" || k == "wisdom") { out_p = SpousePersonality::Analytical; return true; }
     if (k == "nurturing" || k == "warm" || k == "goodness") { out_p = SpousePersonality::Nurturing; return true; }
     if (k == "guarded" || k == "stoic" || k == "modesty") { out_p = SpousePersonality::Guarded; return true; }
+    if (k == "daemoness" || k == "morgana" || k == "eldritch" || k == "empress") { out_p = SpousePersonality::Daemoness; return true; }
     return false;
 }
 
 SpousePersonality default_personality_for_school(WitchSchool school) noexcept {
     switch (school) {
-        case WitchSchool::Power: return SpousePersonality::Fierce;
-        case WitchSchool::Wisdom: return SpousePersonality::Analytical;
-        case WitchSchool::Goodness: return SpousePersonality::Nurturing;
-        case WitchSchool::Modesty: return SpousePersonality::Guarded;
+        case WitchSchool::Power:
+        case WitchSchool::Wisdom:
+        case WitchSchool::Goodness:
+        case WitchSchool::Modesty:
+            return SpousePersonality::Daemoness;
         case WitchSchool::None:
         default:
             return SpousePersonality::Balanced;
@@ -277,6 +282,15 @@ SpouseExpressionPose compute_expression_pose(
         }
     }
 
+    if (st.jealousy >= 0.40f && !in_combat) {
+        const float jw = std::clamp((st.jealousy - 0.35f) / 0.45f, 0.0f, 1.0f);
+        out.smile = out.smile * (1.0f - jw) + (-0.32f) * jw;
+        out.brow_raise = out.brow_raise * (1.0f - jw) + (-0.64f) * jw;
+        out.eye_squint = std::max(out.eye_squint, 0.44f * jw);
+        out.gaze_weight = std::max(out.gaze_weight, 0.55f * proximity_w * jw);
+        out.gaze_avert_rad *= (1.0f - jw);
+    }
+
     out.smile = std::clamp(out.smile * scale, -1.0f, 1.0f);
     out.brow_raise = std::clamp(out.brow_raise * scale, -1.0f, 1.0f);
     out.brow_worry = std::clamp(out.brow_worry * scale, 0.0f, 1.0f);
@@ -304,6 +318,8 @@ void SpouseMindEngine::reset_runtime_session() noexcept {
         st.last_weather_react_ms = 0;
         st.last_night_react_ms = 0;
         st.last_near_player_ms = 0;
+        st.last_jealousy_react_ms = 0;
+        st.other_female_linger_sec = 0.0f;
         st.peak_combat_enemies = 0;
         st.was_in_combat = false;
         st.has_env_baseline = false;
@@ -388,6 +404,8 @@ bool SpouseMindEngine::load_from_ini_text(const std::string& text) {
             st.tension = parse_float_clamped(val, st.tension, 0.0f, 1.0f);
         } else if (key == "socialneed") {
             st.social_need = parse_float_clamped(val, st.social_need, 0.0f, 1.0f);
+        } else if (key == "jealousy") {
+            st.jealousy = parse_float_clamped(val, st.jealousy, 0.0f, 1.0f);
         } else if (key == "battlestogether") {
             st.battles_fought_together = parse_u32_safe(val, st.battles_fought_together);
         } else if (key == "shopvisitswithoutaffection") {
@@ -408,7 +426,7 @@ std::string SpouseMindEngine::serialize_ini_text() const {
     std::ostringstream oss;
     oss << "; Nax-SpouseJobs Persistent Companion Mind State\n"
         << "; Stores per-spouse emotional axes (0.00 to 1.00), personality, and shared battle memory.\n"
-        << "; Optional Personality values: Balanced, Fierce, Analytical, Nurturing, Guarded\n\n";
+        << "; Optional Personality values: Daemoness, Balanced, Fierce, Analytical, Nurturing, Guarded\n\n";
 
     std::vector<uint16_t> keys;
     keys.reserve(states_.size());
@@ -429,6 +447,8 @@ std::string SpouseMindEngine::serialize_ini_text() const {
         oss << "Tension=" << num << "\n";
         std::snprintf(num, sizeof(num), "%.3f", clamp01(st.social_need));
         oss << "SocialNeed=" << num << "\n";
+        std::snprintf(num, sizeof(num), "%.3f", clamp01(st.jealousy));
+        oss << "Jealousy=" << num << "\n";
         oss << "BattlesTogether=" << st.battles_fought_together << "\n";
         oss << "ShopVisitsWithoutAffection=" << st.shop_visits_without_affection << "\n";
         if (st.personality_overridden) {
@@ -493,6 +513,7 @@ SpouseEmotion SpouseMindEngine::record_event(
             st.mood = clamp01(st.mood + 0.12f * w.mood_volatility * diminish);
             st.tension = clamp01(st.tension - 0.18f);
             st.social_need = clamp01(st.social_need - 0.35f);
+            st.jealousy = clamp01(st.jealousy - 0.45f);
             st.shop_visits_without_affection = 0u;
             st.last_kiss_ms = now_ms;
             break;
@@ -502,6 +523,7 @@ SpouseEmotion SpouseMindEngine::record_event(
             st.mood = clamp01(st.mood + 0.09f * w.mood_volatility);
             st.tension = clamp01(st.tension - 0.16f);
             st.social_need = clamp01(st.social_need - 0.30f);
+            st.jealousy = clamp01(st.jealousy - 0.25f);
             st.shop_visits_without_affection = 0u;
             st.last_hug_ms = now_ms;
             break;
@@ -603,6 +625,12 @@ SpouseEmotion SpouseMindEngine::record_event(
             st.social_need = clamp01(st.social_need - 0.10f);
             st.mood = clamp01(st.mood + 0.02f);
             break;
+        case MindEvent::Jealousy:
+            st.jealousy = clamp01(st.jealousy + 0.38f);
+            st.mood = clamp01(st.mood - 0.12f);
+            st.tension = clamp01(st.tension + 0.14f);
+            st.last_jealousy_react_ms = now_ms;
+            break;
     }
 
     dirty_ = true;
@@ -638,6 +666,11 @@ void SpouseMindEngine::apply_decay(
         st.away_seconds_accum = std::min(3600.0f, st.away_seconds_accum + dt_sec);
     } else {
         st.social_need = clamp01(st.social_need + dt_sec * 0.0008f);
+    }
+
+    // Jealousy cools slowly over time when no other woman is lingering near the player.
+    if (st.jealousy > 0.0f) {
+        st.jealousy = clamp01(st.jealousy - dt_sec * 0.0028f);
     }
 
     // High social need slowly nudges mood downward until acknowledged.
@@ -694,14 +727,16 @@ AutonomousDecision SpouseMindEngine::evaluate_utility_ai(
         consider(AutonomousDecisionKind::EquipCombatWeapon, 0.84f, "drawing weapon for combat");
     }
 
-    // 3. Tactical retreat/hold-back when spouse HP is critical (unless Fierce & high adrenaline).
-    if (in.allow_autonomous_combat && in_combat && !in.combat_passive && spouse_critical) {
+    // 3. Tactical retreat/hold-back when spouse HP is critical (Daemoness never retreats or falters).
+    if (in.allow_autonomous_combat && in_combat && !in.combat_passive && spouse_critical &&
+        st.personality != SpousePersonality::Daemoness) {
         float s = 0.74f - (st.personality == SpousePersonality::Fierce ? 0.22f : 0.0f);
         consider(AutonomousDecisionKind::HoldBackCombat, s, "low spouse HP tactical pullback");
     }
 
     // 4. Press combat aggro when following in Fight mode and enemies threaten Kliff.
-    if (in.allow_autonomous_combat && in_combat && in.is_following && !in.combat_passive && !spouse_critical) {
+    if (in.allow_autonomous_combat && in_combat && in.is_following && !in.combat_passive &&
+        (!spouse_critical || st.personality == SpousePersonality::Daemoness)) {
         float s = 0.50f + w.aggro_press_bias + (in.enemy_count >= 2u ? 0.14f : 0.0f) + (player_hurt ? 0.14f : 0.0f);
         consider(AutonomousDecisionKind::PressCombatAggro, s, "moving to peel enemies off partner");
     }
@@ -840,6 +875,24 @@ MindTickResult SpouseMindEngine::tick(const MindSensorInput& in) noexcept {
                 st.last_was_night = night_now;
             }
         }
+    }
+
+    // Active jealousy sensor: if the player lingers near another female NPC out of combat, Witch reacts.
+    if (in.enable_jealousy && in.spouse_present && spouse_near && !in_combat && !in.kiss_active && !in.shop_open) {
+        if (in.other_female_near_player) {
+            st.other_female_linger_sec = std::min(60.0f, st.other_female_linger_sec + dt_sec);
+            const uint64_t j_cd_ms = static_cast<uint64_t>(std::max<uint32_t>(10u, in.jealousy_cooldown_sec)) * 1000ull;
+            const bool j_off_cd = (st.last_jealousy_react_ms == 0 ||
+                (in.now_ms >= st.last_jealousy_react_ms && (in.now_ms - st.last_jealousy_react_ms) >= j_cd_ms));
+            if (st.other_female_linger_sec >= 3.5f && j_off_cd) {
+                st.other_female_linger_sec = 0.0f;
+                emit_reaction(MindEvent::Jealousy, true);
+            }
+        } else {
+            st.other_female_linger_sec = std::max(0.0f, st.other_female_linger_sec - dt_sec * 1.5f);
+        }
+    } else {
+        st.other_female_linger_sec = 0.0f;
     }
 
     const SpouseEmotion emo = classify_spouse_emotion(st);

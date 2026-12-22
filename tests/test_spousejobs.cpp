@@ -1260,8 +1260,12 @@ TEST_CASE(companion_mind_emotion_classification_and_personality_reactions) {
 
     auto& st_f = eng.get_or_create(fierce_idx, nax::sj::WitchSchool::Power);
     auto& st_n = eng.get_or_create(nurturing_idx, nax::sj::WitchSchool::Goodness);
-    REQUIRE(st_f.personality == nax::sj::SpousePersonality::Fierce);
-    REQUIRE(st_n.personality == nax::sj::SpousePersonality::Nurturing);
+    REQUIRE(st_f.personality == nax::sj::SpousePersonality::Daemoness);
+    REQUIRE(st_n.personality == nax::sj::SpousePersonality::Daemoness);
+    st_f.personality = nax::sj::SpousePersonality::Fierce;
+    st_f.personality_overridden = true;
+    st_n.personality = nax::sj::SpousePersonality::Nurturing;
+    st_n.personality_overridden = true;
 
     const float f_before = st_f.mood;
     const float n_before = st_n.mood;
@@ -1317,6 +1321,8 @@ TEST_CASE(companion_mind_utility_ai_prioritizes_protective_blessing_and_gates_af
     nax::sj::SpouseMindEngine eng;
     const uint16_t cidx = 510u;
     auto& st = eng.get_or_create(cidx, nax::sj::WitchSchool::Goodness);
+    st.personality = nax::sj::SpousePersonality::Nurturing;
+    st.personality_overridden = true;
     st.warmth = 0.85f;
     st.mood = 0.78f;
 
@@ -2872,6 +2878,99 @@ TEST_CASE(companion_loadout_ignores_legacy_raw_item_keys_and_cross_slot_ids) {
     for (size_t s = 0u; s < nax::sj::kLoadoutSlotCount; ++s) {
         REQUIRE(stats.equipped_ids[s] == 0u);
     }
+}
+
+TEST_CASE(witch_daemoness_personality_never_retreats_and_triggers_jealousy_calmed_by_kiss) {
+    REQUIRE(nax::sj::default_personality_for_school(nax::sj::WitchSchool::Power) == nax::sj::SpousePersonality::Daemoness);
+    REQUIRE(nax::sj::default_personality_for_school(nax::sj::WitchSchool::Wisdom) == nax::sj::SpousePersonality::Daemoness);
+    REQUIRE(nax::sj::default_personality_for_school(nax::sj::WitchSchool::Goodness) == nax::sj::SpousePersonality::Daemoness);
+    REQUIRE(nax::sj::default_personality_for_school(nax::sj::WitchSchool::Modesty) == nax::sj::SpousePersonality::Daemoness);
+    REQUIRE(nax::sj::default_personality_for_school(nax::sj::WitchSchool::None) == nax::sj::SpousePersonality::Balanced);
+
+    nax::sj::SpouseMindEngine eng;
+    const uint16_t witch_idx = 3096u;
+    auto& st = eng.get_or_create(witch_idx, nax::sj::WitchSchool::Wisdom);
+    REQUIRE(st.personality == nax::sj::SpousePersonality::Daemoness);
+
+    // Never retreats (HoldBackCombat) even at critical HP.
+    nax::sj::MindSensorInput combat_in{};
+    combat_in.now_ms = 100000u;
+    combat_in.spouse_char_idx = witch_idx;
+    combat_in.witch_school = nax::sj::WitchSchool::Wisdom;
+    combat_in.spouse_present = true;
+    combat_in.is_following = true;
+    combat_in.dist_to_player_m = 4.0f;
+    combat_in.enemy_count = 3u;
+    combat_in.player_hp_ratio = 0.90f;
+    combat_in.spouse_hp_ratio = 0.10f;
+    const auto cr = eng.tick(combat_in);
+    REQUIRE(cr.decision.kind != nax::sj::AutonomousDecisionKind::HoldBackCombat);
+
+    // Jealousy triggers after >= 3.5s linger near another female NPC and calms on kiss.
+    nax::sj::SpouseMindEngine j_eng;
+    auto& j_st = j_eng.get_or_create(witch_idx, nax::sj::WitchSchool::Wisdom);
+    nax::sj::MindSensorInput j_in{};
+    j_in.now_ms = 200000u;
+    j_in.spouse_char_idx = witch_idx;
+    j_in.witch_school = nax::sj::WitchSchool::Wisdom;
+    j_in.spouse_present = true;
+    j_in.is_following = true;
+    j_in.dist_to_player_m = 2.0f;
+    j_in.enable_jealousy = true;
+    j_in.other_female_near_player = true;
+    j_in.jealousy_cooldown_sec = 45u;
+    bool jealousy_fired = false;
+    for (int step = 0; step < 6; ++step) {
+        const auto jr = j_eng.tick(j_in);
+        if (jr.reaction.triggered && jr.reaction.event == nax::sj::MindEvent::Jealousy) {
+            jealousy_fired = true;
+            break;
+        }
+        j_in.now_ms += 1000u;
+    }
+    REQUIRE(jealousy_fired);
+    REQUIRE(j_st.jealousy >= 0.35f);
+
+    const float before_kiss = j_st.jealousy;
+    j_eng.record_event(witch_idx, nax::sj::WitchSchool::Wisdom, nax::sj::MindEvent::Kiss, j_in.now_ms + 1000u);
+    REQUIRE(j_st.jealousy < before_kiss);
+}
+
+TEST_CASE(witch_void_embrace_levitates_exposes_whisper_window_and_banter_has_jealousy_and_whispers) {
+    bool saw_whisper = false;
+    float max_levitate = 0.0f;
+    for (int i = 0; i <= 74; ++i) {
+        const auto w = nax::sj::evaluate_kiss_phase(
+            static_cast<float>(i) * 0.1f, 7.4f, nax::sj::KissSequenceMode::CheekKissOverride,
+            -1.0f, 0.35f, nax::sj::KissVariant::VoidEmbrace);
+        if (w.whisper_window) {
+            saw_whisper = true;
+        }
+        if (w.levitate_m > max_levitate) {
+            max_levitate = w.levitate_m;
+        }
+    }
+    REQUIRE(max_levitate >= 0.12f && max_levitate <= 0.22f);
+    REQUIRE(saw_whisper);
+
+    const auto pack = nax::sj::build_default_banter_pack();
+    const auto it = pack.sections.find("witch");
+    REQUIRE(it != pack.sections.end());
+    REQUIRE(it->second.lines[static_cast<size_t>(nax::sj::BanterEvent::Jealousy)].size() >= 6u);
+    REQUIRE(it->second.lines[static_cast<size_t>(nax::sj::BanterEvent::KissWhisper)].size() >= 6u);
+
+    auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.enable_witch_jealousy);
+    REQUIRE(cfg.witch_jealousy_radius_m == 4u);
+    REQUIRE(cfg.witch_jealousy_cooldown_seconds == 45u);
+    REQUIRE(cfg.enable_kiss_whispers);
+    cfg.enable_witch_jealousy = false;
+    cfg.witch_jealousy_radius_m = 7u;
+    cfg.enable_kiss_whispers = false;
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(!rt.enable_witch_jealousy);
+    REQUIRE(rt.witch_jealousy_radius_m == 7u);
+    REQUIRE(!rt.enable_kiss_whispers);
 }
 
 } // namespace

@@ -30,7 +30,9 @@ enum class BanterEvent : uint8_t {
     Nightfall = 15,
     ShopTease = 16,
     AutonomousAction = 17,
-    Count = 18,
+    Jealousy = 18,
+    KissWhisper = 19,
+    Count = 20,
 };
 
 const char* banter_event_key(BanterEvent ev) noexcept;

@@ -737,6 +737,7 @@ private:
     void* radial_kiss_orig_loc70_ = nullptr;
     bool radial_kiss_label_patched_ = false;
     bool logged_radial_kiss_eval_ = false;
+    bool kiss_whisper_fired_ = false;
     uint16_t calm_detect_reaction_idx_ = kInvalidIndex16;
     uint16_t calm_detect_reaction_key_ = kInvalidIndex16;
     bool calm_detect_probed_ = false;

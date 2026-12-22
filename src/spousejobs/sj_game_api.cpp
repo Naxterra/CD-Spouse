@@ -21606,6 +21606,65 @@ struct LiveMarriedSpouseInfo {
     float dist_sq = 0.0f;
 };
 
+bool seh_probe_other_female_near_player(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t spouse_actor_key,
+    float max_dist_sq) noexcept {
+    __try {
+        if (!syms.g_game_client || !syms.g_char_info_mgr) return false;
+        const auto* gc = reinterpret_cast<const uint8_t*>(*syms.g_game_client);
+        if (!gc) return false;
+        const auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(gc + 0x30);
+        if (!actor_mgr) return false;
+        const auto* sp = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50);
+        if (!sp) return false;
+        const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+        if (self_key == 0) return false;
+        const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
+        if (!prox_holder) return false;
+        const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
+        if (!prox_list || prox_list[syms.prox_ready_off] == 0) return false;
+        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms.prox_entries_off);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(prox_list + syms.prox_count_off);
+        if (!entries || count == 0 || count > 16384u) return false;
+        const auto* char_mgr = reinterpret_cast<const uint8_t*>(*syms.g_char_info_mgr);
+        if (!char_mgr) return false;
+        const auto* char_arr = *reinterpret_cast<const uint8_t* const*>(char_mgr + 0x18);
+        const uint32_t char_cnt = *reinterpret_cast<const uint32_t*>(char_mgr + 0x20);
+        if (!char_arr || char_cnt == 0 || char_cnt > 65535u) return false;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* pe = entries + static_cast<size_t>(i) * 0x28u;
+            const auto* actor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
+            const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
+            if (!(dist_sq >= 0.0f)) continue;
+            if (dist_sq > max_dist_sq) break;
+            if (!actor || actor == sp) continue;
+            const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
+            if (akey == 0 || akey == self_key || akey == spouse_actor_key) continue;
+            const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+            if (!info || !comps) continue;
+            const uint8_t atype = info[1];
+            if (atype == kActorTypeGimmick || atype == 0 || atype == 1) continue;
+            const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+            if (!status_comp || status_comp[0x293] != 0) continue;
+            const uint16_t cidx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+            if (cidx >= char_cnt) continue;
+            const auto* ci = *reinterpret_cast<const uint8_t* const*>(
+                char_arr + static_cast<size_t>(cidx) * 0x30u + 0x20u);
+            if (!ci) continue;
+            // Strictly living adult female NPC (CharacterInfo + 0x53 == 2).
+            if (ci[0x53] == 2u) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool seh_find_live_married_spouse(
     const ResolvedSpouseSymbols& syms,
     float max_dist_sq,
@@ -25302,7 +25361,7 @@ void seh_publish_and_apply_kiss_pose(
                 ? vec_sub(swayed_mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep))
                 : vec_add(swayed_mid_xz, vec_scale(anchor.axis_p2s, desired_pelvis_half_sep));
             Vec3 dxz = vec_sub(desired_pelvis_xz, Vec3{tel.pelvis_world.x, 0.0f, tel.pelvis_world.z});
-            dxz.y = 0.0f;
+            dxz.y = std::clamp(w.levitate_m, 0.0f, 0.25f);
             dxz = vec_scale(vec_clamp_len(dxz, 0.55f), w.body_w);
             const Vec3 local_delta = mat4_transform_dir(dxz, bc.inv_world_mat);
             bip01_local.m[3][0] += local_delta.x;
@@ -25422,7 +25481,7 @@ void seh_publish_and_apply_kiss_pose(
             target_lip = is_player
                 ? vec_sub(target_lip, vec_scale(anchor.axis_p2s, half_gap))
                 : vec_add(target_lip, vec_scale(anchor.axis_p2s, half_gap));
-            target_lip.y += w.breath_m + (is_player ? w.player_lip_y_off_m : w.spouse_lip_y_off_m);
+            target_lip.y += std::clamp(w.levitate_m, 0.0f, 0.25f) + w.breath_m + (is_player ? w.player_lip_y_off_m : w.spouse_lip_y_off_m);
             Vec3 residual = vec_sub(target_lip, cur_lip_pos);
             Vec3 res_xz{residual.x, 0.0f, residual.z};
             res_xz = vec_clamp_len(res_xz, 0.38f);
@@ -26088,7 +26147,8 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         }
     }
 
-    // Rotate strictly across real lip-to-lip kiss choreographies (never forehead or cheek kiss).
+    // Witch spouses use the signature levitating VoidEmbrace choreography with Beat-3 whispers;
+    // non-Witch spouses rotate cleanly across the 4 grounded lip-to-lip choreographies.
     static constexpr KissVariant kRealLipKissOrder[4] = {
         KissVariant::SensualEmbrace,
         KissVariant::PassionatePullIn,
@@ -26096,9 +26156,12 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
         KissVariant::PlayfulDoublePeck,
     };
     static std::atomic<uint32_t> s_next_kiss_variant{0u};
+    const bool is_witch_kiss = (wardrobe_last_spouse_char_idx_ != kInvalidIndex16 &&
+        lookup_witch_school(wardrobe_last_spouse_char_idx_) != WitchSchool::None);
     const uint32_t var_slot = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed) % 4u;
-    const KissVariant chosen_variant = kRealLipKissOrder[var_slot];
+    const KissVariant chosen_variant = is_witch_kiss ? KissVariant::VoidEmbrace : kRealLipKissOrder[var_slot];
     const uint32_t var_idx = static_cast<uint32_t>(chosen_variant);
+    kiss_whisper_fired_ = false;
 
     KissRuntimeStateSnapshot snap{};
     snap.mode = mode;
@@ -26351,8 +26414,14 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
     if (w.finished) {
         write_kiss_state_snapshot(KissRuntimeStateSnapshot{});
         kiss_ui_was_active_ = false;
+        kiss_whisper_fired_ = false;
         publish_wardrobe_snapshot(cfg, true);
         return;
+    }
+
+    if (cfg.enable_kiss_whispers && w.whisper_window && !kiss_whisper_fired_) {
+        kiss_whisper_fired_ = true;
+        fire_spouse_banter(BanterEvent::KissWhisper, cfg, now_ms, true);
     }
 
     if (!logged_radial_kiss_eval_ && elapsed >= 1.50f) {
@@ -26621,6 +26690,8 @@ BanterEvent map_mind_reaction_to_banter(MindEvent ev) noexcept {
             return BanterEvent::ShopTease;
         case MindEvent::ReunionLong:
             return BanterEvent::Greeting;
+        case MindEvent::Jealousy:
+            return BanterEvent::Jealousy;
         default:
             return BanterEvent::AutonomousAction;
     }
@@ -27018,6 +27089,12 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
     in.weapon_already_equipped = (school != WitchSchool::None) ||
         (found_near && last_equipped_actor_key_ == spouse.spouse_actor_key && last_equipped_item_idx_ == desired_weapon_idx);
     in.autonomy_cooldown_sec = cfg.mind_autonomy_cooldown_seconds;
+    in.enable_jealousy = (school != WitchSchool::None) && cfg.enable_witch_jealousy;
+    in.jealousy_cooldown_sec = cfg.witch_jealousy_cooldown_seconds;
+    if (in.enable_jealousy && found_near && live_enemies == 0u && !in.kiss_active && !in.shop_open) {
+        const float r = static_cast<float>(std::clamp(cfg.witch_jealousy_radius_m, 2u, 10u));
+        in.other_female_near_player = seh_probe_other_female_near_player(syms_, spouse.spouse_actor_key, r * r);
+    }
 
     MindTickResult res{};
     MoodExpressionSnapshot expr_snap{};

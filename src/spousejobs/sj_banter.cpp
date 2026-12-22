@@ -119,6 +119,8 @@ const char* banter_event_key(BanterEvent ev) noexcept {
         case BanterEvent::Nightfall: return "Nightfall";
         case BanterEvent::ShopTease: return "ShopTease";
         case BanterEvent::AutonomousAction: return "AutonomousAction";
+        case BanterEvent::Jealousy: return "Jealousy";
+        case BanterEvent::KissWhisper: return "KissWhisper";
         default: return "Unknown";
     }
 }
@@ -143,6 +145,8 @@ bool parse_banter_event_key(std::string_view key, BanterEvent& out_ev) noexcept 
     if (k == "nightfall" || k == "night") { out_ev = BanterEvent::Nightfall; return true; }
     if (k == "shoptease" || k == "shop_tease" || k == "shop") { out_ev = BanterEvent::ShopTease; return true; }
     if (k == "autonomousaction" || k == "autonomous_action" || k == "decision") { out_ev = BanterEvent::AutonomousAction; return true; }
+    if (k == "jealousy" || k == "jealous" || k == "possessive") { out_ev = BanterEvent::Jealousy; return true; }
+    if (k == "kisswhisper" || k == "kiss_whisper" || k == "whisper") { out_ev = BanterEvent::KissWhisper; return true; }
     return false;
 }
 
@@ -182,6 +186,8 @@ bool is_interactive_banter_event(BanterEvent ev) noexcept {
         case BanterEvent::WardrobeChange:
         case BanterEvent::RideStart:
         case BanterEvent::AutonomousAction:
+        case BanterEvent::Jealousy:
+        case BanterEvent::KissWhisper:
             return true;
         default:
             return false;
@@ -491,7 +497,21 @@ std::string default_banter_ini_text() {
         "AffectionKiss.Affectionate=Every time you kiss me like that, the whole world goes quiet.\n"
         "AffectionKiss.Affectionate=You really do have me wrapped around your finger, do you not?\n"
         "AffectionKiss.Playful=Stealing kisses in broad daylight? Very bold for a married man.\n"
-        "AffectionKiss.Playful=Careful, husband. Keep that up and I will cast a spell to keep you right here.\n";
+        "AffectionKiss.Playful=Careful, husband. Keep that up and I will cast a spell to keep you right here.\n"
+        "\n"
+        "Jealousy=Step away from her, before I turn this whole square to ash.\n"
+        "Jealousy=Keep staring at her and see how fast my patience runs dry.\n"
+        "Jealousy=She is smiling at you. Give me one reason not to curse her where she stands.\n"
+        "Jealousy=You belong beside me, husband. Not trading glances with strays.\n"
+        "Jealousy=One more step toward her and you will remember why men fear a Witch.\n"
+        "Jealousy=Eyes back on me. Now. Unless you want a demonstration.\n"
+        "\n"
+        "KissWhisper=Closer. Do not stop.\n"
+        "KissWhisper=You taste like iron and fire. Again.\n"
+        "KissWhisper=Mine. Every breath, every heartbeat.\n"
+        "KissWhisper=Stay still. Let me take your breath.\n"
+        "KissWhisper=The whole world disappears when you hold me like this.\n"
+        "KissWhisper=Do not dare pull away yet, husband.\n";
 }
 
 BanterPack parse_banter_ini(const std::string& text) {

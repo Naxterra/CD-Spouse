@@ -75,6 +75,10 @@ struct SpouseJobsConfig {
     bool mind_allow_autonomous_affection = true;
     uint32_t mind_autonomy_cooldown_seconds = 25u;
     uint32_t mind_expression_intensity_percent = 100u;
+    bool enable_witch_jealousy = true;
+    uint32_t witch_jealousy_radius_m = 4u;
+    uint32_t witch_jealousy_cooldown_seconds = 45u;
+    bool enable_kiss_whispers = true;
 
     // Unified Dark-Mode Hub Menu hotkey (Ctrl+F2 by default, disjoint from all sibling mods).
     uint32_t hotkey_menu = 0x00010071u;     // Ctrl+F2 (kModCtrl | VK_F2)

@@ -458,6 +458,7 @@ const char* kiss_variant_name(KissVariant variant) noexcept {
     case KissVariant::ForeheadToLips:    return "ForeheadToLips";
     case KissVariant::JawlineCaressSway: return "JawlineCaressSway";
     case KissVariant::SensualEmbrace:    return "SensualEmbrace";
+    case KissVariant::VoidEmbrace:       return "VoidEmbrace";
     default:                             return "ClassicEmbrace";
     }
 }
@@ -668,6 +669,40 @@ KissPhaseWeights evaluate_kiss_phase(
         out.embrace_deepen = std::clamp(body_env * (0.65f + 0.35f * quintic_smoothstep(0.05f, 0.45f, u)), 0.0f, 1.0f);
         out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 1.05f);
         out.finger_curl = std::clamp(body_env * (0.82f + 0.18f * out.embrace_deepen), 0.0f, 1.0f);
+        out.whisper_window = (catch_b >= 0.45f);
+    } else if (variant == KissVariant::VoidEmbrace) {
+        // Signature Witch outworldly multi-beat embrace:
+        // Slow magnetic draw-in, deep unhurried lip lock, Beat-3 breathless micro-part for a whisper,
+        // shared 16 cm anti-gravity levitation, and a deeper possessive second wave on the opposite tilt.
+        const float wave1 = hold_env * quintic_smoothstep(0.05f, 0.16f, u) * (1.0f - quintic_smoothstep(0.36f, 0.43f, u));
+        const float whisper_b = hold_env * quintic_smoothstep(0.39f, 0.46f, u) * (1.0f - quintic_smoothstep(0.51f, 0.59f, u));
+        const float wave2 = hold_env * quintic_smoothstep(0.54f, 0.64f, u) * (1.0f - quintic_smoothstep(0.87f, 0.97f, u));
+        const float active_v = std::clamp(wave1 + wave2, 0.0f, 1.0f);
+        const float slow_pulse = std::sin((elapsed_sec - kiss_in_start) * 2.65f);
+        const float slow_pulse_pos = 0.5f + 0.5f * slow_pulse;
+        const float void_sway = std::sin((elapsed_sec - body_in_start) * 0.78f);
+
+        out.pelvis_pull_m = body_env * (-0.038f * wave1 - 0.045f * wave2 - 0.024f * whisper_b);
+        out.tilt_scale = 1.42f * wave1 - 1.52f * wave2 + 0.12f * whisper_b;
+        out.lip_gap_m = active_v * (-0.0048f - 0.0009f * wave2 + 0.0014f * (1.0f - slow_pulse_pos))
+                      + whisper_b * 0.016f;
+        out.lip_pulse = active_v * slow_pulse;
+        out.jaw_open = std::clamp(active_v * (0.30f + 0.50f * slow_pulse_pos) + whisper_b * 0.34f, 0.0f, 0.86f);
+        out.breath_m = hold_env * (0.0085f * std::sin(elapsed_sec * 1.25f)) + whisper_b * 0.013f;
+        out.body_sway_m = hold_env * 0.028f * void_sway;
+        out.torso_sway_rad = hold_env * (3.8f * kDegToRad) * void_sway;
+        out.sway_rad = active_v * (5.0f * kDegToRad) * std::sin(elapsed_sec * 1.05f);
+        out.head_nod_rad = active_v * (3.6f * kDegToRad) * slow_pulse + whisper_b * (2.0f * kDegToRad);
+        out.smile_w = std::clamp(whisper_b * 0.62f + release_linger * 0.88f, 0.0f, 1.0f);
+        out.eye_w = std::clamp(out.eye_w * (1.0f - 0.12f * whisper_b), 0.0f, 1.0f);
+        out.embrace_deepen = std::clamp(body_env * (0.70f + 0.30f * quintic_smoothstep(0.05f, 0.42f, u)), 0.0f, 1.0f);
+        out.caress_phase = body_env * std::sin((elapsed_sec - body_in_start) * 0.88f);
+        out.finger_curl = std::clamp(body_env * (0.85f + 0.15f * out.embrace_deepen), 0.0f, 1.0f);
+        const float hover_wave = 1.0f + 0.12f * std::sin((elapsed_sec - kiss_in_start) * 1.40f);
+        out.levitate_m = std::clamp(hold_env * 0.16f * hover_wave, 0.0f, 0.22f);
+        out.whisper_window = (whisper_b >= 0.40f);
+    } else {
+        out.whisper_window = (breath_pause >= 0.45f);
     }
 
     if (cancel_elapsed_sec >= 0.0f) {
@@ -705,6 +740,8 @@ KissPhaseWeights evaluate_kiss_phase(
         out.spouse_pitch_off_rad *= mult;
         out.player_torso_lean_off_rad *= mult;
         out.spouse_torso_lean_off_rad *= mult;
+        out.levitate_m *= mult;
+        out.whisper_window = false;
     }
 
     return out;
@@ -830,7 +867,7 @@ void compute_embrace_hand_targets(
     const float caress = std::clamp(caress_phase, -1.0f, 1.0f);
 
     if (is_player) {
-        if (variant == KissVariant::SensualEmbrace) {
+        if (variant == KissVariant::SensualEmbrace || variant == KissVariant::VoidEmbrace) {
             // Intimate sensual hold: Kliff's left hand rests low on her hip/small of back pulling her flush,
             // while his right hand slides behind her nape/neck guiding her face into his kiss.
             const Vec3 l_hip = vec_add(partner.pelvis_world,

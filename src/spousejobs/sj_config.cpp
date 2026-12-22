@@ -204,6 +204,16 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.mind_expression_intensity_percent > 150u) {
         cfg.mind_expression_intensity_percent = 150u;
     }
+    if (cfg.witch_jealousy_radius_m < 2u) {
+        cfg.witch_jealousy_radius_m = 2u;
+    } else if (cfg.witch_jealousy_radius_m > 10u) {
+        cfg.witch_jealousy_radius_m = 10u;
+    }
+    if (cfg.witch_jealousy_cooldown_seconds < 10u) {
+        cfg.witch_jealousy_cooldown_seconds = 10u;
+    } else if (cfg.witch_jealousy_cooldown_seconds > 300u) {
+        cfg.witch_jealousy_cooldown_seconds = 300u;
+    }
     // Keep ToggleMenu always safely bindable so the user can never lock themselves out of the in-game Hub.
     constexpr uint32_t kDefaultMenuHotkey = nax::hk::make_chord(VK_F2, nax::hk::kModCtrl);
     if (cfg.hotkey_menu == 0u || !is_supported_hotkey(cfg.hotkey_menu)) {
@@ -472,6 +482,10 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "mindallowautonomousaffection") cfg.mind_allow_autonomous_affection = parse_bool(val, cfg.mind_allow_autonomous_affection);
             else if (key == "mindautonomycooldownseconds") cfg.mind_autonomy_cooldown_seconds = parse_u32(val, cfg.mind_autonomy_cooldown_seconds);
             else if (key == "mindexpressionintensitypercent") cfg.mind_expression_intensity_percent = parse_u32(val, cfg.mind_expression_intensity_percent);
+            else if (key == "enablewitchjealousy" || key == "enablejealousy") cfg.enable_witch_jealousy = parse_bool(val, cfg.enable_witch_jealousy);
+            else if (key == "witchjealousyradiusmeters" || key == "jealousyradiusmeters") cfg.witch_jealousy_radius_m = parse_u32(val, cfg.witch_jealousy_radius_m);
+            else if (key == "witchjealousycooldownseconds" || key == "jealousycooldownseconds") cfg.witch_jealousy_cooldown_seconds = parse_u32(val, cfg.witch_jealousy_cooldown_seconds);
+            else if (key == "enablekisswhispers" || key == "kisswhispers") cfg.enable_kiss_whispers = parse_bool(val, cfg.enable_kiss_whispers);
         } else if (section == "hotkeys") {
             if (key == "togglemenu" || key == "openmenu" || key == "hotkeymenu") cfg.hotkey_menu = parse_hotkey_value(val, cfg.hotkey_menu);
             else if (key == "toggleenabled") cfg.hotkey_toggle = parse_hotkey_value(val, cfg.hotkey_toggle);
@@ -592,7 +606,13 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "; Minimum seconds between autonomous Utility AI actions (5-300).\n";
     out << "MindAutonomyCooldownSeconds=" << cfg.mind_autonomy_cooldown_seconds << "\n";
     out << "; Strength percentage for procedural mood facial expressions (0-150).\n";
-    out << "MindExpressionIntensityPercent=" << cfg.mind_expression_intensity_percent << "\n\n";
+    out << "MindExpressionIntensityPercent=" << cfg.mind_expression_intensity_percent << "\n";
+    out << "; Trigger jealous glares and possessive warnings when you linger near other female NPCs with a Witch spouse.\n";
+    out << "EnableWitchJealousy=" << (cfg.enable_witch_jealousy ? 1 : 0) << "\n";
+    out << "WitchJealousyRadiusMeters=" << cfg.witch_jealousy_radius_m << "\n";
+    out << "WitchJealousyCooldownSeconds=" << cfg.witch_jealousy_cooldown_seconds << "\n";
+    out << "; Play breathless mid-kiss whispers during Beat 3 of lip-to-lip embraces.\n";
+    out << "EnableKissWhispers=" << (cfg.enable_kiss_whispers ? 1 : 0) << "\n\n";
     out << "[Hotkeys]\n";
     out << "; Press ToggleMenu (default Ctrl+F2) in-game to open the Dark-Mode SpouseJobs Hub (Wardrobe, Actions, Toggles, and Click-to-Rebind Hotkeys).\n";
     out << "; All other hotkeys default to None so they never collide with sibling plugins; rebind any key live inside the Hub UI.\n";

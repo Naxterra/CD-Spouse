@@ -220,7 +220,8 @@ enum class KissVariant : uint8_t {
     ForeheadToLips = 4,    // Devoted forehead kiss: Kliff kisses her forehead cleanly while she tucks softly into his chest
     JawlineCaressSway = 5, // Passionate neck & jawline kiss gliding into a deep lip kiss
     SensualEmbrace = 6,    // Slow, deeply intimate married-couple kiss: tight hip/nape embrace, opposite-tilt waves & lingering breath
-    Count = 7,
+    VoidEmbrace = 7,       // Witch signature outworldly embrace: slow magnetic pull-in, 16 cm levitation, Beat-3 breathless whisper, deep possessive second wave
+    Count = 8,
 };
 
 const char* kiss_variant_name(KissVariant variant) noexcept;
@@ -254,6 +255,8 @@ struct KissPhaseWeights {
     float spouse_pitch_off_rad = 0.0f;      // Extra head pitch for spouse (rad, + = chin up)
     float player_torso_lean_off_rad = 0.0f; // Extra torso lean for player (rad, + = lean forward over spouse)
     float spouse_torso_lean_off_rad = 0.0f; // Extra torso lean for spouse (rad, - = dramatic romantic dip back)
+    float levitate_m = 0.0f;                // Shared anti-gravity hover lift for both partners (m)
+    bool whisper_window = false;            // True during Beat 3 breathless micro-part to fire a mid-kiss whisper
     bool finished = false;
 };
 
