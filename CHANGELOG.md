@@ -2,6 +2,18 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.2.0] - 2026-12-22
+
+### Added
+- Added `SensualEmbrace` as the lead lip-to-lip kiss choreography and locked the kiss rotation strictly to four real dead-center lip-to-lip embraces (`SensualEmbrace`, `PassionatePullIn`, `ClassicEmbrace`, and `PlayfulDoublePeck`).
+- Added clipboard copy, cut, and paste (`Ctrl+C`, `Ctrl+X`, and `Ctrl+V`) support to the Wardrobe and Loadout search boxes.
+- Expanded every base banter event in `NaxSpouseBanter.ini` to at least six distinct lines for both `[Default]` and `[Witch]` profiles, paired with an expanded optional Voice Pack (`Nax-SpouseJobs-VoicePack-v2.2.0.zip`) containing 696 normalized 24 kHz mono 16-bit PCM voice clips across all six voice folders.
+
+### Fixed
+- Restored visible vertical speech lip-sync through `LOD 1` while removing sideways lip-corner pinch and mouth grimace from Companion Mind facial expressions.
+- Removed awkward forehead, cheek, neck, and broken-dip kiss variants and fixed inverted torso lean signs during close embraces.
+- Updated repository license to the Nax Source-Available License 1.1.
+
 ## [2.1.0] - 2026-12-21
 
 ### Added
