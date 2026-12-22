@@ -17822,12 +17822,12 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         const bool want_aura = cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
             lstats.active_ward != LoadoutWardKind::None;
         uint32_t aura_key = 0u;
-        float aura_scale = 0.48f;
+        float aura_scale = 0.28f;
         switch (lstats.active_ward) {
-            case LoadoutWardKind::FrostWard: aura_key = 1001369u; aura_scale = 0.50f; break; // fx_object_projectile_c_ice_wait1
-            case LoadoutWardKind::FlameWard: aura_key = 1000343u; aura_scale = 0.44f; break; // fx_fire_cast_a_cast2
-            case LoadoutWardKind::StormAura: aura_key = 1001990u; aura_scale = 0.48f; break; // fx_windarrow_casting_charge
-            case LoadoutWardKind::VoidWard:  aura_key = 1001353u; aura_scale = 0.48f; break; // fx_Battle_Hexe_Purple_Bomb_wait1
+            case LoadoutWardKind::FrostWard: aura_key = 1001039u; aura_scale = 0.28f; break; // fx_icearrow_casting_charge (subtle frost sparkle)
+            case LoadoutWardKind::FlameWard: aura_key = 1000578u; aura_scale = 0.30f; break; // fx_glow_aura_b_aura1 (soft warm glow)
+            case LoadoutWardKind::StormAura: aura_key = 1000097u; aura_scale = 0.30f; break; // fx_common_aura_b_switch_01 (clean arcane shimmer)
+            case LoadoutWardKind::VoidWard:  aura_key = 1000578u; aura_scale = 0.28f; break; // fx_glow_aura_b_aura1 (clean glow, zero crows)
             default: break;
         }
         if (!want_aura || aura_key == 0u) {
@@ -17841,7 +17841,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             const bool need_pulse = (ambient_aura_tag_ == 0u) ||
                 (ambient_aura_eff_key_ != aura_key) ||
                 (ambient_aura_host_key_ != spouse_actor_key) ||
-                (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 900u);
+                (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 2600u);
             if (need_pulse) {
                 EngineWorldPosition sp_wpos{};
                 if (seh_read_actor_world_pos_locked(syms_, spouse_client, sp_wpos)) {
