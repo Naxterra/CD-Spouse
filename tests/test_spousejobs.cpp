@@ -3005,15 +3005,15 @@ TEST_CASE(witch_void_embrace_stays_grounded_exposes_whisper_window_and_banter_ha
     REQUIRE(!rt.enable_kiss_whispers);
 }
 
-TEST_CASE(witch_aura_defaults_combat_only_toggles_and_strips_projectile_orbs) {
+TEST_CASE(witch_aura_defaults_always_on_toggles_and_strips_projectile_orbs) {
     auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.witch_ambient_aura_idle);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
     REQUIRE(!cfg.witch_ambient_aura_idle);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(!rt.witch_ambient_aura_idle);
     REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
     REQUIRE(cfg.witch_ambient_aura_idle);
-    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
-    REQUIRE(rt.witch_ambient_aura_idle);
-    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
-    REQUIRE(!cfg.witch_ambient_aura_idle);
 
     for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
                               nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {

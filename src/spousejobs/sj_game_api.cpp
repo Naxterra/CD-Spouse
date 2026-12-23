@@ -1696,6 +1696,108 @@ bool seh_lookup_effect_info_idx_by_key(
     }
 }
 
+bool seh_ascii_contains_ci(const char* hay, size_t max_len, const char* needle) noexcept {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = 0;
+    while (needle[nlen] != '\0') ++nlen;
+    size_t hlen = 0;
+    while (hlen < max_len && hay[hlen] != '\0') {
+        const unsigned char c = static_cast<unsigned char>(hay[hlen]);
+        if (c < 0x20u || c > 0x7Eu) return false;
+        ++hlen;
+    }
+    if (hlen < nlen || hlen == max_len) return false;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        size_t j = 0;
+        for (; j < nlen; ++j) {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+void seh_resolve_ambient_aura_effect_keys(
+    const ResolvedSpouseSymbols& syms,
+    uint32_t& out_idle_red,
+    uint32_t& out_char_aura,
+    uint32_t& out_crimson1,
+    uint32_t& out_scanned) noexcept {
+    out_idle_red = 0u;
+    out_char_aura = 0u;
+    out_crimson1 = 0u;
+    out_scanned = 0u;
+    if (!syms.g_effect_info_mgr || !syms.fn_get_effect_info_by_idx) {
+        return;
+    }
+    __try {
+        void* eff_mgr_v = *syms.g_effect_info_mgr;
+        const auto* mgr = reinterpret_cast<const uint8_t*>(eff_mgr_v);
+        if (!is_valid_ptr(mgr)) return;
+        const uint32_t bucket_cnt = *reinterpret_cast<const uint32_t*>(mgr + 0x58);
+        if (bucket_cnt == 0u || bucket_cnt > 1048576u) return;
+        const auto* buckets = *reinterpret_cast<const uint8_t* const*>(mgr + 0x68);
+        const auto* nodes = *reinterpret_cast<const uint8_t* const* const*>(mgr + 0x70);
+        if (!is_valid_ptr(buckets) || !is_valid_ptr(nodes)) return;
+
+        const uint32_t b_limit = (bucket_cnt < 65536u) ? bucket_cnt : 65536u;
+        const size_t info_offs[5] = {0x00u, 0x08u, 0x20u, 0x28u, 0x30u};
+        const size_t data_offs[5] = {0x00u, 0x08u, 0x10u, 0x18u, 0x20u};
+        for (uint32_t b = 0u; b < b_limit; ++b) {
+            const uint8_t* bucket = buckets + (static_cast<size_t>(b) << 8);
+            const uint32_t n = *reinterpret_cast<const uint32_t*>(bucket);
+            if (n == 0u || n > 30u) continue;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint32_t key = *reinterpret_cast<const uint32_t*>(bucket + 8u + static_cast<size_t>(i) * 8u);
+                const uint32_t node_idx = *reinterpret_cast<const uint32_t*>(bucket + 12u + static_cast<size_t>(i) * 8u);
+                if (key == 0u || node_idx >= 1048576u) continue;
+                const uint8_t* node = nodes[node_idx];
+                if (!is_valid_ptr(node) || *reinterpret_cast<const uint32_t*>(node + 4u) != key) continue;
+                const uint16_t idx = *reinterpret_cast<const uint16_t*>(node + 8u);
+                if (idx == kInvalidIndex16) continue;
+                const auto* eff_info = reinterpret_cast<const uint8_t*>(
+                    reinterpret_cast<FnGetEffectInfoByIdx>(syms.fn_get_effect_info_by_idx)(eff_mgr_v, idx));
+                if (!is_valid_ptr(eff_info)) continue;
+                ++out_scanned;
+                const auto* eff_data = *reinterpret_cast<const uint8_t* const*>(eff_info + 0x10);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const uint8_t* base = (pass == 0) ? eff_info : eff_data;
+                    if (!is_valid_ptr(base)) continue;
+                    const size_t* offs = (pass == 0) ? info_offs : data_offs;
+                    for (int k = 0; k < 5; ++k) {
+                        const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(base + offs[k]);
+                        if (!is_valid_ptr(p)) continue;
+                        // Probe both direct char* and PA::StringData (+0x08 char*)
+                        const char* cands[2] = {
+                            reinterpret_cast<const char*>(p),
+                            reinterpret_cast<const char*>(p + 8u)
+                        };
+                        for (int c = 0; c < 2; ++c) {
+                            if (out_idle_red == 0u && seh_ascii_contains_ci(cands[c], 160u, "idle_red")) {
+                                out_idle_red = key;
+                            }
+                            if (out_char_aura == 0u && seh_ascii_contains_ci(cands[c], 160u, "char_aura")) {
+                                out_char_aura = key;
+                            }
+                            if (out_crimson1 == 0u && seh_ascii_contains_ci(cands[c], 160u, "crimson1")) {
+                                out_crimson1 = key;
+                            }
+                        }
+                    }
+                }
+                if (out_idle_red != 0u && out_char_aura != 0u && out_crimson1 != 0u) {
+                    return;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 bool seh_push_effect_desc_to_ctrl_50_locked(
     const ResolvedSpouseSymbols& syms,
     void* effect_ctrl,
@@ -17806,17 +17908,30 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         witch_offense_casts_in_fight_ = 0u;
     }
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
-    // Layered subtle Witch elemental aura (zero ground-candle projectile orbs 1001369/1001368):
-    // - Combat-only by default (completely off during idle, exploration, dialogue, kisses, and cutscenes).
-    // - Optional Settings toggle (WitchAmbientAuraIdle) enables a conservative 25-35% ambient idle glow.
-    // - Layers: (1) Silhouette Rim glow (1000578), (2) Rising Ethereal Wisps / dark shadow smoke
-    //   (1000097 / 1001054), (3) Sparse rising motes (1000523 in combat), and (4) Hand/wrist focal
-    //   accents in combat (Frost Cyan 1001039 + Electric Violet 1001676 for Wisdom/Elowen).
+    // Persistent, strictly silent ambient Witch aura (separate from combat attack spells):
+    // - Always active during idle, walking, following, and combat when WitchAmbientAuraIdle=1 (default).
+    // - Automatically pauses while cutscene_suppressed_ is active or during RealLipKiss, resuming immediately after.
+    // - Resolves Option C native silent character effects (fx_abyss_artifact_enforce_a__idle_red, char_aura,
+    //   cdfx_charactereffect_01a__crimson1) at runtime via EffectInfoManager; falls back cleanly to Option B
+    //   (1001054 dark shadow smoke + 1001353 dark violet void mist) with zero looping flame hiss and zero orbs.
     if (syms_.can_spawn_client_vfx() && spouse_client != nullptr) {
+        static bool s_ambient_keys_resolved = false;
+        static uint32_t s_key_idle_red = 0u;
+        static uint32_t s_key_char_aura = 0u;
+        static uint32_t s_key_crimson1 = 0u;
+        if (!s_ambient_keys_resolved) {
+            s_ambient_keys_resolved = true;
+            uint32_t scanned = 0u;
+            seh_resolve_ambient_aura_effect_keys(syms_, s_key_idle_red, s_key_char_aura, s_key_crimson1, scanned);
+            nax::Logger::instance().info(
+                "AmbientAuraVfx resolved (scanned=%u): idle_red=%u char_aura=%u crimson1=%u (fallback=1001054+1001353).",
+                scanned, s_key_idle_red, s_key_char_aura, s_key_crimson1);
+        }
+
         const bool in_combat_aura = has_live_enemies || active_witch_spell_.active;
         const bool want_aura = cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
             lstats.active_ward != LoadoutWardKind::None &&
-            (in_combat_aura || cfg.witch_ambient_aura_idle);
+            (cfg.witch_ambient_aura_idle || in_combat_aura);
         auto clear_layered_aura = [&]() {
             if (ambient_aura_tag_ != 0u) {
                 seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
@@ -17839,18 +17954,22 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         if (!want_aura) {
             clear_layered_aura();
         } else {
-            // Layer 1: Dark shadow smoke base trailing softly off lower body/hem (no giant glowing orbs)
             const bool use_void_mist = (lstats.active_ward == LoadoutWardKind::VoidWard);
-            const uint32_t rim_key = 1001054u; // fx_abyss_hand_cannon_casting (dark shadow/void smoke base)
-            const float rim_scale = in_combat_aura ? 0.24f : 0.16f;
-            // Layer 2: Wispy crimson arcane embers (or dark violet void mist for VoidWard) trailing off hem/torso
-            const uint32_t wisp_key = use_void_mist
-                ? 1001353u // fx_Battle_Hexe_Purple_Bomb_wait1 (dark violet void mist)
-                : 1002031u; // fx_firearrow_casting_charge_lv3 (wispy crimson embers + smoke)
-            const float wisp_scale = in_combat_aura ? 0.22f : 0.14f;
-            // Layer 3: Combat-only subtle rising crimson embers along lower dress hem
-            const uint32_t mote_key = in_combat_aura ? (use_void_mist ? 1001054u : 1000343u) : 0u;
-            const float mote_scale = 0.19f;
+            // Option C native silent crimson character aura priority: idle_red -> crimson1 -> char_aura -> Option B silent mist
+            const uint32_t native_crimson_key = (s_key_idle_red != 0u) ? s_key_idle_red
+                : ((s_key_crimson1 != 0u) ? s_key_crimson1 : s_key_char_aura);
+            // Layer 1: Soft translucent dark shadow smoke clinging around lower dress hem (strictly silent)
+            const uint32_t rim_key = 1001054u;
+            const float rim_scale = in_combat_aura ? 0.18f : 0.14f;
+            // Layer 2: Native silent crimson idle aura (Option C) or dark-violet void mist (Option B)
+            const uint32_t wisp_key = (!use_void_mist && native_crimson_key != 0u)
+                ? native_crimson_key
+                : 1001353u; // fx_Battle_Hexe_Purple_Bomb_wait1 (silent dark-violet void mist)
+            const float wisp_scale = (!use_void_mist && native_crimson_key != 0u)
+                ? (in_combat_aura ? 0.24f : 0.18f)
+                : (in_combat_aura ? 0.17f : 0.13f);
+            // Keep Layer 3 unused in ambient mode so zero looping flame hiss or visual clutter occurs
+            const uint32_t mote_key = 0u;
 
             const bool need_reattach = (ambient_aura_tag_ == 0u) ||
                 (ambient_aura_eff_key_ != rim_key) ||
@@ -17860,8 +17979,8 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                 (ambient_aura_in_combat_ != in_combat_aura);
             if (need_reattach) {
                 clear_layered_aura();
-                const float hem_off[3] = {0.0f, 0.42f, -0.06f};
-                const float torso_off[3] = {0.0f, 0.92f, 0.0f};
+                const float hem_off[3] = {0.0f, 0.38f, -0.05f};
+                const float torso_off[3] = {0.0f, 0.72f, -0.04f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
                 const uint32_t t_rim = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
@@ -17875,35 +17994,8 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                     ambient_aura_wisp_tag_ = t_wisp;
                     ambient_aura_wisp_key_ = wisp_key;
                 }
-                if (mote_key != 0u) {
-                    const uint32_t t_mote = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
-                    if (seh_spawn_client_world_effect(
-                            syms_, spouse_client, mote_key, t_mote, hem_off, local_rot, mote_scale, false, nullptr, nullptr)) {
-                        ambient_aura_mote_tag_ = t_mote;
-                        ambient_aura_mote_key_ = mote_key;
-                    }
-                }
                 ambient_aura_host_key_ = spouse_actor_key;
                 ambient_aura_in_combat_ = in_combat_aura;
-                ambient_aura_last_pulse_ms_ = now_ms;
-            }
-            // Layer 4: Combat-only Hand & Wrist Focal Accents (wispy crimson arcane smoke/embers, or dark violet mist)
-            if (in_combat_aura && !active_witch_spell_.active &&
-                (ambient_aura_last_pulse_ms_ == 0u ||
-                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= 1400u))) {
-                const float left_hand[3]  = {-0.34f, 1.06f, 0.20f};
-                const float right_hand[3] = {0.34f, 1.06f, 0.20f};
-                const float id_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                uint32_t focal_left = 1000343u;  // Crimson arcane ember wisp (fx_fire_cast_a_cast2)
-                uint32_t focal_right = 1002031u; // Rising crimson embers/smoke (fx_firearrow_casting_charge_lv3)
-                if (use_void_mist) {
-                    focal_left = 1001054u;       // Dark shadow/void smoke (fx_abyss_hand_cannon_casting)
-                    focal_right = 1001353u;      // Dark violet mist (fx_Battle_Hexe_Purple_Bomb_wait1)
-                }
-                const uint32_t tl = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
-                const uint32_t tr = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
-                seh_spawn_client_world_effect(syms_, spouse_client, focal_left, tl, left_hand, id_q, 0.22f, false, nullptr, nullptr);
-                seh_spawn_client_world_effect(syms_, spouse_client, focal_right, tr, right_hand, id_q, 0.20f, false, nullptr, nullptr);
                 ambient_aura_last_pulse_ms_ = now_ms;
             }
         }

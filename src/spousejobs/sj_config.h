@@ -52,7 +52,7 @@ struct SpouseJobsConfig {
     // v1.7.0 Witch Spouse Elemental Combat Magic
     bool enable_witch_combat_magic = true;
     bool witch_magic_blessing_player = true;
-    bool witch_ambient_aura_idle = false;   // false = combat-only by default; true = subtle ambient idle glow (25-35%)
+    bool witch_ambient_aura_idle = true;    // true = always-on silent ambient aura (pauses in cutscenes/kisses); false = combat-only
     uint32_t witch_magic_cooldown_seconds = 5u;
     uint32_t witch_divine_power_percent = 160u; // 100..250: scales Witch spell power, cast speed, AoE, and bonus pulses
     uint32_t witch_power_spell_key = 0u;    // 0 = auto-discover Fire spell from SkillInfo
