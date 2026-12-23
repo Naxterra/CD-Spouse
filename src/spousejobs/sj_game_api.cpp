@@ -4540,7 +4540,8 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
     const NaxServerSpouseCmd& cmd) noexcept {
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::SummonSpouse);
-    fb.extra_flags = ((cmd.auto_follow & 2u) != 0u) ? 1u : 0u;
+    fb.extra_flags = static_cast<uint8_t>((((cmd.auto_follow & 2u) != 0u) ? 1u : 0u) |
+                                          (((cmd.auto_follow & 4u) != 0u) ? 2u : 0u));
     fb.status = 4;
 
     __try {
@@ -13592,6 +13593,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     last_auto_warp_ms_ = 0u;
     auto_catchup_consecutive_warps_ = 0u;
     auto_catchup_respawn_due_ms_ = 0u;
+    auto_catchup_backoff_until_ms_ = 0u;
+    auto_catchup_had_recent_respawn_ = false;
     g_gear_icon_pending_count.store(0u, std::memory_order_release);
     g_gear_icon_pending_cursor.store(0u, std::memory_order_release);
     g_gear_icons_ready_refresh.store(false, std::memory_order_release);
@@ -18283,7 +18286,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
     }
 }
 
-bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp) {
+bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp, bool silent_recovery) {
     if (!is_auto_warp && witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
         witch_swap_saved_following_ = auto_follow;
         force_abort_witch_combat_swap(true, now_ms, true);
@@ -18323,7 +18326,9 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
     NaxServerSpouseCmd cmd{};
     cmd.seq = seq;
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::SummonSpouse);
-    cmd.auto_follow = static_cast<uint8_t>((auto_follow ? 1u : 0u) | (is_auto_warp ? 2u : 0u));
+    cmd.auto_follow = static_cast<uint8_t>((auto_follow ? 1u : 0u) |
+                                           (is_auto_warp ? 2u : 0u) |
+                                           (silent_recovery ? 4u : 0u));
     cmd.self_char_idx = ps.self_char_idx;
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
@@ -18345,6 +18350,8 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
     if (!is_auto_warp) {
         last_fresh_summon_ms_ = now_ms;
         auto_catchup_respawn_due_ms_ = 0u;
+    auto_catchup_backoff_until_ms_ = 0u;
+    auto_catchup_had_recent_respawn_ = false;
         auto_catchup_consecutive_warps_ = 0u;
         spouse_far_since_ms_ = 0u;
         nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
@@ -19326,8 +19333,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         }
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_ && now_ms >= auto_catchup_respawn_due_ms_) {
             last_summon_ms_ = 0u;
-            if (request_summon_spouse(true, now_ms, false)) {
+            if (request_summon_spouse(true, now_ms, false, true)) {
                 auto_catchup_respawn_due_ms_ = 0u;
+                auto_catchup_backoff_until_ms_ = 0u;
+                auto_catchup_had_recent_respawn_ = true;
                 auto_catchup_consecutive_warps_ = 0u;
                 last_auto_warp_ms_ = now_ms;
                 spouse_far_since_ms_ = 0u;
@@ -19480,8 +19489,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_) {
             if (now_ms >= auto_catchup_respawn_due_ms_) {
                 last_summon_ms_ = 0u; // Bypass cooldown for our own 2-tick stuck-spouse recovery summon!
-                if (request_summon_spouse(true, now_ms, false)) {
+                if (request_summon_spouse(true, now_ms, false, true)) {
                     auto_catchup_respawn_due_ms_ = 0u;
+                    auto_catchup_backoff_until_ms_ = 0u;
+                    auto_catchup_had_recent_respawn_ = true;
                     auto_catchup_consecutive_warps_ = 0u;
                     last_auto_warp_ms_ = now_ms;
                     spouse_far_since_ms_ = 0u;
@@ -19491,17 +19502,33 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     auto_catchup_respawn_due_ms_ = now_ms + 250u;
                 }
             }
+        } else if (auto_catchup_backoff_until_ms_ != 0u && now_ms < auto_catchup_backoff_until_ms_) {
+            if (dist_to_player_m >= 0.0f && dist_to_player_m <= 38.0f) {
+                auto_catchup_backoff_until_ms_ = 0u;
+                auto_catchup_had_recent_respawn_ = false;
+            }
         } else {
             const SpouseCatchUpWarpEval wev = evaluate_spouse_catchup_warp(win);
             if (!wev.is_far) {
                 spouse_far_since_ms_ = 0u;
                 auto_catchup_consecutive_warps_ = 0u;
+                auto_catchup_had_recent_respawn_ = false;
             } else {
                 if (spouse_far_since_ms_ == 0u) {
                     spouse_far_since_ms_ = now_ms;
                 }
                 if (wev.should_warp) {
-                    if (auto_catchup_consecutive_warps_ >= 2u &&
+                    if (auto_catchup_had_recent_respawn_ && dist_to_player_m > 200.0f) {
+                        // Engine pushed LivingTogether spawn outside an instanced/restricted boss arena;
+                        // back off for 30s instead of despawn/respawn looping every 14s.
+                        auto_catchup_backoff_until_ms_ = now_ms + 30000u;
+                        auto_catchup_had_recent_respawn_ = false;
+                        auto_catchup_consecutive_warps_ = 0u;
+                        spouse_far_since_ms_ = 0u;
+                        nax::Logger::instance().info(
+                            "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after respawn (restricted boss/instance zone); backing off 30s.",
+                            static_cast<double>(dist_to_player_m));
+                    } else if (auto_catchup_consecutive_warps_ >= 2u &&
                         request_despawn_spouse_for_gear_respawn(now_ms)) {
                         auto_catchup_consecutive_warps_ = 0u;
                         auto_catchup_respawn_due_ms_ = now_ms + 450u;
@@ -19528,8 +19555,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         spouse_far_since_ms_ = 0u;
         if (auto_catchup_respawn_due_ms_ != 0u && !cutscene_suppressed_ && now_ms >= auto_catchup_respawn_due_ms_) {
             last_summon_ms_ = 0u; // Bypass cooldown for our own 2-tick stuck-spouse recovery summon!
-            if (request_summon_spouse(true, now_ms, false)) {
+            if (request_summon_spouse(true, now_ms, false, true)) {
                 auto_catchup_respawn_due_ms_ = 0u;
+                auto_catchup_backoff_until_ms_ = 0u;
+                auto_catchup_had_recent_respawn_ = true;
                 auto_catchup_consecutive_warps_ = 0u;
                 last_auto_warp_ms_ = now_ms;
                 nax::Logger::instance().info(
@@ -20785,13 +20814,14 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             continue;
         } else if (fb.kind == static_cast<uint8_t>(FeedbackKind::SummonSpouse)) {
             const bool was_auto_warp = ((fb.extra_flags & 1u) != 0u);
+            const bool was_silent_recovery = ((fb.extra_flags & 2u) != 0u);
             if (fb.status == 1) {
                 nax::Logger::instance().info(
                     "SummonSpouse%s: spouse %s (npcId=%u prevActor=0x%X).",
-                    was_auto_warp ? " [AutoCatchUp]" : "",
+                    (was_auto_warp || was_silent_recovery) ? " [AutoCatchUp]" : "",
                     was_auto_warp ? "warped beside player" : "summoned",
                     fb.new_count, fb.actor_key);
-                if (!was_auto_warp) {
+                if (!was_auto_warp && !was_silent_recovery) {
                     pending_summon_banter_ = true;
                     pending_summon_banter_after_ms_ = now_ms + 900u;
                     spouse_was_near_for_greeting_ = true;

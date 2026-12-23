@@ -548,7 +548,7 @@ public:
 
     // Dispatches a server-shard command to summon the player's married spouse to the player's location
     // (and optionally join her into the player's native Party for follow + combat assist).
-    bool request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp = false);
+    bool request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp = false, bool silent_recovery = false);
 
     // Toggles native Party companion mode (follow + combat assist) on the player's spawned married spouse.
     bool request_toggle_spouse_follow(uint64_t now_ms);
@@ -1014,6 +1014,8 @@ private:
     uint64_t last_fresh_summon_ms_ = 0u;
     uint8_t auto_catchup_consecutive_warps_ = 0u;
     uint64_t auto_catchup_respawn_due_ms_ = 0u;
+    uint64_t auto_catchup_backoff_until_ms_ = 0u;
+    bool auto_catchup_had_recent_respawn_ = false;
     uint64_t last_loadout_aura_ms_ = 0u;
     uint64_t last_loadout_regen_ms_ = 0u;
 
