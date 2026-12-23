@@ -2373,15 +2373,21 @@ TEST_CASE(spouse_catchup_warp_ignores_post_summon_grace_and_sector_desync_distan
     ev = nax::sj::evaluate_spouse_catchup_warp(in);
     REQUIRE(ev.is_far && ev.should_warp);
 
-    // Real cross-region distance (e.g. 4607.7m after fast-travel) must trigger catch-up once past settle grace.
+    // Loaded client actor reporting > 1000m (sector-origin desync, e.g. 4607.7m / 9885m / 11319.8m) must never trigger warp or despawn.
     in.distance_m = 4607.7f;
     ev = nax::sj::evaluate_spouse_catchup_warp(in);
-    REQUIRE(ev.is_far && ev.should_warp);
+    REQUIRE(!ev.is_far && !ev.should_warp);
 
-    // Absurd >50km uninitialized coordinate garbage must still be rejected.
-    in.distance_m = 99999.0f;
+    in.distance_m = 11319.8f;
     ev = nax::sj::evaluate_spouse_catchup_warp(in);
     REQUIRE(!ev.is_far && !ev.should_warp);
+
+    // Real cross-region fast travel unloads the client actor (spouse_client_loaded == false), which triggers catch-up cleanly.
+    in.spouse_client_loaded = false;
+    in.distance_m = -1.0f;
+    ev = nax::sj::evaluate_spouse_catchup_warp(in);
+    REQUIRE(ev.is_far && ev.should_warp);
+    in.spouse_client_loaded = true;
 
     // Loaded client actor with uninitialized negative sentinel distance (-1.0m) must also be ignored.
     in.distance_m = -1.0f;

@@ -1524,10 +1524,11 @@ SpouseCatchUpWarpEval evaluate_spouse_catchup_warp(const SpouseCatchUpWarpInput&
         out.is_far = true;
         required_dwell_ms = in.in_combat ? 400u : 900u;
     } else {
-        // Reject only NaN, negative sentinels, or absurd >50km uninitialized garbage;
-        // real cross-region fast-travel distances (e.g. 1.5km-6km between Hernand and Pailune)
-        // must still trigger AutoCatchUp once the 6000ms post-summon settle grace has elapsed.
-        if (!std::isfinite(in.distance_m) || in.distance_m < 0.0f || in.distance_m > 50000.0f) {
+        // A loaded client actor inside ActorManager is already within the streamed bubble;
+        // readings > 1000m (e.g. 9885m/11319m when ClientMovementActorComponent + 0xB4 has stale/zero sector_x/sector_z)
+        // indicate a sector-origin coordinate desync, not real distance. Real cross-region fast travel
+        // unloads the client actor (spouse_client_loaded == false) and triggers the branch above.
+        if (!std::isfinite(in.distance_m) || in.distance_m < 0.0f || in.distance_m > 1000.0f) {
             return out;
         }
         const float dist_thresh_m = in.in_combat ? 24.0f : 38.0f;

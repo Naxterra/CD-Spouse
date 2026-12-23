@@ -4538,6 +4538,10 @@ void seh_pump_gear_icon_loads_on_owner_thread() noexcept {
 
 void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire) ||
+        (cmd.session_epoch != 0u && cmd.session_epoch != g_server_session_epoch.load(std::memory_order_acquire))) {
+        return;
+    }
     ServerSpouseFeedback fb{};
     fb.kind = static_cast<uint8_t>(FeedbackKind::SummonSpouse);
     fb.extra_flags = static_cast<uint8_t>((((cmd.auto_follow & 2u) != 0u) ? 1u : 0u) |
@@ -18287,6 +18291,9 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
 }
 
 bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, bool is_auto_warp, bool silent_recovery) {
+    if (last_ui_mode_ == 5u || g_server_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (!is_auto_warp && witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
         witch_swap_saved_following_ = auto_follow;
         force_abort_witch_combat_swap(true, now_ms, true);
@@ -18330,6 +18337,7 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
                                            (is_auto_warp ? 2u : 0u) |
                                            (silent_recovery ? 4u : 0u));
     cmd.self_char_idx = ps.self_char_idx;
+    cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
     slot.data = cmd;
     slot.dispatched_ms.store(now_ms, std::memory_order_relaxed);
     slot.ready_seq.store(seq, std::memory_order_release);
@@ -19458,17 +19466,51 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         float dist_to_player_m = 0.0f;
         bool have_spouse_pos = false;
         if (spouse_client != nullptr) {
-            EngineWorldPosition p_wpos{}, s_wpos{};
-            if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_wpos) &&
-                seh_read_actor_world_pos_locked(syms_, spouse_client, s_wpos)) {
-                const bool s_origin_zero =
-                    (s_wpos.sector_x == 0 && s_wpos.sector_z == 0 &&
-                     std::fabs(s_wpos.x) < 1.0f && std::fabs(s_wpos.z) < 1.0f);
-                const float dx = (static_cast<float>(s_wpos.sector_x) - static_cast<float>(p_wpos.sector_x)) * 1000.0f + (s_wpos.x - p_wpos.x);
-                const float dy = s_wpos.y - p_wpos.y;
-                const float dz = (static_cast<float>(s_wpos.sector_z) - static_cast<float>(p_wpos.sector_z)) * 1000.0f + (s_wpos.z - p_wpos.z);
-                dist_to_player_m = std::sqrt(dx * dx + dy * dy + dz * dz);
-                have_spouse_pos = !s_origin_zero && std::isfinite(dist_to_player_m);
+            // Prefer the engine's authoritative proximity list distance first; it is immune to
+            // ClientMovementActorComponent + 0xB4 sector_x/sector_z desyncs (e.g. 9.8km/11.3km readings
+            // while the spouse is physically standing beside Kliff).
+            if (syms_.g_game_client && syms_.prox_ready_off != 0u &&
+                syms_.prox_entries_off != 0u && syms_.prox_count_off != 0u) {
+                __try {
+                    const auto* gc = reinterpret_cast<const uint8_t*>(*syms_.g_game_client);
+                    const auto* prox_holder = gc ? *reinterpret_cast<const uint8_t* const*>(gc + 0xC8) : nullptr;
+                    const auto* prox_list = prox_holder ? *reinterpret_cast<const uint8_t* const*>(prox_holder) : nullptr;
+                    if (prox_list && prox_list[syms_.prox_ready_off] != 0) {
+                        const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms_.prox_entries_off);
+                        const uint32_t pcnt = *reinterpret_cast<const uint32_t*>(prox_list + syms_.prox_count_off);
+                        if (entries && pcnt > 0u && pcnt <= 16384u) {
+                            for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                                const uint8_t* pe = entries + static_cast<size_t>(pi) * 0x28u;
+                                const auto* pactor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
+                                if (!pactor) continue;
+                                if (*reinterpret_cast<const uint32_t*>(pactor + 0x60) == spouse_actor_key) {
+                                    const float dsq = *reinterpret_cast<const float*>(pe + 0x20);
+                                    if (std::isfinite(dsq) && dsq >= 0.0f) {
+                                        dist_to_player_m = std::sqrt(dsq);
+                                        have_spouse_pos = std::isfinite(dist_to_player_m);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    have_spouse_pos = false;
+                }
+            }
+            if (!have_spouse_pos) {
+                EngineWorldPosition p_wpos{}, s_wpos{};
+                if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_wpos) &&
+                    seh_read_actor_world_pos_locked(syms_, spouse_client, s_wpos)) {
+                    const bool s_origin_zero =
+                        (s_wpos.sector_x == 0 && s_wpos.sector_z == 0 &&
+                         std::fabs(s_wpos.x) < 1.0f && std::fabs(s_wpos.z) < 1.0f);
+                    const float dx = (static_cast<float>(s_wpos.sector_x) - static_cast<float>(p_wpos.sector_x)) * 1000.0f + (s_wpos.x - p_wpos.x);
+                    const float dy = s_wpos.y - p_wpos.y;
+                    const float dz = (static_cast<float>(s_wpos.sector_z) - static_cast<float>(p_wpos.sector_z)) * 1000.0f + (s_wpos.z - p_wpos.z);
+                    dist_to_player_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    have_spouse_pos = !s_origin_zero && std::isfinite(dist_to_player_m);
+                }
             }
         }
 
@@ -19512,7 +19554,11 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             if (!wev.is_far) {
                 spouse_far_since_ms_ = 0u;
                 auto_catchup_consecutive_warps_ = 0u;
-                auto_catchup_had_recent_respawn_ = false;
+                // Only clear recent-respawn tracking when the spouse is confirmed physically nearby;
+                // do NOT wipe it during the 6000ms post-summon settle grace or invalid distance ticks.
+                if (have_spouse_pos && dist_to_player_m >= 0.0f && dist_to_player_m <= 38.0f) {
+                    auto_catchup_had_recent_respawn_ = false;
+                }
             } else {
                 if (spouse_far_since_ms_ == 0u) {
                     spouse_far_since_ms_ = now_ms;
@@ -27217,7 +27263,16 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
         // and notify_shutdown() own quiesced pointer restoration on server teardown.
         seh_restore_all_ai_state_ignore_lists(false);
         seh_restore_dostep_vtable_hook();
+        seh_restore_spouse_able5_hook_global();
+        seh_restore_store_buy_sell_vtable_hooks();
         seh_release_witch_native_anims(syms_);
+        auto_catchup_respawn_due_ms_ = 0u;
+        auto_catchup_backoff_until_ms_ = 0u;
+        auto_catchup_had_recent_respawn_ = false;
+        auto_catchup_consecutive_warps_ = 0u;
+        spouse_far_since_ms_ = 0u;
+        pending_gear_resummon_after_ms_ = 0u;
+        pending_gear_resummon_auto_follow_ = false;
         // Never post server actor commands during uiMode == 5 Logout: racing fn_server_actor_despawn or party leave
         // against ServerPlayer::logout deadlocks game shutdown. Restore static CharacterInfo mirrors locally only.
         force_abort_witch_combat_swap(false, 0u);
