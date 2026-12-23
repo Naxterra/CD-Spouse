@@ -13501,6 +13501,8 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     active_service_child_name_.clear();
     spouse_shop_self_actor_key_ = 0;
     wardrobe_auto_applied_actor_key_ = 0;
+    wardrobe_boots_reassert_actor_key_ = 0;
+    wardrobe_boots_reassert_due_ms_ = 0;
     wardrobe_reconcile_all_slots_ = false;
     wardrobe_outfits_dirty_for_ui_ = false;
     wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
@@ -23440,7 +23442,9 @@ void SpouseJobsBridge::reload_wardrobe_outfits_if_changed(uint64_t now_ms) {
     if (load_wardrobe_outfits_file(wardrobe_ini_path_, reloaded)) {
         wardrobe_ini_mtime_ = ft;
         wardrobe_outfits_ = std::move(reloaded);
-        wardrobe_auto_applied_actor_key_ = 0; // Reconcile all slots including reverts to vanilla.
+        wardrobe_auto_applied_actor_key_ = 0;
+    wardrobe_boots_reassert_actor_key_ = 0;
+    wardrobe_boots_reassert_due_ms_ = 0; // Reconcile all slots including reverts to vanilla.
         wardrobe_reconcile_all_slots_ = true;
         wardrobe_outfits_dirty_for_ui_ = true;
         nax::Logger::instance().info(
@@ -24635,6 +24639,11 @@ void SpouseJobsBridge::update_wardrobe(
             }
         }
         if (applied > 0 || reconcile_all) {
+            const auto& boots_choice = effective.slots[static_cast<size_t>(WardrobeSlot::Boots)];
+            if (boots_choice.mode == WardrobeSlotMode::Custom && !boots_choice.part_name.empty()) {
+                wardrobe_boots_reassert_actor_key_ = spouse.spouse_actor_key;
+                wardrobe_boots_reassert_due_ms_ = GetTickCount64() + 1500ull;
+            }
             nax::Logger::instance().info(
                 "Wardrobe: %s %zu custom outfit slot(s) onto '%s' (charIdx=%u actorKey=0x%X).",
                 reconcile_all ? "reconciled" : "auto-applied",
@@ -24643,6 +24652,29 @@ void SpouseJobsBridge::update_wardrobe(
                 static_cast<unsigned>(spouse.spouse_char_idx),
                 spouse.spouse_actor_key);
             snapshot_needs_push = true;
+        }
+    }
+
+    // 3b. One-shot post-spawn Boots re-assert (1500ms after auto-apply) so full-body _u upperbody prefabs
+    // cannot stomp a saved custom Boots slot (e.g. Heroine #181) back to vanilla 0160 during async part load.
+    if (wardrobe_catalog_built_ && has_vanilla_snapshot &&
+        wardrobe_boots_reassert_due_ms_ != 0ull &&
+        wardrobe_boots_reassert_actor_key_ == spouse.spouse_actor_key &&
+        GetTickCount64() >= wardrobe_boots_reassert_due_ms_) {
+        wardrobe_boots_reassert_due_ms_ = 0ull;
+        const SpouseOutfitPreset* preset = wardrobe_outfits_.find_for_spouse(spouse.spouse_char_idx);
+        if (preset) {
+            const auto& boots_choice = preset->slots[static_cast<size_t>(WardrobeSlot::Boots)];
+            if (boots_choice.mode == WardrobeSlotMode::Custom && !boots_choice.part_name.empty()) {
+                if (apply_wardrobe_slot_to_part_mgr(part_mgr, spouse.spouse_char_idx, WardrobeSlot::Boots, boots_choice)) {
+                    nax::Logger::instance().info(
+                        "Wardrobe: post-spawn re-asserted Boots='%s' onto '%s' (charIdx=%u).",
+                        boots_choice.part_name.c_str(),
+                        wardrobe_last_spouse_name_.c_str(),
+                        static_cast<unsigned>(spouse.spouse_char_idx));
+                    snapshot_needs_push = true;
+                }
+            }
         }
     }
 

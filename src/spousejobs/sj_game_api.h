@@ -885,6 +885,8 @@ private:
     std::unordered_map<std::string, RawCatalogPartRef> all_catalog_parts_by_name_;
     bool interaction_check_probed_ = false;
     uint32_t wardrobe_auto_applied_actor_key_ = 0;
+    uint32_t wardrobe_boots_reassert_actor_key_ = 0;
+    uint64_t wardrobe_boots_reassert_due_ms_ = 0;
     bool wardrobe_reconcile_all_slots_ = false;
     bool wardrobe_outfits_dirty_for_ui_ = false;
     uint16_t wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
