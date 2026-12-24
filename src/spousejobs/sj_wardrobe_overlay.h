@@ -70,7 +70,6 @@ struct WardrobeUiSnapshot {
     bool spouse_following = false;
     bool spouse_has_shop = false;
     bool spouse_is_witch = false;
-    bool spouse_has_witch_powers = false;
     bool kiss_active = false;
     bool mind_valid = false;
     SpouseEmotion mind_emotion = SpouseEmotion::Calm;

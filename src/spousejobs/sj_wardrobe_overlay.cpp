@@ -774,7 +774,6 @@ void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
             const WitchSchool base_school = snap_.spouse_is_witch ? snap_.spouse_native_school : WitchSchool::None;
             const WitchSchool eff_school = resolve_effective_witch_school(base_school, snap_.config.witch_school_override);
             snap_.spouse_native_school = eff_school;
-            snap_.spouse_has_witch_powers = snap_.spouse_is_witch || (eff_school != WitchSchool::None);
             snap_.loadout_stats = compute_companion_loadout_stats(snap_.config, eff_school);
         }
         audio = snap_.config.audio_feedback;
@@ -1370,13 +1369,13 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                     SpouseJobsConfig cur_cfg{};
                     bool has_spouse = false;
                     bool has_shop = false;
-                    bool is_witch_powers = false;
+                    bool is_witch = false;
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         cur_cfg = snap_.config;
                         has_spouse = snap_.has_live_spouse;
                         has_shop = snap_.spouse_has_shop;
-                        is_witch_powers = snap_.spouse_is_witch || snap_.spouse_has_witch_powers;
+                        is_witch = snap_.spouse_is_witch;
                         WardrobeUiCommand cmd{};
                         cmd.kind = WardrobeUiCommand::Kind::TriggerAction;
                         cmd.action = act;
@@ -1399,17 +1398,17 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                                 break;
                             case HubActionId::OpenWitchSocketAdd:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
+                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Create Socket)...", false);
                                 break;
                             case HubActionId::OpenWitchSocketEquip:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
+                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Embed Abyss Gear)...", false);
                                 break;
                             case HubActionId::OpenWitchSocketUnequip:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
+                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Extract Abyss Gear)...", false);
                                 break;
                             case HubActionId::ToggleFollow: show_toast(L"Updated spouse follow state", false); break;
@@ -1605,8 +1604,7 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
     }
 
     // Row 2: Dedicated Witch Shop & Abyss Gear Workshop card (or Merchant Buy/Sell card).
-    const bool has_witch_workshop = snap.spouse_is_witch || snap.spouse_has_witch_powers;
-    if (has_witch_workshop || snap.spouse_has_shop) {
+    if (snap.spouse_is_witch || snap.spouse_has_shop) {
         const bool active_svc = snap.has_live_spouse && snap.config.enabled;
         const float card_h = 84.0f;
         const D2D1_RECT_F rc = D2D1::RectF(x0, y, x1, y + card_h);
@@ -1616,31 +1614,20 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             br->SetColor(kColGold);
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
-        const wchar_t* card_title = (has_witch_workshop && snap.spouse_has_shop)
-            ? L"Witch Shop & Workshop"
-            : (has_witch_workshop ? L"Witch Abyss Workshop" : L"Spouse Merchant Shop");
-        const wchar_t* card_sub = (has_witch_workshop && snap.spouse_has_shop)
-            ? L"Buy / Sell goods, embed & extract Abyss Gears"
-            : (has_witch_workshop
-                ? L"Create sockets, embed & extract Abyss Gears with your spouse"
-                : L"Buy or sell items directly with your married merchant spouse");
         draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc.left + 18.0f, rc.top + 6.0f, rc.right - 18.0f, rc.top + 27.0f),
-            card_title, kColText);
+            snap.spouse_is_witch ? L"Witch Shop & Workshop" : L"Spouse Merchant Shop", kColText);
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 26.0f, rc.right - 18.0f, rc.top + 44.0f),
-            card_sub, kColMuted);
+            snap.spouse_is_witch
+                ? L"Buy / Sell goods, embed & extract Abyss Gears"
+                : L"Buy or sell items directly with your married merchant spouse",
+            kColMuted);
 
         struct SvcPill { const wchar_t* label; HubActionId act; };
         std::vector<SvcPill> pills;
-        if (has_witch_workshop && snap.spouse_has_shop) {
+        if (snap.spouse_is_witch) {
             pills = {
                 {L"Buy Shop",   HubActionId::OpenSpouseShop},
                 {L"Sell",       HubActionId::OpenSpouseSellShop},
-                {L"Embed",      HubActionId::OpenWitchSocketEquip},
-                {L"Extract",    HubActionId::OpenWitchSocketUnequip},
-            };
-        } else if (has_witch_workshop) {
-            pills = {
-                {L"Add Socket", HubActionId::OpenWitchSocketAdd},
                 {L"Embed",      HubActionId::OpenWitchSocketEquip},
                 {L"Extract",    HubActionId::OpenWitchSocketUnequip},
             };

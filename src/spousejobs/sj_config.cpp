@@ -665,7 +665,7 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n";
     out << "; Allow married Witch spouses (Power, Wisdom, Goodness, Modesty) to cast elemental magic at engaged enemies in Fight mode.\n";
     out << "EnableWitchCombatMagic=" << (cfg.enable_witch_combat_magic ? 1 : 0) << "\n";
-    out << "; Grant Witch combat spells, auras, Loadout bonuses, and Abyss Workshop access to a non-Witch spouse (Auto, Power, Wisdom, Goodness, Modesty).\n";
+    out << "; Grant Witch combat spells, auras, and Loadout bonuses to a non-Witch spouse (Auto, Power, Wisdom, Goodness, Modesty).\n";
     out << "WitchSchoolOverride=" << witch_school_override_name(cfg.witch_school_override) << "\n";
     out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
     out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";

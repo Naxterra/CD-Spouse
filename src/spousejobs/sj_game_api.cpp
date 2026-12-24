@@ -20486,10 +20486,9 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
         nax::Logger::instance().info("%s: no spawned married spouse nearby (summon her first).", service_tag);
         return false;
     }
-    const bool allow_socket_service = best_is_witch || (cfg.witch_school_override != WitchSchoolOverride::Auto);
-    if (is_socket_service && !allow_socket_service) {
+    if (is_socket_service && !best_is_witch) {
         nax::Logger::instance().info(
-            "%s: married spouse '%s' (charIdx=%u actor=0x%X) is not a Witch Workshop NPC (set WitchSchoolOverride in Settings to enable).",
+            "%s: married spouse '%s' (charIdx=%u actor=0x%X) is not a Witch Workshop NPC.",
             service_tag, best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
         return false;
     }
@@ -24506,16 +24505,12 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
     snap.spouse_following = spouse_following_;
     snap.spouse_has_shop = false;
     snap.spouse_is_witch = false;
-    snap.spouse_has_witch_powers = (native_school_snap != WitchSchool::None);
     snap.kiss_active = is_lip_kiss_active();
     if (snap.has_live_spouse) {
         const auto cit = catalog_by_char_idx_.find(wardrobe_last_spouse_char_idx_);
         if (cit != catalog_by_char_idx_.end()) {
             snap.spouse_has_shop = (catalog_[cit->second].store_idx != kInvalidIndex16);
             snap.spouse_is_witch = catalog_[cit->second].is_witch_store;
-            if (snap.spouse_is_witch) {
-                snap.spouse_has_witch_powers = true;
-            }
         }
     }
     snap.spouse_char_idx = wardrobe_last_spouse_char_idx_;
