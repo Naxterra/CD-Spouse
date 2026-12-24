@@ -3044,6 +3044,21 @@ TEST_CASE(witch_aura_defaults_always_on_toggles_and_strips_projectile_orbs) {
 
 } // namespace
 
+TEST_CASE(spouse_beauty_companion_detection_enables_beauty_wardrobe_labels) {
+    nax::sj::set_spouse_beauty_outfits_detected(false);
+    const std::string vanilla_top = nax::sj::format_part_prefab_label("cd_phw_00_ub_00_0184_u", nax::sj::WardrobeSlot::UpperBody);
+    REQUIRE(vanilla_top.find("[Beauty]") == std::string::npos);
+
+    nax::sj::set_spouse_beauty_outfits_detected(true);
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_ub_00_0204_u", nax::sj::WardrobeSlot::UpperBody) == "Crimson Corset Dress [Beauty]");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_ub_00_0184_u", nax::sj::WardrobeSlot::UpperBody) == "Obsidian Two-Piece [Beauty]");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_ub_00_0191_u", nax::sj::WardrobeSlot::UpperBody) == "Crimson Two-Piece [Beauty]");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_ub_00_0170_u", nax::sj::WardrobeSlot::UpperBody) == "Obsidian Battlemage [Beauty]");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_foot_00_0181", nax::sj::WardrobeSlot::Boots) == "Stiletto Boots Gold [Beauty]");
+    REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_foot_00_0182", nax::sj::WardrobeSlot::Boots) == "Stiletto Boots Obsidian [Beauty]");
+    nax::sj::set_spouse_beauty_outfits_detected(false);
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-default-ini") == 0) {
         std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);

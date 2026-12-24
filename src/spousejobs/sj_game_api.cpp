@@ -23491,6 +23491,20 @@ std::string extract_label_variant_suffix(std::string_view synthesized_label) {
 void SpouseJobsBridge::init_wardrobe(const std::wstring& outfits_ini_path) {
     wardrobe_ini_path_ = outfits_ini_path;
     wardrobe_ini_mtime_ = FILETIME{};
+    if (!wardrobe_ini_path_.empty()) {
+        // Resolve game root from <game_root>\bin64\NaxSpouseOutfits.ini to auto-detect Nax-SpouseBeauty.
+        const size_t sep1 = wardrobe_ini_path_.find_last_of(L"\\/");
+        if (sep1 != std::wstring::npos && sep1 > 0) {
+            const size_t sep2 = wardrobe_ini_path_.find_last_of(L"\\/", sep1 - 1);
+            if (sep2 != std::wstring::npos) {
+                const std::wstring game_root = wardrobe_ini_path_.substr(0, sep2);
+                if (detect_spouse_beauty_outfits(game_root)) {
+                    nax::Logger::instance().info(
+                        "Nax-SpouseBeauty custom outfits detected; enabled [Beauty] Wardrobe labels.");
+                }
+            }
+        }
+    }
     if (!wardrobe_ini_path_.empty() && load_wardrobe_outfits_file(wardrobe_ini_path_, wardrobe_outfits_)) {
         get_wardrobe_file_mtime(wardrobe_ini_path_, wardrobe_ini_mtime_);
         nax::Logger::instance().info(

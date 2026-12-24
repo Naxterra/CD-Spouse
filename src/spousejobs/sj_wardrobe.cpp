@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -89,7 +90,52 @@ bool write_file_atomic(const std::wstring& path, const std::string& content) {
     return true;
 }
 
+std::atomic<bool> g_spouse_beauty_outfits_detected{false};
+
+std::string lookup_spouse_beauty_label(std::string_view low) {
+    if (low == "cd_phw_00_ub_00_0204_u") return "Crimson Corset Dress [Beauty]";
+    if (low == "cd_phw_00_ub_00_0180_u") return "Obsidian Corset Dress [Beauty]";
+    if (low == "cd_phw_00_ub_00_0205_u") return "Crimson Shadow Sorceress [Beauty]";
+    if (low == "cd_phw_00_ub_00_0170_u") return "Obsidian Battlemage [Beauty]";
+    if (low == "cd_phw_00_ub_00_0184_u") return "Obsidian Two-Piece [Beauty]";
+    if (low == "cd_phw_00_ub_00_0191_u") return "Crimson Two-Piece [Beauty]";
+    if (low == "cd_phw_00_ub_00_0161") return "Obsidian Armored Witch [Beauty]";
+    if (low == "cd_phw_00_ub_00_0162") return "Crimson Armored Witch [Beauty]";
+    if (low == "cd_phw_00_foot_00_0181") return "Stiletto Boots Gold [Beauty]";
+    if (low == "cd_phw_00_foot_00_0182") return "Stiletto Boots Obsidian [Beauty]";
+    return {};
+}
+
 } // namespace
+
+void set_spouse_beauty_outfits_detected(bool detected) noexcept {
+    g_spouse_beauty_outfits_detected.store(detected, std::memory_order_relaxed);
+}
+
+bool is_spouse_beauty_outfits_detected() noexcept {
+    return g_spouse_beauty_outfits_detected.load(std::memory_order_relaxed);
+}
+
+bool detect_spouse_beauty_outfits(const std::wstring& game_root) {
+    bool found = false;
+    if (!game_root.empty()) {
+        std::wstring state_path = game_root;
+        if (state_path.back() != L'\\' && state_path.back() != L'/') {
+            state_path.push_back(L'\\');
+        }
+        state_path += L"0009\\nax_beauty_state.json";
+        std::ifstream in(state_path.c_str(), std::ios::binary);
+        if (in.is_open()) {
+            std::string buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string low = to_lower_copy(buf);
+            found = (low.find("cd_phw_00_ub_00_0184_u.prefab") != std::string::npos) ||
+                    (low.find("cd_phw_00_ub_00_0204_u.prefab") != std::string::npos) ||
+                    (low.find("cd_phw_00_ub_00_0170_u.prefab") != std::string::npos);
+        }
+    }
+    set_spouse_beauty_outfits_detected(found);
+    return found;
+}
 
 const char* wardrobe_slot_key(WardrobeSlot slot) noexcept {
     switch (slot) {
@@ -268,6 +314,12 @@ bool classify_part_prefab_name(
 
 std::string format_part_prefab_label(std::string_view part_name, WardrobeSlot slot) {
     const std::string low = to_lower_copy(part_name);
+    if (is_spouse_beauty_outfits_detected()) {
+        const std::string beauty = lookup_spouse_beauty_label(low);
+        if (!beauty.empty()) {
+            return beauty;
+        }
+    }
 
     // Split on '_' into clean lowercase tokens.
     std::vector<std::string> toks;

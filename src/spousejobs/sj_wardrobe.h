@@ -113,6 +113,12 @@ bool classify_part_prefab_name(
 // Formats a concise, user-friendly label for a classified PartPrefab name without raw internal codes.
 std::string format_part_prefab_label(std::string_view part_name, WardrobeSlot slot);
 
+// Optional companion integration with Nax-SpouseBeauty: when 0009\nax_beauty_state.json contains
+// custom Nax-SpouseBeauty outfit prefabs, Wardrobe labels for those 10 slots show friendly [Beauty] names.
+void set_spouse_beauty_outfits_detected(bool detected) noexcept;
+bool is_spouse_beauty_outfits_detected() noexcept;
+bool detect_spouse_beauty_outfits(const std::wstring& game_root);
+
 // Natural comparator for PartPrefab labels so "#2" sorts before "#10" and "#26".
 bool natural_less_part_label(std::string_view a, std::string_view b) noexcept;
 
