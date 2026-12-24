@@ -10,6 +10,28 @@ enum class SpouseCombatMode : uint8_t {
     Passive = 1,
 };
 
+enum class WitchSchoolOverride : uint8_t {
+    Auto = 0,
+    Power = 1,
+    Wisdom = 2,
+    Goodness = 3,
+    Modesty = 4,
+};
+
+enum class WitchVoiceProfile : uint8_t {
+    Auto = 0,
+    Witch = 1,
+    Areciel = 2,
+    Elowen = 3,
+    Bari = 4,
+    Lyseleah = 5,
+};
+
+const char* witch_school_override_name(WitchSchoolOverride s) noexcept;
+const wchar_t* witch_school_override_label(WitchSchoolOverride s) noexcept;
+const char* witch_voice_profile_name(WitchVoiceProfile p) noexcept;
+const wchar_t* witch_voice_profile_label(WitchVoiceProfile p) noexcept;
+
 struct SpouseJobsConfig {
     bool enabled = true;
     bool preserve_witches = true;
@@ -32,6 +54,7 @@ struct SpouseJobsConfig {
     bool enable_native_voice_barks = true;
     bool enable_custom_banter = true;
     bool enable_custom_voice_packs = true;
+    WitchVoiceProfile witch_voice_profile = WitchVoiceProfile::Auto;
     uint32_t custom_voice_volume_percent = 90u;
     uint32_t banter_cooldown_seconds = 25u;
     uint32_t idle_banter_interval_seconds = 90u;
@@ -51,6 +74,7 @@ struct SpouseJobsConfig {
 
     // v1.7.0 Witch Spouse Elemental Combat Magic
     bool enable_witch_combat_magic = true;
+    WitchSchoolOverride witch_school_override = WitchSchoolOverride::Auto;
     bool witch_magic_blessing_player = true;
     bool witch_ambient_aura_idle = true;    // true = always-on silent ambient aura (pauses in cutscenes/kisses); false = combat-only
     uint32_t witch_magic_cooldown_seconds = 5u;

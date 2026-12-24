@@ -27,7 +27,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
-constexpr int kSettingsItemCount = 41;
+constexpr int kSettingsItemCount = 43;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -770,6 +770,13 @@ void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!apply_hub_step_field(snap_.config, stepper_id, delta)) return;
+        if (stepper_id == 9 && snap_.has_live_spouse) {
+            const WitchSchool base_school = snap_.spouse_is_witch ? snap_.spouse_native_school : WitchSchool::None;
+            const WitchSchool eff_school = resolve_effective_witch_school(base_school, snap_.config.witch_school_override);
+            snap_.spouse_native_school = eff_school;
+            snap_.spouse_has_witch_powers = snap_.spouse_is_witch || (eff_school != WitchSchool::None);
+            snap_.loadout_stats = compute_companion_loadout_stats(snap_.config, eff_school);
+        }
         audio = snap_.config.audio_feedback;
         WardrobeUiCommand cmd{};
         cmd.kind = WardrobeUiCommand::Kind::StepConfigField;
@@ -1363,13 +1370,13 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                     SpouseJobsConfig cur_cfg{};
                     bool has_spouse = false;
                     bool has_shop = false;
-                    bool is_witch = false;
+                    bool is_witch_powers = false;
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         cur_cfg = snap_.config;
                         has_spouse = snap_.has_live_spouse;
                         has_shop = snap_.spouse_has_shop;
-                        is_witch = snap_.spouse_is_witch;
+                        is_witch_powers = snap_.spouse_is_witch || snap_.spouse_has_witch_powers;
                         WardrobeUiCommand cmd{};
                         cmd.kind = WardrobeUiCommand::Kind::TriggerAction;
                         cmd.action = act;
@@ -1392,17 +1399,17 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                                 break;
                             case HubActionId::OpenWitchSocketAdd:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
+                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Create Socket)...", false);
                                 break;
                             case HubActionId::OpenWitchSocketEquip:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
+                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Embed Abyss Gear)...", false);
                                 break;
                             case HubActionId::OpenWitchSocketUnequip:
                                 if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
+                                else if (!is_witch_powers) show_toast(L"Select a Witch Elemental School in Settings to enable the Abyss Workshop", true);
                                 else show_toast(L"Opening Witch Workshop (Extract Abyss Gear)...", false);
                                 break;
                             case HubActionId::ToggleFollow: show_toast(L"Updated spouse follow state", false); break;
@@ -1598,7 +1605,8 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
     }
 
     // Row 2: Dedicated Witch Shop & Abyss Gear Workshop card (or Merchant Buy/Sell card).
-    if (snap.spouse_is_witch || snap.spouse_has_shop) {
+    const bool has_witch_workshop = snap.spouse_is_witch || snap.spouse_has_witch_powers;
+    if (has_witch_workshop || snap.spouse_has_shop) {
         const bool active_svc = snap.has_live_spouse && snap.config.enabled;
         const float card_h = 84.0f;
         const D2D1_RECT_F rc = D2D1::RectF(x0, y, x1, y + card_h);
@@ -1608,20 +1616,31 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             br->SetColor(kColGold);
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
+        const wchar_t* card_title = (has_witch_workshop && snap.spouse_has_shop)
+            ? L"Witch Shop & Workshop"
+            : (has_witch_workshop ? L"Witch Abyss Workshop" : L"Spouse Merchant Shop");
+        const wchar_t* card_sub = (has_witch_workshop && snap.spouse_has_shop)
+            ? L"Buy / Sell goods, embed & extract Abyss Gears"
+            : (has_witch_workshop
+                ? L"Create sockets, embed & extract Abyss Gears with your spouse"
+                : L"Buy or sell items directly with your married merchant spouse");
         draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc.left + 18.0f, rc.top + 6.0f, rc.right - 18.0f, rc.top + 27.0f),
-            snap.spouse_is_witch ? L"Witch Shop & Workshop" : L"Spouse Merchant Shop", kColText);
+            card_title, kColText);
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 26.0f, rc.right - 18.0f, rc.top + 44.0f),
-            snap.spouse_is_witch
-                ? L"Buy / Sell goods, embed & extract Abyss Gears"
-                : L"Buy or sell items directly with your married merchant spouse",
-            kColMuted);
+            card_sub, kColMuted);
 
         struct SvcPill { const wchar_t* label; HubActionId act; };
         std::vector<SvcPill> pills;
-        if (snap.spouse_is_witch) {
+        if (has_witch_workshop && snap.spouse_has_shop) {
             pills = {
                 {L"Buy Shop",   HubActionId::OpenSpouseShop},
                 {L"Sell",       HubActionId::OpenSpouseSellShop},
+                {L"Embed",      HubActionId::OpenWitchSocketEquip},
+                {L"Extract",    HubActionId::OpenWitchSocketUnequip},
+            };
+        } else if (has_witch_workshop) {
+            pills = {
+                {L"Add Socket", HubActionId::OpenWitchSocketAdd},
                 {L"Embed",      HubActionId::OpenWitchSocketEquip},
                 {L"Extract",    HubActionId::OpenWitchSocketUnequip},
             };
@@ -1995,49 +2014,52 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         bool on;
         uint32_t value;
         const wchar_t* unit;
+        const wchar_t* value_text;
     };
     const SettingItem items[kSettingsItemCount] = {
-        {false, 0,  L"Mod Enabled (Master Switch)", c.enabled, 0, L""},
-        {false, 1,  L"Keep Witch Shops After Marriage", c.preserve_witches, 0, L""},
-        {false, 2,  L"Keep All Job NPC Services", c.preserve_all_job_npcs, 0, L""},
-        {false, 3,  L"Live Married Interaction Guard", c.live_dynamic_guard, 0, L""},
-        {false, 4,  L"Spouse Romance (Hug & Kiss)", c.enable_romance_interactions, 0, L""},
-        {false, 22, L"Real Lip-to-Lip Kiss (Replaces Cheek Kiss)", c.enable_real_lip_kiss, 0, L""},
-        {false, 23, L"Relabel 'Cheek Kiss' Prompt to 'Kiss'", c.relabel_cheek_kiss_prompt, 0, L""},
-        {false, 5,  L"Companion Follow Radial Orders", c.enable_companion_orders, 0, L""},
-        {false, 6,  L"Auto-Follow When Summoned", c.auto_follow_on_summon, 0, L""},
-        {false, 7,  L"Affection Buff on Hug / Kiss", c.enable_affection_buff, 0, L""},
-        {false, 8,  L"Fix NPC Chat Pronouns (he / she)", c.fix_npc_pronouns, 0, L""},
-        {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0, L""},
-        {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0, L""},
-        {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0, L""},
-        {false, 24, L"Custom Voiced Banter Packs (.wav)", c.enable_custom_voice_packs, 0, L""},
-        {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0, L""},
-        {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L""},
-        {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L""},
-        {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L""},
-        {false, 31, L"Witch Ambient Idle Aura (Subtle)", c.witch_ambient_aura_idle, 0, L""},
-        {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L""},
-        {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L""},
-        {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L""},
-        {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0, L""},
-        {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0, L""},
-        {false, 25, L"Companion Mind (Emotions & Memory)", c.enable_companion_mind, 0, L""},
-        {false, 26, L"Continuous Procedural Facial Expressions", c.enable_mind_expressions, 0, L""},
-        {false, 27, L"World, Combat, HP & Weather Reactions", c.enable_mind_reactions, 0, L""},
-        {false, 28, L"Autonomous Utility AI Decisions", c.enable_mind_autonomy, 0, L""},
-        {false, 29, L"Autonomous Combat & Blessing Choices", c.mind_allow_autonomous_combat, 0, L""},
-        {false, 30, L"Autonomous Spontaneous Affection", c.mind_allow_autonomous_affection, 0, L""},
-        {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0, L""},
-        {true,  4,  L"Direct Kiss Duration", false, c.kiss_duration_seconds, L"s"},
-        {true,  5,  L"Kiss Head Tilt Angle", false, c.kiss_head_tilt_degrees, L"\x00B0"},
-        {true,  6,  L"Custom Voice Volume", false, c.custom_voice_volume_percent, L"%"},
-        {true,  7,  L"Autonomy Decision Cooldown", false, c.mind_autonomy_cooldown_seconds, L"s"},
-        {true,  8,  L"Facial Expression Strength", false, c.mind_expression_intensity_percent, L"%"},
-        {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds, L"s"},
-        {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds, L"s"},
-        {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds, L"s"},
-        {true,  3,  L"Witch Magic Cooldown", false, c.witch_magic_cooldown_seconds, L"s"},
+        {false, 0,  L"Mod Enabled (Master Switch)", c.enabled, 0, L"", nullptr},
+        {false, 1,  L"Keep Witch Shops After Marriage", c.preserve_witches, 0, L"", nullptr},
+        {false, 2,  L"Keep All Job NPC Services", c.preserve_all_job_npcs, 0, L"", nullptr},
+        {false, 3,  L"Live Married Interaction Guard", c.live_dynamic_guard, 0, L"", nullptr},
+        {false, 4,  L"Spouse Romance (Hug & Kiss)", c.enable_romance_interactions, 0, L"", nullptr},
+        {false, 22, L"Real Lip-to-Lip Kiss (Replaces Cheek Kiss)", c.enable_real_lip_kiss, 0, L"", nullptr},
+        {false, 23, L"Relabel 'Cheek Kiss' Prompt to 'Kiss'", c.relabel_cheek_kiss_prompt, 0, L"", nullptr},
+        {false, 5,  L"Companion Follow Radial Orders", c.enable_companion_orders, 0, L"", nullptr},
+        {false, 6,  L"Auto-Follow When Summoned", c.auto_follow_on_summon, 0, L"", nullptr},
+        {false, 7,  L"Affection Buff on Hug / Kiss", c.enable_affection_buff, 0, L"", nullptr},
+        {false, 8,  L"Fix NPC Chat Pronouns (he / she)", c.fix_npc_pronouns, 0, L"", nullptr},
+        {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0, L"", nullptr},
+        {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0, L"", nullptr},
+        {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0, L"", nullptr},
+        {false, 24, L"Custom Voiced Banter Packs (.wav)", c.enable_custom_voice_packs, 0, L"", nullptr},
+        {true,  10, L"Witch Banter & Voice Pack", false, 0, L"", witch_voice_profile_label(c.witch_voice_profile)},
+        {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0, L"", nullptr},
+        {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L"", nullptr},
+        {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L"", nullptr},
+        {true,  9,  L"Witch Elemental School (Non-Witch)", false, 0, L"", witch_school_override_label(c.witch_school_override)},
+        {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L"", nullptr},
+        {false, 31, L"Witch Ambient Idle Aura (Subtle)", c.witch_ambient_aura_idle, 0, L"", nullptr},
+        {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L"", nullptr},
+        {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L"", nullptr},
+        {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L"", nullptr},
+        {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0, L"", nullptr},
+        {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0, L"", nullptr},
+        {false, 25, L"Companion Mind (Emotions & Memory)", c.enable_companion_mind, 0, L"", nullptr},
+        {false, 26, L"Continuous Procedural Facial Expressions", c.enable_mind_expressions, 0, L"", nullptr},
+        {false, 27, L"World, Combat, HP & Weather Reactions", c.enable_mind_reactions, 0, L"", nullptr},
+        {false, 28, L"Autonomous Utility AI Decisions", c.enable_mind_autonomy, 0, L"", nullptr},
+        {false, 29, L"Autonomous Combat & Blessing Choices", c.mind_allow_autonomous_combat, 0, L"", nullptr},
+        {false, 30, L"Autonomous Spontaneous Affection", c.mind_allow_autonomous_affection, 0, L"", nullptr},
+        {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0, L"", nullptr},
+        {true,  4,  L"Direct Kiss Duration", false, c.kiss_duration_seconds, L"s", nullptr},
+        {true,  5,  L"Kiss Head Tilt Angle", false, c.kiss_head_tilt_degrees, L"\x00B0", nullptr},
+        {true,  6,  L"Custom Voice Volume", false, c.custom_voice_volume_percent, L"%", nullptr},
+        {true,  7,  L"Autonomy Decision Cooldown", false, c.mind_autonomy_cooldown_seconds, L"s", nullptr},
+        {true,  8,  L"Facial Expression Strength", false, c.mind_expression_intensity_percent, L"%", nullptr},
+        {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds, L"s", nullptr},
+        {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds, L"s", nullptr},
+        {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds, L"s", nullptr},
+        {true,  3,  L"Witch Magic Cooldown", false, c.witch_magic_cooldown_seconds, L"s", nullptr},
     };
 
     const int max_scroll = std::max(0, kSettingsItemCount - kSettingsVisibleRows);
@@ -2079,20 +2101,30 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
             draw_pill_switch_d2d(rt, br, D2D1::RectF(rc.right - 46.0f, cy - 9.0f, rc.right - 12.0f, cy + 9.0f), it.on, hov);
             push_hit(rc, HitRect::Kind::ToggleChip, it.id);
         } else {
+            const bool is_text_stepper = (it.value_text != nullptr && it.value_text[0] != L'\0');
+            const float minus_l = is_text_stepper ? (rc.right - 178.0f) : (rc.right - 104.0f);
+            const float minus_r = minus_l + 24.0f;
+            const float val_l = minus_r + 2.0f;
+            const float val_r = rc.right - 38.0f;
             draw_rrect(rt, br, rc, 7.0f, kColCard, kColBorderDim, 1.0f);
-            draw_text_d2d(rt, br, f_norm, D2D1::RectF(rc.left + 14.0f, rc.top, rc.right - 120.0f, rc.bottom),
+            draw_text_d2d(rt, br, f_norm, D2D1::RectF(rc.left + 14.0f, rc.top, minus_l - 8.0f, rc.bottom),
                 it.label, kColText);
             const float cy = (rc.top + rc.bottom) * 0.5f;
-            const D2D1_RECT_F mrc = D2D1::RectF(rc.right - 104.0f, cy - 11.0f, rc.right - 80.0f, cy + 11.0f);
+            const D2D1_RECT_F mrc = D2D1::RectF(minus_l, cy - 11.0f, minus_r, cy + 11.0f);
             const bool mhov = is_hov();
             draw_rrect(rt, br, mrc, 5.0f, mhov ? kColCardHover : kColPanel, mhov ? kColGold : kColBorder, 1.0f);
             draw_text_d2d(rt, br, f_bold, mrc, L"-", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
             push_hit(mrc, HitRect::Kind::StepperMinus, it.id);
 
-            wchar_t vbuf[24]{};
-            swprintf_s(vbuf, L"%u%ls", it.value, it.unit);
-            draw_text_d2d(rt, br, f_bold, D2D1::RectF(rc.right - 78.0f, rc.top, rc.right - 38.0f, rc.bottom),
-                vbuf, kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (is_text_stepper) {
+                draw_text_d2d(rt, br, f_bold, D2D1::RectF(val_l, rc.top, val_r, rc.bottom),
+                    it.value_text, kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                wchar_t vbuf[24]{};
+                swprintf_s(vbuf, L"%u%ls", it.value, it.unit);
+                draw_text_d2d(rt, br, f_bold, D2D1::RectF(val_l, rc.top, val_r, rc.bottom),
+                    vbuf, kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
 
             const D2D1_RECT_F prc = D2D1::RectF(rc.right - 36.0f, cy - 11.0f, rc.right - 12.0f, cy + 11.0f);
             const bool phov = is_hov();

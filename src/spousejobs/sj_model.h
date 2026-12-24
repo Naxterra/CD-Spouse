@@ -62,6 +62,9 @@ bool is_witch_store_character(const std::string& char_name, const std::string& s
 WitchSchool classify_witch_school(const std::string& char_name, const std::string& store_name) noexcept;
 const char* witch_school_name(WitchSchool school) noexcept;
 const char* witch_spell_kind_name(WitchSpellKind kind) noexcept;
+WitchSchool resolve_effective_witch_school(WitchSchool native_school, WitchSchoolOverride school_override) noexcept;
+bool effective_witch_banter_enabled(bool is_native_witch, WitchVoiceProfile voice_profile) noexcept;
+const wchar_t* witch_voice_profile_folder(WitchVoiceProfile profile) noexcept;
 
 // Filters out unsafe, instant-death, debug, quest, or passive skills before dynamic Witch combat skill selection.
 bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept;

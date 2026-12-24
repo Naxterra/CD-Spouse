@@ -38,7 +38,8 @@ std::wstring resolve_banter_voice_wav_path(
     std::string_view spouse_name,
     bool is_witch_spouse,
     bool is_mood_variant = false,
-    const char* emotion_name = nullptr);
+    const char* emotion_name = nullptr,
+    const wchar_t* forced_voice_folder = nullptr);
 
 // Lightweight System32 winmm waveOut voice player with lock-free seqlock POD lip-sync envelope sampling.
 class SpouseVoicePlayer {

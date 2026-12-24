@@ -85,6 +85,36 @@ const char* witch_spell_kind_name(WitchSpellKind kind) noexcept {
     return "None";
 }
 
+WitchSchool resolve_effective_witch_school(WitchSchool native_school, WitchSchoolOverride school_override) noexcept {
+    if (native_school != WitchSchool::None) {
+        return native_school;
+    }
+    switch (school_override) {
+        case WitchSchoolOverride::Power: return WitchSchool::Power;
+        case WitchSchoolOverride::Wisdom: return WitchSchool::Wisdom;
+        case WitchSchoolOverride::Goodness: return WitchSchool::Goodness;
+        case WitchSchoolOverride::Modesty: return WitchSchool::Modesty;
+        case WitchSchoolOverride::Auto: break;
+    }
+    return WitchSchool::None;
+}
+
+bool effective_witch_banter_enabled(bool is_native_witch, WitchVoiceProfile voice_profile) noexcept {
+    return is_native_witch || (voice_profile != WitchVoiceProfile::Auto);
+}
+
+const wchar_t* witch_voice_profile_folder(WitchVoiceProfile profile) noexcept {
+    switch (profile) {
+        case WitchVoiceProfile::Witch: return L"Witch";
+        case WitchVoiceProfile::Areciel: return L"Character_Areciel";
+        case WitchVoiceProfile::Elowen: return L"Character_Elowen";
+        case WitchVoiceProfile::Bari: return L"Character_Bari";
+        case WitchVoiceProfile::Lyseleah: return L"Character_Lyseleah";
+        case WitchVoiceProfile::Auto: break;
+    }
+    return nullptr;
+}
+
 bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept {
     if (skill_name.size() < 4u || skill_name.size() > 96u) {
         return false;

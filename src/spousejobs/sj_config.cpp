@@ -123,6 +123,52 @@ std::string hotkey_name(uint32_t chord) {
     return nax::hk::format_hotkey_chord(chord);
 }
 
+const char* witch_school_override_name(WitchSchoolOverride s) noexcept {
+    switch (s) {
+        case WitchSchoolOverride::Power: return "Power";
+        case WitchSchoolOverride::Wisdom: return "Wisdom";
+        case WitchSchoolOverride::Goodness: return "Goodness";
+        case WitchSchoolOverride::Modesty: return "Modesty";
+        case WitchSchoolOverride::Auto: break;
+    }
+    return "Auto";
+}
+
+const wchar_t* witch_school_override_label(WitchSchoolOverride s) noexcept {
+    switch (s) {
+        case WitchSchoolOverride::Power: return L"Power (Fire)";
+        case WitchSchoolOverride::Wisdom: return L"Wisdom (Frost)";
+        case WitchSchoolOverride::Goodness: return L"Goodness (Wind)";
+        case WitchSchoolOverride::Modesty: return L"Modesty (Abyss)";
+        case WitchSchoolOverride::Auto: break;
+    }
+    return L"Auto";
+}
+
+const char* witch_voice_profile_name(WitchVoiceProfile p) noexcept {
+    switch (p) {
+        case WitchVoiceProfile::Witch: return "Witch";
+        case WitchVoiceProfile::Areciel: return "Areciel";
+        case WitchVoiceProfile::Elowen: return "Elowen";
+        case WitchVoiceProfile::Bari: return "Bari";
+        case WitchVoiceProfile::Lyseleah: return "Lyseleah";
+        case WitchVoiceProfile::Auto: break;
+    }
+    return "Auto";
+}
+
+const wchar_t* witch_voice_profile_label(WitchVoiceProfile p) noexcept {
+    switch (p) {
+        case WitchVoiceProfile::Witch: return L"Witch";
+        case WitchVoiceProfile::Areciel: return L"Areciel";
+        case WitchVoiceProfile::Elowen: return L"Elowen";
+        case WitchVoiceProfile::Bari: return L"Bari";
+        case WitchVoiceProfile::Lyseleah: return L"Lyseleah";
+        case WitchVoiceProfile::Auto: break;
+    }
+    return L"Auto";
+}
+
 SpouseJobsConfig default_config() noexcept {
     return SpouseJobsConfig{};
 }
@@ -143,6 +189,12 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     }
     if (cfg.custom_voice_volume_percent > 100u) {
         cfg.custom_voice_volume_percent = 100u;
+    }
+    if (static_cast<uint8_t>(cfg.witch_voice_profile) > static_cast<uint8_t>(WitchVoiceProfile::Lyseleah)) {
+        cfg.witch_voice_profile = WitchVoiceProfile::Auto;
+    }
+    if (static_cast<uint8_t>(cfg.witch_school_override) > static_cast<uint8_t>(WitchSchoolOverride::Modesty)) {
+        cfg.witch_school_override = WitchSchoolOverride::Auto;
     }
     if (cfg.idle_banter_interval_seconds < 15u) {
         cfg.idle_banter_interval_seconds = 15u;
@@ -335,6 +387,20 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
         case 8:
             cfg.mind_expression_intensity_percent = adjust_u32(cfg.mind_expression_intensity_percent, sign * 10, 0u, 150u);
             break;
+        case 9: {
+            constexpr int kCount = 5;
+            const int cur = static_cast<int>(cfg.witch_school_override);
+            const int next = (cur + sign + kCount) % kCount;
+            cfg.witch_school_override = static_cast<WitchSchoolOverride>(next);
+            break;
+        }
+        case 10: {
+            constexpr int kCount = 6;
+            const int cur = static_cast<int>(cfg.witch_voice_profile);
+            const int next = (cur + sign + kCount) % kCount;
+            cfg.witch_voice_profile = static_cast<WitchVoiceProfile>(next);
+            break;
+        }
         default:
             return false;
     }
@@ -444,6 +510,15 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "enablenativevoicebarks") cfg.enable_native_voice_barks = parse_bool(val, cfg.enable_native_voice_barks);
             else if (key == "enablecustombanter") cfg.enable_custom_banter = parse_bool(val, cfg.enable_custom_banter);
             else if (key == "enablecustomvoicepacks") cfg.enable_custom_voice_packs = parse_bool(val, cfg.enable_custom_voice_packs);
+            else if (key == "witchvoiceprofile" || key == "voiceprofile" || key == "witchbantervoice") {
+                const std::string v = to_lower(trim(val));
+                if (v == "auto" || v == "none" || v == "default" || v == "0") cfg.witch_voice_profile = WitchVoiceProfile::Auto;
+                else if (v == "witch" || v == "generic" || v == "1") cfg.witch_voice_profile = WitchVoiceProfile::Witch;
+                else if (v == "areciel" || v == "power" || v == "2") cfg.witch_voice_profile = WitchVoiceProfile::Areciel;
+                else if (v == "elowen" || v == "wisdom" || v == "3") cfg.witch_voice_profile = WitchVoiceProfile::Elowen;
+                else if (v == "bari" || v == "goodness" || v == "4") cfg.witch_voice_profile = WitchVoiceProfile::Bari;
+                else if (v == "lyseleah" || v == "modesty" || v == "5") cfg.witch_voice_profile = WitchVoiceProfile::Lyseleah;
+            }
             else if (key == "customvoicevolumepercent") cfg.custom_voice_volume_percent = parse_u32(val, cfg.custom_voice_volume_percent);
             else if (key == "bantercooldownseconds") cfg.banter_cooldown_seconds = parse_u32(val, cfg.banter_cooldown_seconds);
             else if (key == "idlebanterintervalseconds") cfg.idle_banter_interval_seconds = parse_u32(val, cfg.idle_banter_interval_seconds);
@@ -467,6 +542,14 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "spouseaccessoryitemkey") cfg.spouse_accessory_item_key = parse_u32(val, cfg.spouse_accessory_item_key);
             else if (key == "syncplayeraggroinfightmode") cfg.sync_player_aggro_in_fight_mode = parse_bool(val, cfg.sync_player_aggro_in_fight_mode);
             else if (key == "enablewitchcombatmagic") cfg.enable_witch_combat_magic = parse_bool(val, cfg.enable_witch_combat_magic);
+            else if (key == "witchschooloverride" || key == "nonwitchschool" || key == "witchpowersschool") {
+                const std::string v = to_lower(trim(val));
+                if (v == "auto" || v == "none" || v == "off" || v == "0") cfg.witch_school_override = WitchSchoolOverride::Auto;
+                else if (v == "power" || v == "fire" || v == "1") cfg.witch_school_override = WitchSchoolOverride::Power;
+                else if (v == "wisdom" || v == "frost" || v == "ice" || v == "lightning" || v == "2") cfg.witch_school_override = WitchSchoolOverride::Wisdom;
+                else if (v == "goodness" || v == "wind" || v == "storm" || v == "3") cfg.witch_school_override = WitchSchoolOverride::Goodness;
+                else if (v == "modesty" || v == "abyss" || v == "void" || v == "4") cfg.witch_school_override = WitchSchoolOverride::Modesty;
+            }
             else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
             else if (key == "witchambientauraidle") cfg.witch_ambient_aura_idle = parse_bool(val, cfg.witch_ambient_aura_idle);
             else if (key == "witchmagiccooldownseconds") cfg.witch_magic_cooldown_seconds = parse_u32(val, cfg.witch_magic_cooldown_seconds);
@@ -557,6 +640,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "EnableCustomBanter=" << (cfg.enable_custom_banter ? 1 : 0) << "\n";
     out << "; Play optional local .wav voice clips from NaxSpouseVoices\\ alongside custom banter lines with real-time lip-sync.\n";
     out << "EnableCustomVoicePacks=" << (cfg.enable_custom_voice_packs ? 1 : 0) << "\n";
+    out << "; Optional Witch banter and voice pack override for any spouse (Auto, Witch, Areciel, Elowen, Bari, Lyseleah).\n";
+    out << "WitchVoiceProfile=" << witch_voice_profile_name(cfg.witch_voice_profile) << "\n";
     out << "; Playback volume percentage for custom banter .wav voice packs (0-100).\n";
     out << "CustomVoiceVolumePercent=" << cfg.custom_voice_volume_percent << "\n";
     out << "BanterCooldownSeconds=" << cfg.banter_cooldown_seconds << "\n";
@@ -580,6 +665,8 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "SyncPlayerAggroInFightMode=" << (cfg.sync_player_aggro_in_fight_mode ? 1 : 0) << "\n";
     out << "; Allow married Witch spouses (Power, Wisdom, Goodness, Modesty) to cast elemental magic at engaged enemies in Fight mode.\n";
     out << "EnableWitchCombatMagic=" << (cfg.enable_witch_combat_magic ? 1 : 0) << "\n";
+    out << "; Grant Witch combat spells, auras, Loadout bonuses, and Abyss Workshop access to a non-Witch spouse (Auto, Power, Wisdom, Goodness, Modesty).\n";
+    out << "WitchSchoolOverride=" << witch_school_override_name(cfg.witch_school_override) << "\n";
     out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
     out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";
     out << "; Enable subtle ambient idle Witch aura outside combat (0 = combat-only by default, 1 = subtle idle glow).\n";

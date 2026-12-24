@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Added **Witch Elemental School (Non-Witch)** (`WitchSchoolOverride` under `[Combat]`: `Auto`, `Power`, `Wisdom`, `Goodness`, `Modesty`) in the Hub Settings tab and `NaxSpouseJobs.ini` so players not married to a Witch can grant their spouse ranged Witch combat AI, elemental spells, ambient and Loadout wards, RPG Loadout scaling, Daemoness mind and jealousy, `VoidEmbrace` kiss choreography, and Abyss Gear Workshop access (`Add Socket`, `Embed`, `Extract`), while keeping real Witches locked to their canonical elemental school and cleanly skipping `2_phw` female casting clips on male (`2_phm`) spouses.
+- Added **Witch Banter & Voice Pack** (`WitchVoiceProfile` under `[Banter]`: `Auto`, `Witch`, `Areciel`, `Elowen`, `Bari`, `Lyseleah`) in the Hub Settings tab and `NaxSpouseJobs.ini` so any spouse can use the `[Witch]` banter pool and any of the five Witch voice packs with 50 Hz lip-sync.
+
 ## [2.3.0] - 2026-12-24
 
 ### Added

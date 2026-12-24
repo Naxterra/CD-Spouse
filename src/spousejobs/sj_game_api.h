@@ -1096,7 +1096,13 @@ private:
     uint8_t last_ui_mode_ = 0xFFu;
     uint32_t last_cutscene_id_ = 0;
     uint16_t last_quest_dialog_idx_ = kInvalidIndex16;
+    WitchSchoolOverride last_cfg_witch_school_override_ = WitchSchoolOverride::Auto;
+    mutable uint16_t last_gender_probe_char_idx_ = kInvalidIndex16;
+    mutable NpcGender last_gender_probe_value_ = NpcGender::Unknown;
     WitchSchool lookup_witch_school(uint16_t char_idx) const noexcept;
+    WitchSchool lookup_effective_witch_school(uint16_t char_idx, const SpouseJobsConfig& cfg) const noexcept;
+    WitchSchool lookup_effective_witch_school(uint16_t char_idx) const noexcept;
+    bool can_play_native_witch_2phw_anim(uint16_t char_idx) const noexcept;
     bool is_civilian_job_spouse(uint16_t char_idx) const noexcept;
     bool is_unarmed_civilian_spouse(uint16_t char_idx, uint32_t spouse_actor_key, const SpouseJobsConfig& cfg) const noexcept;
     bool request_restore_civilian_fear_detect(uint64_t now_ms) noexcept;

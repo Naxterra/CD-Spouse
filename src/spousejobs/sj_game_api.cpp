@@ -17327,8 +17327,8 @@ bool SpouseJobsBridge::request_cast_witch_magic(
         dispatch_server_face_spouse_yaw(spouse_actor_key, target_yaw, now_ms);
     }
 
-    // Phase 1 (Start): Play native stt clip (one-shot) with smooth crossfade from CombatIdle.
-    pending.native_prep_played = using_combat_ally
+    // Phase 1 (Start): Play native 2_phw stt clip (one-shot) on female spouses with smooth crossfade from CombatIdle.
+    pending.native_prep_played = (using_combat_ally || !can_play_native_witch_2phw_anim(spouse_char_idx))
         ? false
         : seh_play_native_witch_anim(syms_, sp_cli, pending.native_prep_clip, 0.18f, false);
 
@@ -17585,7 +17585,13 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
     if (!active_witch_spell_.active) {
         return;
     }
-    if (vfx_suppressed || out_of_combat_cleanup || !spouse_client || spouse_actor_key != active_witch_spell_.spouse_actor_key) {
+    uint16_t active_sp_cidx = kInvalidIndex16;
+    const bool has_effective_witch_school =
+        spouse_client != nullptr &&
+        seh_read_client_actor_char_idx(spouse_client, active_sp_cidx) &&
+        (lookup_effective_witch_school(active_sp_cidx, cfg) != WitchSchool::None);
+    if (vfx_suppressed || out_of_combat_cleanup || !spouse_client ||
+        spouse_actor_key != active_witch_spell_.spouse_actor_key || !has_effective_witch_school) {
         cancel_active_witch_spell(actor_mgr, self_player, self_actor_key, now_ms);
         return;
     }
@@ -17706,7 +17712,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
             (active_witch_spell_.kind == WitchSpellKind::Heal || active_witch_spell_.kind == WitchSpellKind::Buff)
                 ? 340u
                 : 420u;
-        if (!is_native_combat_ally && !active_witch_spell_.native_ing_played &&
+        if (!is_native_combat_ally && can_play_native_witch_2phw_anim(active_sp_cidx) && !active_witch_spell_.native_ing_played &&
             now_ms >= active_witch_spell_.start_ms &&
             (now_ms - active_witch_spell_.start_ms) >= stt_to_ing_ms) {
             active_witch_spell_.native_ing_played =
@@ -17758,7 +17764,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
             active_witch_spell_.release_fired_ms = now_ms;
             active_witch_spell_.last_proj_step_ms = 0u;
             // Play native release animation cleanly without mid-cast yaw teleports (pre-cast facing is handled by Ranged Witch AI).
-            if (!is_native_combat_ally) {
+            if (!is_native_combat_ally && can_play_native_witch_2phw_anim(active_sp_cidx)) {
                 active_witch_spell_.native_rel_played =
                     seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_rel_clip, 0.14f, false);
             } else {
@@ -17909,8 +17915,9 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
         active_witch_spell_.release_fired_ms != 0u &&
         now_ms >= active_witch_spell_.release_fired_ms + 680u) {
         active_witch_spell_.native_end_attempted = true;
-        active_witch_spell_.native_end_played =
-            seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_end_clip, 0.20f, false);
+        active_witch_spell_.native_end_played = can_play_native_witch_2phw_anim(active_sp_cidx)
+            ? seh_play_native_witch_anim(syms_, spouse_client, active_witch_spell_.native_end_clip, 0.20f, false)
+            : false;
         if (active_witch_spell_.native_end_played) {
             active_witch_spell_.native_end_played_ms = now_ms;
         }
@@ -17963,9 +17970,14 @@ void SpouseJobsBridge::update_witch_spell_vfx_tick(const SpouseJobsConfig& cfg, 
 }
 
 void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, uint64_t now_ms) {
-    if (!cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
+    const bool witch_ai_disabled =
+        !cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
         cutscene_suppressed_ ||
-        (!syms_.fn_apply_self_skill && !syms_.fn_add_passive_skill_buff)) {
+        (!syms_.fn_apply_self_skill && !syms_.fn_add_passive_skill_buff);
+    if (witch_ai_disabled && ambient_aura_tag_ == 0u && ambient_aura_wisp_tag_ == 0u &&
+        ambient_aura_mote_tag_ == 0u && !witch_combat_stance_active_ &&
+        witch_ranged_ai_.phase == WitchRangedAiPhase::Idle) {
         return;
     }
     RawPlayerState ps{};
@@ -17989,10 +18001,35 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key, spouse_actor_key);
     uint16_t sp_char_idx = kInvalidIndex16;
     const WitchSchool school =
-        (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx))
-            ? lookup_witch_school(sp_char_idx)
+        (!witch_ai_disabled && spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx))
+            ? lookup_effective_witch_school(sp_char_idx, cfg)
             : WitchSchool::None;
-    if (school == WitchSchool::None) {
+    if (witch_ai_disabled || school == WitchSchool::None) {
+        if (spouse_client != nullptr && syms_.can_spawn_client_vfx()) {
+            if (ambient_aura_tag_ != 0u) {
+                seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
+                ambient_aura_tag_ = 0u;
+                ambient_aura_eff_key_ = 0u;
+            }
+            if (ambient_aura_wisp_tag_ != 0u) {
+                seh_remove_client_effect(syms_, spouse_client, ambient_aura_wisp_key_, ambient_aura_wisp_tag_);
+                ambient_aura_wisp_tag_ = 0u;
+                ambient_aura_wisp_key_ = 0u;
+            }
+            if (ambient_aura_mote_tag_ != 0u) {
+                seh_remove_client_effect(syms_, spouse_client, ambient_aura_mote_key_, ambient_aura_mote_tag_);
+                ambient_aura_mote_tag_ = 0u;
+                ambient_aura_mote_key_ = 0u;
+            }
+            ambient_aura_host_key_ = 0u;
+            ambient_aura_in_combat_ = false;
+        }
+        if (witch_combat_stance_active_ || witch_ranged_ai_.phase != WitchRangedAiPhase::Idle ||
+            witch_anim_workflow_.mode != WitchAnimMode::Relaxed) {
+            clear_witch_combat_anim_state();
+            witch_ranged_ai_ = WitchRangedAiState{};
+            witch_anim_workflow_ = WitchAnimWorkflowState{};
+        }
         return;
     }
     if (!witch_spells_verified_with_hp_id_ && syms_.g_stat_config) {
@@ -18306,7 +18343,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         aw_in.move_speed_mps = witch_anim_smooth_speed_mps_;
         aw_in.now_ms = now_ms;
         const WitchAnimWorkflowStep aw_step = step_witch_anim_workflow(witch_anim_workflow_, aw_in);
-        if (aw_step.play_clip && aw_step.clip_idx < kWitchNativeAnimCount) {
+        if (aw_step.play_clip && aw_step.clip_idx < kWitchNativeAnimCount && can_play_native_witch_2phw_anim(sp_char_idx)) {
             const bool played = seh_play_native_witch_anim(
                 syms_, spouse_client, aw_step.clip_idx, aw_step.blend_sec, aw_step.loop);
             if (witch_anim_workflow_.mode != last_witch_anim_logged_mode_ ||
@@ -18571,7 +18608,7 @@ bool SpouseJobsBridge::request_equip_spouse_weapon(const SpouseJobsConfig& cfg, 
     const uint16_t sp_cidx = (last_mind_spouse_char_idx_ != kInvalidIndex16)
         ? last_mind_spouse_char_idx_
         : wardrobe_last_spouse_char_idx_;
-    const bool is_witch_spouse = (sp_cidx != kInvalidIndex16) && (lookup_witch_school(sp_cidx) != WitchSchool::None);
+    const bool is_witch_spouse = (sp_cidx != kInvalidIndex16) && (lookup_effective_witch_school(sp_cidx, cfg) != WitchSchool::None);
     if (is_witch_spouse || wardrobe_last_spouse_gender_ == NpcGender::Female) {
         return false;
     }
@@ -18651,7 +18688,7 @@ bool SpouseJobsBridge::request_sync_spouse_combat(const SpouseJobsConfig& cfg, u
         }
     }
     const bool is_civilian_job = is_civilian_job_spouse(spouse_char_idx);
-    const bool is_witch_spouse = (lookup_witch_school(spouse_char_idx) != WitchSchool::None);
+    const bool is_witch_spouse = (lookup_effective_witch_school(spouse_char_idx, cfg) != WitchSchool::None);
     const bool suppress_panic = is_unarmed_civilian_spouse(spouse_char_idx, spouse_actor_key, cfg);
 
     const bool hold_back_active = (mind_hold_back_until_ms_ != 0 && now_ms < mind_hold_back_until_ms_);
@@ -19417,8 +19454,8 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
     const bool skip_melee_auto_equip_for_witch =
         cfg.enable_witch_combat_magic &&
         (live_sp_char_idx != kInvalidIndex16) &&
-        (lookup_witch_school(live_sp_char_idx) != WitchSchool::None);
-    if (skip_melee_auto_equip_for_witch) {
+        (lookup_effective_witch_school(live_sp_char_idx, cfg) != WitchSchool::None);
+    if (skip_melee_auto_equip_for_witch && can_play_native_witch_2phw_anim(live_sp_char_idx)) {
         seh_ensure_witch_native_anims_requested(syms_);
     }
     if (!wait_for_live_witch_check && !skip_melee_auto_equip_for_witch && cfg.enable_spouse_combat && cfg.auto_equip_weapon &&
@@ -19452,7 +19489,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             : ((last_mind_spouse_char_idx_ != kInvalidIndex16) ? last_mind_spouse_char_idx_ : wardrobe_last_spouse_char_idx_);
         const bool is_passive = (cfg.spouse_combat_mode == SpouseCombatMode::Passive);
         const bool is_civilian_job = is_civilian_job_spouse(sp_char_idx);
-        const bool is_witch_spouse = (lookup_witch_school(sp_char_idx) != WitchSchool::None);
+        const bool is_witch_spouse = (lookup_effective_witch_school(sp_char_idx, cfg) != WitchSchool::None);
         const bool suppress_panic = is_unarmed_civilian_spouse(sp_char_idx, spouse_actor_key, cfg);
         // ClientActionChartActorComponent (comps[+0x30] vt[240] / +0x780, verified at 0x682170 & 0x8AAE33)
         // receives OnWeaponOut and OnAttackShakeNearby on the client actor; hook slot 0 only (Server slot 1 has 215 slots).
@@ -19651,10 +19688,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         }
     }
 
-    // 2a. Maintain smooth combat-ready mage stance snapshot whenever a married Witch is in active combat in Fight mode.
+    // 2a. Maintain smooth combat-ready mage stance snapshot whenever a married Witch (or Witch-empowered spouse) is in active combat in Fight mode.
     {
         const bool is_witch_live = (live_sp_char_idx != kInvalidIndex16) &&
-            (lookup_witch_school(live_sp_char_idx) != WitchSchool::None);
+            (lookup_effective_witch_school(live_sp_char_idx, cfg) != WitchSchool::None);
         const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
         const bool combat_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
         const bool want_stance = !cutscene_suppressed_ && cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
@@ -20449,9 +20486,10 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
         nax::Logger::instance().info("%s: no spawned married spouse nearby (summon her first).", service_tag);
         return false;
     }
-    if (is_socket_service && !best_is_witch) {
+    const bool allow_socket_service = best_is_witch || (cfg.witch_school_override != WitchSchoolOverride::Auto);
+    if (is_socket_service && !allow_socket_service) {
         nax::Logger::instance().info(
-            "%s: married spouse '%s' (charIdx=%u actor=0x%X) is not a Witch Workshop NPC.",
+            "%s: married spouse '%s' (charIdx=%u actor=0x%X) is not a Witch Workshop NPC (set WitchSchoolOverride in Settings to enable).",
             service_tag, best_name.c_str(), static_cast<unsigned>(best_spouse.char_idx), best_spouse.actor_key);
         return false;
     }
@@ -20578,7 +20616,7 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
         static_cast<unsigned>(best_spouse.char_idx),
         static_cast<unsigned>(best_store_idx));
     if (cfg.enable_companion_mind && best_spouse.char_idx != kInvalidIndex16) {
-        const WitchSchool ws = lookup_witch_school(best_spouse.char_idx);
+        const WitchSchool ws = lookup_effective_witch_school(best_spouse.char_idx, cfg);
         uint32_t shop_visits = 0;
         {
             std::lock_guard<std::mutex> lock(mind_mutex_);
@@ -22440,6 +22478,8 @@ bool SpouseJobsBridge::fire_spouse_banter(
         raw_name = catalog_[cit->second].char_name;
         is_witch = catalog_[cit->second].is_witch_store;
     }
+    const bool effective_witch_banter = effective_witch_banter_enabled(is_witch, cfg.witch_voice_profile);
+    const wchar_t* forced_voice_folder = witch_voice_profile_folder(cfg.witch_voice_profile);
 
     const uint64_t seed = now_ms ^ (banter_rng_counter_++ * 0x9E3779B97F4A7C15ull);
     bool played_voice = false;
@@ -22455,7 +22495,7 @@ bool SpouseJobsBridge::fire_spouse_banter(
     const bool use_mood_banter = cfg.enable_companion_mind;
     if (cfg.enable_custom_banter && cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u) {
         pre_sel = banter_scheduler_.pick_line(
-            ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, use_mood_banter);
+            ev, spouse.spouse_char_idx, raw_name, effective_witch_banter, spouse_following_, seed, live_emo, use_mood_banter);
         have_pre_sel = pre_sel.valid;
         if (pre_sel.valid) {
             std::wstring wav_path = resolve_banter_voice_wav_path(
@@ -22465,15 +22505,16 @@ bool SpouseJobsBridge::fire_spouse_banter(
                 pre_sel.text,
                 spouse.spouse_char_idx,
                 raw_name,
-                is_witch,
+                effective_witch_banter,
                 pre_sel.used_mood_variant,
-                spouse_emotion_name(pre_sel.used_emotion));
+                spouse_emotion_name(pre_sel.used_emotion),
+                forced_voice_folder);
             // If Companion Mind picked a text-only mood variant without a mood-specific WAV clip, check whether
             // the base banter pool has a voiced WAV clip so subtitle text and spoken audio stay 100% coherent.
             BanterSelection voiced_sel = pre_sel;
             if (wav_path.empty() && pre_sel.used_mood_variant) {
                 const BanterSelection base_sel = banter_scheduler_.pick_line(
-                    ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, false);
+                    ev, spouse.spouse_char_idx, raw_name, effective_witch_banter, spouse_following_, seed, live_emo, false);
                 if (base_sel.valid) {
                     const std::wstring base_wav = resolve_banter_voice_wav_path(
                         voices_dir_,
@@ -22482,9 +22523,10 @@ bool SpouseJobsBridge::fire_spouse_banter(
                         base_sel.text,
                         spouse.spouse_char_idx,
                         raw_name,
-                        is_witch,
+                        effective_witch_banter,
                         false,
-                        nullptr);
+                        nullptr,
+                        forced_voice_folder);
                     if (!base_wav.empty()) {
                         wav_path = base_wav;
                         voiced_sel = base_sel;
@@ -22538,7 +22580,7 @@ bool SpouseJobsBridge::fire_spouse_banter(
         const BanterSelection sel = have_pre_sel
             ? pre_sel
             : banter_scheduler_.pick_line(
-                ev, spouse.spouse_char_idx, raw_name, is_witch, spouse_following_, seed, live_emo, use_mood_banter);
+                ev, spouse.spouse_char_idx, raw_name, effective_witch_banter, spouse_following_, seed, live_emo, use_mood_banter);
         if (sel.valid) {
             const uint32_t dur_ms = BanterScheduler::compute_display_duration_ms(
                 sel.text, cfg.banter_subtitle_duration_seconds);
@@ -24454,21 +24496,26 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
             });
         }
     }
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
     snap.has_live_spouse = (wardrobe_last_spouse_actor_key_ != 0 && wardrobe_last_spouse_char_idx_ != kInvalidIndex16);
     const WitchSchool native_school_snap = snap.has_live_spouse
-        ? lookup_witch_school(wardrobe_last_spouse_char_idx_)
+        ? lookup_effective_witch_school(wardrobe_last_spouse_char_idx_, cfg)
         : WitchSchool::None;
     snap.spouse_native_school = native_school_snap;
     snap.loadout_stats = compute_companion_loadout_stats(cfg, native_school_snap);
     snap.spouse_following = spouse_following_;
     snap.spouse_has_shop = false;
     snap.spouse_is_witch = false;
+    snap.spouse_has_witch_powers = (native_school_snap != WitchSchool::None);
     snap.kiss_active = is_lip_kiss_active();
     if (snap.has_live_spouse) {
         const auto cit = catalog_by_char_idx_.find(wardrobe_last_spouse_char_idx_);
         if (cit != catalog_by_char_idx_.end()) {
             snap.spouse_has_shop = (catalog_[cit->second].store_idx != kInvalidIndex16);
             snap.spouse_is_witch = catalog_[cit->second].is_witch_store;
+            if (snap.spouse_is_witch) {
+                snap.spouse_has_witch_powers = true;
+            }
         }
     }
     snap.spouse_char_idx = wardrobe_last_spouse_char_idx_;
@@ -24849,7 +24896,7 @@ void SpouseJobsBridge::update_wardrobe(
                         const MindEvent w_ev = (choice.mode == WardrobeSlotMode::Hidden)
                             ? MindEvent::WardrobeHideSlot
                             : MindEvent::WardrobeChange;
-                        const WitchSchool ws = lookup_witch_school(spouse.spouse_char_idx);
+                        const WitchSchool ws = lookup_effective_witch_school(spouse.spouse_char_idx, cfg);
                         {
                             std::lock_guard<std::mutex> lock(mind_mutex_);
                             last_mind_emotion_ = mind_engine_.record_event(spouse.spouse_char_idx, ws, w_ev, now_ms);
@@ -26627,7 +26674,7 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
     };
     static std::atomic<uint32_t> s_next_kiss_variant{0u};
     const bool is_witch_kiss = (wardrobe_last_spouse_char_idx_ != kInvalidIndex16 &&
-        lookup_witch_school(wardrobe_last_spouse_char_idx_) != WitchSchool::None);
+        lookup_effective_witch_school(wardrobe_last_spouse_char_idx_) != WitchSchool::None);
     const uint32_t var_slot = s_next_kiss_variant.fetch_add(1u, std::memory_order_relaxed) % 4u;
     const KissVariant chosen_variant = is_witch_kiss ? KissVariant::VoidEmbrace : kRealLipKissOrder[var_slot];
     const uint32_t var_idx = static_cast<uint32_t>(chosen_variant);
@@ -26690,6 +26737,7 @@ void SpouseJobsBridge::stop_lip_kiss_and_restore_hooks(bool traverse_actors) noe
 }
 
 bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t now_ms) {
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
     if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
         force_abort_witch_combat_swap(true, now_ms);
     }
@@ -26798,7 +26846,7 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
     const uint32_t dur_ms_clamped = std::clamp(cfg.kiss_duration_seconds, 3u, 10u) * 1000u;
     pending_kiss_banter_after_ms_ = now_ms + static_cast<uint64_t>(dur_ms_clamped > 550u ? (dur_ms_clamped - 550u) : 2200u);
     if (cfg.enable_companion_mind && spouse.spouse_char_idx != kInvalidIndex16) {
-        const WitchSchool ws = lookup_witch_school(spouse.spouse_char_idx);
+        const WitchSchool ws = lookup_effective_witch_school(spouse.spouse_char_idx, cfg);
         {
             std::lock_guard<std::mutex> lock(mind_mutex_);
             last_mind_emotion_ = mind_engine_.record_event(spouse.spouse_char_idx, ws, MindEvent::Kiss, now_ms);
@@ -26812,6 +26860,7 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
 }
 
 void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
     const bool need_voice_lip_sync = cfg.enable_banter && cfg.enable_custom_banter &&
         cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
     const bool need_witch_cast_pose = cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
@@ -27181,6 +27230,40 @@ WitchSchool SpouseJobsBridge::lookup_witch_school(uint16_t char_idx) const noexc
     return classify_witch_school(rec.char_name, rec.store_name);
 }
 
+WitchSchool SpouseJobsBridge::lookup_effective_witch_school(uint16_t char_idx, const SpouseJobsConfig& cfg) const noexcept {
+    if (char_idx == kInvalidIndex16) {
+        return WitchSchool::None;
+    }
+    return resolve_effective_witch_school(lookup_witch_school(char_idx), cfg.witch_school_override);
+}
+
+WitchSchool SpouseJobsBridge::lookup_effective_witch_school(uint16_t char_idx) const noexcept {
+    if (char_idx == kInvalidIndex16) {
+        return WitchSchool::None;
+    }
+    return resolve_effective_witch_school(lookup_witch_school(char_idx), last_cfg_witch_school_override_);
+}
+
+bool SpouseJobsBridge::can_play_native_witch_2phw_anim(uint16_t char_idx) const noexcept {
+    if (char_idx == kInvalidIndex16) {
+        return false;
+    }
+    if (lookup_witch_school(char_idx) != WitchSchool::None) {
+        return true;
+    }
+    if (last_gender_probe_char_idx_ != char_idx) {
+        NpcGender g = NpcGender::Unknown;
+        char cname[64]{};
+        if (seh_read_char_gender_and_name(syms_, char_idx, g, cname, sizeof(cname))) {
+            last_gender_probe_char_idx_ = char_idx;
+            last_gender_probe_value_ = g;
+        } else {
+            return false;
+        }
+    }
+    return last_gender_probe_value_ == NpcGender::Female;
+}
+
 bool SpouseJobsBridge::is_civilian_job_spouse(uint16_t char_idx) const noexcept {
     // Fail closed when char_idx is not yet replicated on the client so unarmed civilian/Witch spouses
     // never receive panic-inducing Fear/aggro before client actor lookup completes.
@@ -27194,7 +27277,7 @@ bool SpouseJobsBridge::is_unarmed_civilian_spouse(
     uint16_t char_idx,
     uint32_t spouse_actor_key,
     const SpouseJobsConfig& cfg) const noexcept {
-    if (lookup_witch_school(char_idx) != WitchSchool::None) {
+    if (lookup_effective_witch_school(char_idx, cfg) != WitchSchool::None) {
         // Married Witch spouses fight through hybrid server-cast elemental magic and procedural casting poses,
         // never through civilian ServerNpc melee aggro injection (which causes flinch/cower/panic loops).
         return true;
@@ -27223,7 +27306,7 @@ void SpouseJobsBridge::record_mind_event_for_active_spouse(MindEvent ev, uint64_
     }
     last_mind_spouse_char_idx_ = cidx;
     std::lock_guard<std::mutex> lock(mind_mutex_);
-    last_mind_emotion_ = mind_engine_.record_event(cidx, lookup_witch_school(cidx), ev, now_ms);
+    last_mind_emotion_ = mind_engine_.record_event(cidx, lookup_effective_witch_school(cidx), ev, now_ms);
 }
 
 void SpouseJobsBridge::init_mind(const std::wstring& mind_ini_path) {
@@ -27468,7 +27551,7 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
         std::lock_guard<std::mutex> lock(mind_mutex_);
         mind_engine_.record_event(
             active_char_idx,
-            lookup_witch_school(active_char_idx),
+            lookup_effective_witch_school(active_char_idx, cfg),
             cfg.spouse_combat_mode == SpouseCombatMode::Passive ? MindEvent::CombatModePassive : MindEvent::CombatModeFight,
             now_ms);
     }
@@ -27538,7 +27621,8 @@ void SpouseJobsBridge::update_mind(const SpouseJobsConfig& cfg, uint64_t now_ms)
     }
     seh_read_ingame_hour(syms_, ingame_hour);
 
-    const WitchSchool school = lookup_witch_school(active_char_idx);
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
+    const WitchSchool school = lookup_effective_witch_school(active_char_idx, cfg);
     const uint16_t desired_weapon_idx = (cfg.spouse_weapon_item_key != 0)
         ? resolve_item_idx_by_key(cfg.spouse_weapon_item_key)
         : kInvalidIndex16;

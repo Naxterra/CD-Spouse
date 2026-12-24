@@ -805,7 +805,7 @@ TEST_CASE(hub_delta_commands_toggle_step_and_hotkey_assign_preserve_concurrent_s
     REQUIRE(nax::sj::apply_hub_step_field(cfg, 0, -1));
     REQUIRE(cfg.banter_cooldown_seconds == orig_banter_cd);
     REQUIRE(!nax::sj::apply_hub_step_field(cfg, 0, 0));
-    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 9, +1));
+    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 11, +1));
 
     // Optional slot cannot steal ToggleMenu's active chord (default Ctrl+F2 or custom Alt+F8).
     const uint32_t ctrl_f2 = nax::sj::parse_hotkey_value("Ctrl+F2", 0);
@@ -3057,6 +3057,122 @@ TEST_CASE(spouse_beauty_companion_detection_enables_beauty_wardrobe_labels) {
     REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_foot_00_0181", nax::sj::WardrobeSlot::Boots) == "Stiletto Boots Gold [Beauty]");
     REQUIRE(nax::sj::format_part_prefab_label("cd_phw_00_foot_00_0182", nax::sj::WardrobeSlot::Boots) == "Stiletto Boots Obsidian [Beauty]");
     nax::sj::set_spouse_beauty_outfits_detected(false);
+}
+
+TEST_CASE(witch_school_override_and_voice_profile_config_roundtrip_and_hub_steppers) {
+    auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Auto);
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Auto);
+
+    // Stepper 9 wraps across Auto -> Power -> Wisdom -> Goodness -> Modesty -> Auto.
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 9, +1));
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Power);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 9, +1));
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Wisdom);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 9, -1));
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Power);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 9, -1));
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Auto);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 9, -1));
+    REQUIRE(cfg.witch_school_override == nax::sj::WitchSchoolOverride::Modesty);
+
+    // Stepper 10 wraps across Auto -> Witch -> Areciel -> Elowen -> Bari -> Lyseleah -> Auto.
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, +1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Witch);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, +1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Areciel);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, +1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Elowen);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, -1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Areciel);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, -1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Witch);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, -1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Auto);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 10, -1));
+    REQUIRE(cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Lyseleah);
+
+    // Serialize and parse round-trip preserves both overrides cleanly.
+    const std::string ini = nax::sj::serialize_config(cfg);
+    REQUIRE(ini.find("WitchSchoolOverride=Modesty") != std::string::npos);
+    REQUIRE(ini.find("WitchVoiceProfile=Lyseleah") != std::string::npos);
+    const auto parsed = nax::sj::parse_config_text(ini);
+    REQUIRE(parsed.witch_school_override == nax::sj::WitchSchoolOverride::Modesty);
+    REQUIRE(parsed.witch_voice_profile == nax::sj::WitchVoiceProfile::Lyseleah);
+
+    // Friendly aliases also parse cleanly.
+    const auto alias_cfg = nax::sj::parse_config_text(
+        "[Combat]\nWitchSchoolOverride=Frost\n[Banter]\nWitchVoiceProfile=Elowen\n");
+    REQUIRE(alias_cfg.witch_school_override == nax::sj::WitchSchoolOverride::Wisdom);
+    REQUIRE(alias_cfg.witch_voice_profile == nax::sj::WitchVoiceProfile::Elowen);
+}
+
+TEST_CASE(effective_witch_school_preserves_native_witch_and_grants_non_witch_override) {
+    // Non-Witch spouse gets None on Auto, and the chosen school on override.
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::None, nax::sj::WitchSchoolOverride::Auto) == nax::sj::WitchSchool::None);
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::None, nax::sj::WitchSchoolOverride::Power) == nax::sj::WitchSchool::Power);
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::None, nax::sj::WitchSchoolOverride::Wisdom) == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::None, nax::sj::WitchSchoolOverride::Goodness) == nax::sj::WitchSchool::Goodness);
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::None, nax::sj::WitchSchoolOverride::Modesty) == nax::sj::WitchSchool::Modesty);
+
+    // Real Witch spouse always preserves her canonical elemental school.
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSchoolOverride::Power) == nax::sj::WitchSchool::Wisdom);
+    REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::Power, nax::sj::WitchSchoolOverride::Modesty) == nax::sj::WitchSchool::Power);
+}
+
+TEST_CASE(witch_voice_profile_overrides_banter_pool_and_voice_folder_priority) {
+    REQUIRE(!nax::sj::effective_witch_banter_enabled(false, nax::sj::WitchVoiceProfile::Auto));
+    REQUIRE(nax::sj::effective_witch_banter_enabled(true, nax::sj::WitchVoiceProfile::Auto));
+    REQUIRE(nax::sj::effective_witch_banter_enabled(false, nax::sj::WitchVoiceProfile::Witch));
+    REQUIRE(nax::sj::effective_witch_banter_enabled(false, nax::sj::WitchVoiceProfile::Elowen));
+
+    REQUIRE(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Auto) == nullptr);
+    REQUIRE(std::wstring(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Witch)) == L"Witch");
+    REQUIRE(std::wstring(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Areciel)) == L"Character_Areciel");
+    REQUIRE(std::wstring(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Elowen)) == L"Character_Elowen");
+    REQUIRE(std::wstring(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Bari)) == L"Character_Bari");
+    REQUIRE(std::wstring(nax::sj::witch_voice_profile_folder(nax::sj::WitchVoiceProfile::Lyseleah)) == L"Character_Lyseleah");
+
+    // Verify forced voice folder wins over the spouse's own Character_ folder and Default, and falls back to Witch.
+    wchar_t tmp_root[MAX_PATH]{};
+    const DWORD n = GetTempPathW(MAX_PATH, tmp_root);
+    REQUIRE(n > 0 && n < MAX_PATH);
+    const std::wstring base = std::wstring(tmp_root) + L"nax_sj_voice_override_test_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring dir_elowen = base + L"\\Character_Elowen";
+    const std::wstring dir_witch = base + L"\\Witch";
+    const std::wstring dir_villager = base + L"\\Character_Anna";
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(dir_elowen.c_str(), nullptr);
+    CreateDirectoryW(dir_witch.c_str(), nullptr);
+    CreateDirectoryW(dir_villager.c_str(), nullptr);
+
+    const std::wstring f_elowen = dir_elowen + L"\\Summon_01.wav";
+    const std::wstring f_witch = dir_witch + L"\\CombatStart_01.wav";
+    const std::wstring f_villager_sum = dir_villager + L"\\Summon_01.wav";
+    const std::wstring f_villager_cbt = dir_villager + L"\\CombatStart_01.wav";
+    {
+        std::ofstream(f_elowen, std::ios::binary) << "RIFF";
+        std::ofstream(f_witch, std::ios::binary) << "RIFF";
+        std::ofstream(f_villager_sum, std::ios::binary) << "RIFF";
+        std::ofstream(f_villager_cbt, std::ios::binary) << "RIFF";
+    }
+
+    const std::wstring hit_elowen = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::Summon, 0u, "Some line", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
+    REQUIRE(hit_elowen == f_elowen);
+
+    const std::wstring hit_witch_fallback = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::CombatStart, 0u, "Another line", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
+    REQUIRE(hit_witch_fallback == f_witch);
+
+    DeleteFileW(f_elowen.c_str());
+    DeleteFileW(f_witch.c_str());
+    DeleteFileW(f_villager_sum.c_str());
+    DeleteFileW(f_villager_cbt.c_str());
+    RemoveDirectoryW(dir_elowen.c_str());
+    RemoveDirectoryW(dir_witch.c_str());
+    RemoveDirectoryW(dir_villager.c_str());
+    RemoveDirectoryW(base.c_str());
 }
 
 int main(int argc, char** argv) {
