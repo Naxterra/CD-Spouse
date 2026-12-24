@@ -5099,6 +5099,10 @@ bool seh_read_ai_event_payload_pair(const void* payload, uint64_t& out_pair) noe
 
 bool is_blocked_fear_ai_event_pair(uint64_t pair) noexcept {
     if (pair == 0ull) return false;
+    // Block observed civilian panic/scream AI event 0x53127AFB on the married spouse's per-actor ServerAIActorComponent hook.
+    if (static_cast<uint32_t>(pair & 0xFFFFFFFFull) == 0x53127AFBu) {
+        return true;
+    }
     const uint32_t n = g_ai_fear_event_id_count.load(std::memory_order_acquire);
     const uint32_t clamped = n <= ResolvedSpouseSymbols::kMaxFearAiEventDescs
         ? n
@@ -5426,6 +5430,32 @@ void seh_restore_all_ai_state_ignore_lists(bool quiesced) noexcept {
 
 // Merges all loaded Fear/Runaway/Warning/Danger/Attack/Battle ev_a IDs (sorted ascending) into obj's native ignore list.
 // Returns true if this call newly patched or re-activated obj.
+uint32_t seh_read_ai_state_hash_safe(const uint8_t* obj) noexcept {
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) return 0u;
+    __try {
+        return *reinterpret_cast<const uint32_t*>(obj + 0x08u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+bool is_civilian_spouse_exclusive_ai_state(uint32_t h) noexcept {
+    switch (h) {
+        case 0xA7B6CDFFu: // LivingTogether party follow state
+        case 0x7F71DC2Cu: // Civilian panic/flee state
+        case 0x4EA7F942u: // Civilian panic/flee state
+        case 0xCFFF126Bu: // Civilian cower/scream state
+        case 0x2FAC22ECu: // Civilian panic/flee state
+        case 0xBA7DA7C7u: // Civilian combat-flee/scream state
+        case 0xB587081Cu: // Civilian combat-flee/scream state
+        case 0xFD1310D9u: // Civilian combat-flee/scream state
+        case 0x0C38CD70u: // Civilian combat-flee/scream state
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool seh_patch_one_ai_state_ignore_list(
     uint8_t* obj,
     size_t ptr_off,
@@ -5440,11 +5470,15 @@ bool seh_patch_one_ai_state_ignore_list(
     if (fear_n == 0u) {
         return false;
     }
-    // ONLY ignore pure civilian fear/runaway events [0..30] on shared AIState/AISubState flyweights.
-    // Never ignore battle/detect/aggro events [31..63] on shared states, because hostile road mobs share
-    // states such as 0x1B5A420D and would turn passive until attacked.
+    // Ignore ALL 64 fear/battle/damage/deadbody events on civilian spouse Follow/Panic AIStates so she never
+    // cowers or screams when enemies strike nearby or die, while keeping strictly [0..30] on shared states
+    // (such as road-mob 0x1B5A420D) so hostile mobs stay 100% aggressive.
     constexpr uint32_t kPureCivilianFearEventCount = 31u;
-    const uint32_t fear_clamped = fear_n <= kPureCivilianFearEventCount ? fear_n : kPureCivilianFearEventCount;
+    const uint32_t state_hash = seh_read_ai_state_hash_safe(obj);
+    const uint32_t max_ignore = is_civilian_spouse_exclusive_ai_state(state_hash)
+        ? static_cast<uint32_t>(ResolvedSpouseSymbols::kMaxFearAiEventDescs)
+        : kPureCivilianFearEventCount;
+    const uint32_t fear_clamped = fear_n <= max_ignore ? fear_n : max_ignore;
 
     lock_ai_state_ignore();
     if (g_server_shutdown.load(std::memory_order_acquire) ||
@@ -7940,7 +7974,11 @@ uint8_t seh_suppress_or_restore_civilian_fear_detect(
             fdiag.ai_s1_hash == 0x7F71DC2Cu ||
             fdiag.ai_s1_hash == 0x4EA7F942u ||
             fdiag.ai_s1_hash == 0xCFFF126Bu ||
-            fdiag.ai_s1_hash == 0x2FAC22ECu);
+            fdiag.ai_s1_hash == 0x2FAC22ECu ||
+            fdiag.ai_s1_hash == 0xBA7DA7C7u ||
+            fdiag.ai_s1_hash == 0xB587081Cu ||
+            fdiag.ai_s1_hash == 0xFD1310D9u ||
+            fdiag.ai_s1_hash == 0x0C38CD70u);
     if (detect_target_comp && syms.fn_clear_detect_target != 0 &&
         (is_fear_or_runaway_detect_reaction(cur_reaction) || in_civilian_panic_state || sp_act_flag == 2u)) {
         __try {
@@ -18083,7 +18121,21 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             }
         }
 
-        const uint32_t single_key = (s_key_crimson1 != 0u) ? s_key_crimson1 : s_key_char_aura;
+        auto select_school_fallback_aura_key = [](LoadoutWardKind ward) noexcept -> uint32_t {
+            // Verified non-blacklisted, silent glow/mist EffectInfo keys (never 1001054, 1001353, 1001368, 1001369, or 1000097).
+            switch (ward) {
+                case LoadoutWardKind::FlameWard: return 1000343u; // fx_fire_cast_a_cast2 (subtle ember glow)
+                case LoadoutWardKind::FrostWard: return 1000523u; // fx_cc_heal_b_gpu3 (soft cyan/frost mist wisps)
+                case LoadoutWardKind::StormAura: return 1000578u; // fx_glow_aura_b_aura1 (radiant golden aura)
+                case LoadoutWardKind::VoidWard:  return 1001676u; // fx_lightning_cast_b_cast2 (electric violet glow)
+                case LoadoutWardKind::None: break;
+            }
+            return 0u;
+        };
+        const uint32_t resolved_key = (s_key_crimson1 != 0u) ? s_key_crimson1 : s_key_char_aura;
+        const uint32_t single_key = (resolved_key != 0u)
+            ? resolved_key
+            : select_school_fallback_aura_key(lstats.active_ward);
         const bool in_combat_aura = has_live_enemies || active_witch_spell_.active;
         const bool want_aura = (single_key != 0u) && cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
             lstats.active_ward != LoadoutWardKind::None &&
@@ -18110,16 +18162,23 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         if (!want_aura) {
             clear_layered_aura();
         } else {
+            const uint64_t pulse_interval_ms = in_combat_aura ? 1400u : 2200u;
+            const bool need_pulse_refresh = (resolved_key == 0u) &&
+                (ambient_aura_last_pulse_ms_ == 0u ||
+                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= pulse_interval_ms));
             const bool need_reattach = (ambient_aura_tag_ == 0u) ||
                 (ambient_aura_eff_key_ != single_key) ||
-                (ambient_aura_host_key_ != spouse_actor_key);
+                (ambient_aura_host_key_ != spouse_actor_key) ||
+                (ambient_aura_in_combat_ != in_combat_aura) ||
+                need_pulse_refresh;
             if (need_reattach) {
                 clear_layered_aura();
-                const float hem_off[3] = {0.0f, 0.25f, -0.08f};
+                const float hem_off[3] = {0.0f, 0.35f, -0.04f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                const float aura_scale = in_combat_aura ? 0.52f : 0.32f;
                 const uint32_t t_hem = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
-                        syms_, spouse_client, single_key, t_hem, hem_off, local_rot, 0.14f, false, nullptr, nullptr)) {
+                        syms_, spouse_client, single_key, t_hem, hem_off, local_rot, aura_scale, false, nullptr, nullptr)) {
                     ambient_aura_tag_ = t_hem;
                     ambient_aura_eff_key_ = single_key;
                 }
