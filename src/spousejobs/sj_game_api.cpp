@@ -18093,11 +18093,11 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         }
 
         auto select_school_fallback_aura_key = [](LoadoutWardKind ward) noexcept -> uint32_t {
-            // Verified non-blacklisted, silent glow/mist EffectInfo keys (never 1001054, 1001353, 1001368, 1001369, or 1000097).
+            // Verified non-blacklisted, tight attached glow aura EffectInfo keys (no ground-fountain GPU bursts like 1000523).
             switch (ward) {
                 case LoadoutWardKind::FlameWard: return 1000343u; // fx_fire_cast_a_cast2 (subtle ember glow)
-                case LoadoutWardKind::FrostWard: return 1000523u; // fx_cc_heal_b_gpu3 (soft cyan/frost mist wisps)
-                case LoadoutWardKind::StormAura: return 1000578u; // fx_glow_aura_b_aura1 (radiant golden aura)
+                case LoadoutWardKind::FrostWard: return 1000578u; // fx_glow_aura_b_aura1 (clean attached body aura)
+                case LoadoutWardKind::StormAura: return 1000578u; // fx_glow_aura_b_aura1 (clean attached body aura)
                 case LoadoutWardKind::VoidWard:  return 1001676u; // fx_lightning_cast_b_cast2 (electric violet glow)
                 case LoadoutWardKind::None: break;
             }
@@ -18133,20 +18133,15 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         if (!want_aura) {
             clear_layered_aura();
         } else {
-            const uint64_t pulse_interval_ms = in_combat_aura ? 1400u : 2200u;
-            const bool need_pulse_refresh = (resolved_key == 0u) &&
-                (ambient_aura_last_pulse_ms_ == 0u ||
-                 (now_ms >= ambient_aura_last_pulse_ms_ && (now_ms - ambient_aura_last_pulse_ms_) >= pulse_interval_ms));
             const bool need_reattach = (ambient_aura_tag_ == 0u) ||
                 (ambient_aura_eff_key_ != single_key) ||
                 (ambient_aura_host_key_ != spouse_actor_key) ||
-                (ambient_aura_in_combat_ != in_combat_aura) ||
-                need_pulse_refresh;
+                (ambient_aura_in_combat_ != in_combat_aura);
             if (need_reattach) {
                 clear_layered_aura();
-                const float hem_off[3] = {0.0f, 0.35f, -0.04f};
+                const float hem_off[3] = {0.0f, 0.85f, -0.02f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                const float aura_scale = in_combat_aura ? 0.52f : 0.32f;
+                const float aura_scale = in_combat_aura ? 0.32f : 0.18f;
                 const uint32_t t_hem = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
                         syms_, spouse_client, single_key, t_hem, hem_off, local_rot, aura_scale, false, nullptr, nullptr)) {
