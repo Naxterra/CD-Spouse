@@ -2,6 +2,11 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.2] - 2026-12-25
+
+### Fixed
+- Restored normal hostile mob aggro on sight by keeping shared `AIState` ignore lists strictly scoped to pure civilian fear/runaway events `[0..30]`, while retaining per-actor panic event `0x53127AFB` blocking and calm-follow recovery exclusively on the married spouse.
+
 ## [2.3.1] - 2026-12-25
 
 ### Added
