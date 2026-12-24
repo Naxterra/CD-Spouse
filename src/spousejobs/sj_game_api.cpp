@@ -4537,6 +4537,9 @@ void seh_pump_gear_icon_loads_on_owner_thread() noexcept {
     }
 }
 
+bool seh_read_actor_party_leader_key_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint32_t& out_leader_key) noexcept;
+
 void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void* server_self_player,
     const NaxServerSpouseCmd& cmd) noexcept {
     if (g_server_shutdown.load(std::memory_order_acquire) ||
@@ -4583,11 +4586,32 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                                 // Warp the spawned spouse across the map directly to the player's current position.
                                 warped = seh_teleport_spouse_to_player(syms, sp, sk2);
                                 const bool is_auto_warp = ((cmd.auto_follow & 2u) != 0u);
-                                // On AutoCatchUp warp, the spouse is already in Kliff's party; never re-call
-                                // FnOpenParty / FnJoinParty on an existing party member.
+                                // Never re-call FnOpenParty / FnJoinParty on a spouse who is already in Kliff's party;
+                                // redundant FnOpenParty calls on an already-open player party deadlock ServerPlayer::logout.
                                 if (!is_auto_warp && (cmd.auto_follow & 1u) != 0u) {
-                                    uint32_t perr = 0;
-                                    seh_join_or_leave_spouse_party(syms, sp, sk2, true, perr);
+                                    bool already_in_party = false;
+                                    if (spawned_key != 0u && syms.g_server_actor_mgr && syms.fn_find_actor_by_key) {
+                                        alignas(16) uint8_t sref[0x28] = {};
+                                        void** sam_slot = *syms.g_server_actor_mgr;
+                                        if (sam_slot && *sam_slot) {
+                                            reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, sref, sk2);
+                                            if (sref[0x10] != 0) {
+                                                const auto* sa = *reinterpret_cast<const uint8_t* const*>(sref + 0x08);
+                                                uint32_t cur_leader = 0u;
+                                                const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+                                                if (sa && self_key != 0u &&
+                                                    seh_read_actor_party_leader_key_locked(syms, sa, cur_leader) &&
+                                                    cur_leader == self_key) {
+                                                    already_in_party = true;
+                                                }
+                                            }
+                                            seh_release_actor_ref(syms, sref);
+                                        }
+                                    }
+                                    if (!already_in_party) {
+                                        uint32_t perr = 0;
+                                        seh_join_or_leave_spouse_party(syms, sp, sk2, true, perr);
+                                    }
                                 }
                             }
                         }
@@ -19573,25 +19597,16 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     spouse_far_since_ms_ = now_ms;
                 }
                 if (wev.should_warp) {
-                    if (auto_catchup_had_recent_respawn_ && dist_to_player_m > 200.0f) {
-                        // Engine pushed LivingTogether spawn outside an instanced/restricted boss arena;
-                        // back off for 30s instead of despawn/respawn looping every 14s.
+                    if (auto_catchup_consecutive_warps_ >= 2u) {
+                        // Never escalate AutoCatchUp to fn_spawn(0)/fn_spawn(1) + leaveParty/FnOpenParty:
+                        // despawn/respawn party churn causes ServerPlayer::logout (uiMode == 5) to hang on Quit to Desktop.
+                        // Back off for 30s cleanly when a boss-arena barrier or navmesh boundary holds her out.
                         auto_catchup_backoff_until_ms_ = now_ms + 30000u;
                         auto_catchup_had_recent_respawn_ = false;
                         auto_catchup_consecutive_warps_ = 0u;
                         spouse_far_since_ms_ = 0u;
                         nax::Logger::instance().info(
-                            "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after respawn (restricted boss/instance zone); backing off 30s.",
-                            static_cast<double>(dist_to_player_m));
-                    } else if (auto_catchup_consecutive_warps_ >= 2u &&
-                        (!spouse_in_local_bubble || dist_to_player_m > 50.0f) &&
-                        request_despawn_spouse_for_gear_respawn(now_ms)) {
-                        auto_catchup_consecutive_warps_ = 0u;
-                        auto_catchup_respawn_due_ms_ = now_ms + 450u;
-                        last_auto_warp_ms_ = now_ms;
-                        spouse_far_since_ms_ = 0u;
-                        nax::Logger::instance().info(
-                            "SummonSpouse [AutoCatchUp]: spouse stuck %.1fm away after 2 warps; scheduling clean 2-tick respawn.",
+                            "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after 2 warps (restricted zone/barrier); backing off 30s without despawn.",
                             static_cast<double>(dist_to_player_m));
                     } else if (request_summon_spouse(true, now_ms, true)) {
                         ++auto_catchup_consecutive_warps_;
