@@ -2,6 +2,21 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.0] - 2026-12-24
+
+### Added
+- Gave all four married Witches (`Areciel`, `Elowen`, `Bari`, and `Lyseleah`) the `Daemoness` personality with fearless combat stances, a jealousy sensor for nearby female NPCs, grounded `VoidEmbrace` lip-to-lip kiss choreography, and `KissWhisper` dialogue.
+- Expanded `[Witch]` banter pools in `sj_banter.cpp` and `NaxSpouseBanter.ini` to 10 distinct lines per base situation.
+- Added 160% base Witch Divine Power scaling and innate school-matched elemental combat auras with crimson smoke and violet mist VFX and a clean OFF fallback.
+- Added 1500 ms post-spawn custom Wardrobe Boots re-assertion so custom boots persist cleanly after full-body upperbody outfit loads.
+
+### Fixed
+- Fixed Quit-to-Desktop hangs after combat and fast travel by removing `AutoCatchUp` despawn/respawn churn (switching to safe `FnTeleportWithYaw` warps with a 30-second barrier backoff), calling `FnJoinParty` before `FnOpenParty` so Kliff's open party is never double-opened, and gating `SummonSpouse` and `uiMode == 5` Logout teardown with `session_epoch`.
+- Fixed `AutoCatchUp` false-far warp loops by reading the engine's authoritative `prox_list` distance first, restoring the 1000 m loaded-client sector-desync guard, and detecting out-of-proximity spouses cleanly.
+- Prevented Witch AoE spells from falling back to the NPC caster and hitting the player, and blacklisted `1001054`/`1001353` from ambient aura VFX.
+- Filtered peasant outfits from the Witch Wardrobe, pinned custom Havok dresses, and fixed `Hidden (NONE)` to strip vanilla NPC parts by engine slot ID.
+- Clarified public reuse and permission terms in `LICENSE` (Nax Source-Available License 1.1).
+
 ## [2.2.0] - 2026-12-22
 
 ### Added
