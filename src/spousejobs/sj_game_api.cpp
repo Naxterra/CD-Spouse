@@ -4332,14 +4332,15 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
                             const bool have_after = seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
                             const float d1 = have_after ? world_dist(after_pos, exact_pos) : -1.0f;
                             float d2 = d1;
-                            if (have_after && d1 > 6.0f) {
+                            if (!have_after || d1 > 6.0f) {
                                 // Offset tile may be off-navmesh or rejected under mode (4,5); retry directly on player's tile with force flag.
                                 reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
                                     sp_move, &exact_pos, face_player_yaw, 4u, 5u, 1u);
-                                seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
-                                d2 = world_dist(after_pos, exact_pos);
+                                const bool have_after2 = seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
+                                d2 = have_after2 ? world_dist(after_pos, exact_pos) : -1.0f;
                                 nax::Logger::instance().info(
-                                    "SpouseWarp diag: before=(%d,%d %.1f,%.1f,%.1f) tgt=(%d,%d %.1f,%.1f,%.1f) after=(%d,%d %.1f,%.1f,%.1f) d1=%.1fm d2=%.1fm",
+                                    "SpouseWarp diag: haveBefore=%d haveAfter=%d/%d before=(%d,%d %.1f,%.1f,%.1f) tgt=(%d,%d %.1f,%.1f,%.1f) after=(%d,%d %.1f,%.1f,%.1f) d1=%.1fm d2=%.1fm",
+                                    have_before ? 1 : 0, have_after ? 1 : 0, have_after2 ? 1 : 0,
                                     have_before ? before_pos.sector_x : 0, have_before ? before_pos.sector_z : 0,
                                     static_cast<double>(before_pos.x), static_cast<double>(before_pos.y), static_cast<double>(before_pos.z),
                                     exact_pos.sector_x, exact_pos.sector_z,
@@ -4348,7 +4349,7 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
                                     static_cast<double>(after_pos.x), static_cast<double>(after_pos.y), static_cast<double>(after_pos.z),
                                     static_cast<double>(d1), static_cast<double>(d2));
                             }
-                            teleported = !have_after || (d2 <= 10.0f);
+                            teleported = !have_after || (d2 >= 0.0f && d2 <= 10.0f);
                         }
                     }
                 }
@@ -19465,6 +19466,8 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
 
         float dist_to_player_m = 0.0f;
         bool have_spouse_pos = false;
+        bool prox_scanned = false;
+        bool found_in_prox = false;
         if (spouse_client != nullptr) {
             // Prefer the engine's authoritative proximity list distance first; it is immune to
             // ClientMovementActorComponent + 0xB4 sector_x/sector_z desyncs (e.g. 9.8km/11.3km readings
@@ -19479,6 +19482,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                         const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms_.prox_entries_off);
                         const uint32_t pcnt = *reinterpret_cast<const uint32_t*>(prox_list + syms_.prox_count_off);
                         if (entries && pcnt > 0u && pcnt <= 16384u) {
+                            prox_scanned = true;
                             for (uint32_t pi = 0u; pi < pcnt; ++pi) {
                                 const uint8_t* pe = entries + static_cast<size_t>(pi) * 0x28u;
                                 const auto* pactor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
@@ -19488,6 +19492,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                                     if (std::isfinite(dsq) && dsq >= 0.0f) {
                                         dist_to_player_m = std::sqrt(dsq);
                                         have_spouse_pos = std::isfinite(dist_to_player_m);
+                                        found_in_prox = have_spouse_pos;
                                     }
                                     break;
                                 }
@@ -19514,10 +19519,14 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             }
         }
 
+        // If the proximity list was scanned and the spouse is NOT in it (outside the ~150m local bubble),
+        // treat her as unloaded so AutoCatchUp warps her back even if move_comp + 0xB4 reports > 1000m.
+        const bool spouse_in_local_bubble = (spouse_client != nullptr) && (!prox_scanned || found_in_prox);
+
         SpouseCatchUpWarpInput win{};
         win.spouse_following = spouse_following_;
         win.spouse_spawned = (spouse_actor_key != 0u);
-        win.spouse_client_loaded = (spouse_client != nullptr);
+        win.spouse_client_loaded = spouse_in_local_bubble;
         win.player_mounted = (player_veh_key_warp != 0u);
         win.cutscene_suppressed = cutscene_suppressed_;
         win.kiss_active = is_lip_kiss_active();
@@ -19575,6 +19584,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                             "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after respawn (restricted boss/instance zone); backing off 30s.",
                             static_cast<double>(dist_to_player_m));
                     } else if (auto_catchup_consecutive_warps_ >= 2u &&
+                        (!spouse_in_local_bubble || dist_to_player_m > 50.0f) &&
                         request_despawn_spouse_for_gear_respawn(now_ms)) {
                         auto_catchup_consecutive_warps_ = 0u;
                         auto_catchup_respawn_due_ms_ = now_ms + 450u;
