@@ -5430,32 +5430,6 @@ void seh_restore_all_ai_state_ignore_lists(bool quiesced) noexcept {
 
 // Merges all loaded Fear/Runaway/Warning/Danger/Attack/Battle ev_a IDs (sorted ascending) into obj's native ignore list.
 // Returns true if this call newly patched or re-activated obj.
-uint32_t seh_read_ai_state_hash_safe(const uint8_t* obj) noexcept {
-    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u) return 0u;
-    __try {
-        return *reinterpret_cast<const uint32_t*>(obj + 0x08u);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0u;
-    }
-}
-
-bool is_civilian_spouse_exclusive_ai_state(uint32_t h) noexcept {
-    switch (h) {
-        case 0xA7B6CDFFu: // LivingTogether party follow state
-        case 0x7F71DC2Cu: // Civilian panic/flee state
-        case 0x4EA7F942u: // Civilian panic/flee state
-        case 0xCFFF126Bu: // Civilian cower/scream state
-        case 0x2FAC22ECu: // Civilian panic/flee state
-        case 0xBA7DA7C7u: // Civilian combat-flee/scream state
-        case 0xB587081Cu: // Civilian combat-flee/scream state
-        case 0xFD1310D9u: // Civilian combat-flee/scream state
-        case 0x0C38CD70u: // Civilian combat-flee/scream state
-            return true;
-        default:
-            return false;
-    }
-}
-
 bool seh_patch_one_ai_state_ignore_list(
     uint8_t* obj,
     size_t ptr_off,
@@ -5470,15 +5444,12 @@ bool seh_patch_one_ai_state_ignore_list(
     if (fear_n == 0u) {
         return false;
     }
-    // Ignore ALL 64 fear/battle/damage/deadbody events on civilian spouse Follow/Panic AIStates so she never
-    // cowers or screams when enemies strike nearby or die, while keeping strictly [0..30] on shared states
-    // (such as road-mob 0x1B5A420D) so hostile mobs stay 100% aggressive.
+    // ONLY ignore pure civilian fear/runaway events [0..30] on shared AIState/AISubState flyweights.
+    // Never ignore battle/detect/aggro events [31..63] on ANY shared AIState flyweight (including Follow/Move
+    // states such as 0xA7B6CDFF), because hostile mobs share those flyweights and would turn passive until attacked.
+    // Full 64-event + 0x53127AFB blocking runs strictly per-actor on the spouse's ServerAIActorComponent hook.
     constexpr uint32_t kPureCivilianFearEventCount = 31u;
-    const uint32_t state_hash = seh_read_ai_state_hash_safe(obj);
-    const uint32_t max_ignore = is_civilian_spouse_exclusive_ai_state(state_hash)
-        ? static_cast<uint32_t>(ResolvedSpouseSymbols::kMaxFearAiEventDescs)
-        : kPureCivilianFearEventCount;
-    const uint32_t fear_clamped = fear_n <= max_ignore ? fear_n : max_ignore;
+    const uint32_t fear_clamped = fear_n <= kPureCivilianFearEventCount ? fear_n : kPureCivilianFearEventCount;
 
     lock_ai_state_ignore();
     if (g_server_shutdown.load(std::memory_order_acquire) ||

@@ -10,7 +10,7 @@ All notable changes to `Nax-SpouseJobs` are documented in this file.
 - Added automatic detection of `Nax-SpouseBeauty` custom outfits for `[Beauty]` Wardrobe labels.
 
 ### Fixed
-- Fixed married Witches still cowering and screaming during combat by ignoring all 64 fear, battle, damage, and deadbody AI events on civilian spouse Follow and Panic `AIState`s (while keeping strictly `[0..30]` on shared road-mob states such as `0x1B5A420D`), blocking unblocked panic event `0x53127AFB`, and adding the four newly observed panic state hashes (`0xBA7DA7C7`, `0xB587081C`, `0xFD1310D9`, `0x0C38CD70`) to immediate calm-follow recovery.
+- Fixed married Witches still cowering and screaming during combat by blocking unblocked panic event `0x53127AFB` on the spouse's per-actor `ServerAIActorComponent` hook and adding the four newly observed panic state hashes (`0xBA7DA7C7`, `0xB587081C`, `0xFD1310D9`, `0x0C38CD70`) to immediate per-actor calm-follow recovery, while keeping shared `AIState` ignore lists strictly scoped to pure civilian fear/runaway events `[0..30]` so hostile mobs always aggro normally.
 - Fixed missing idle and combat ambient Witch aura caused by `EffectInfo` not storing ASCII `.pae` strings at runtime by falling back to verified, silent, school-matched glow/mist `EffectInfo` keys (`1000343` Fire, `1000523` Frost, `1000578` Storm, `1001676` Void) with idle/combat scaling and periodic pulse refresh.
 
 ## [2.3.0] - 2026-12-24
