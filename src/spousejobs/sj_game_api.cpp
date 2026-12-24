@@ -4146,10 +4146,21 @@ bool seh_join_or_leave_spouse_party(const ResolvedSpouseSymbols& syms, const uin
 
                             using FnOpenParty = void(__fastcall*)(void*, uint32_t*, uint32_t, uint32_t, uint8_t);
                             using FnJoinParty = void(__fastcall*)(void*, uint32_t*, void*);
-                            uint32_t open_err = 0;
-                            reinterpret_cast<FnOpenParty>(fn_open_va)(player_party, &open_err, 100u, 0u, 1u);
+                            // Try joining Kliff's existing party FIRST. Calling FnOpenParty on an already-open
+                            // player party leaks/corrupts server party state and hangs ServerPlayer::logout on exit.
                             uint32_t join_err = 0;
+                            uint32_t open_err = 0;
+                            bool called_open = false;
                             reinterpret_cast<FnJoinParty>(fn_join_va)(spouse_party, &join_err, const_cast<uint8_t*>(sp));
+                            if (join_err != 0u) {
+                                called_open = true;
+                                reinterpret_cast<FnOpenParty>(fn_open_va)(player_party, &open_err, 100u, 0u, 1u);
+                                join_err = 0;
+                                reinterpret_cast<FnJoinParty>(fn_join_va)(spouse_party, &join_err, const_cast<uint8_t*>(sp));
+                            }
+                            nax::Logger::instance().info(
+                                "SpouseParty: joined actor=0x%X (calledOpen=%d openErr=0x%X joinErr=0x%X).",
+                                spouse_actor_key, called_open ? 1 : 0, open_err, join_err);
 
                             // Dispatch OnPartyJoin_Follow (0x02D0808B..0x02D080D8) so town/Witch AI graphs enter follow/combat state.
                             if (syms.g_ai_event_on_party_join_follow != 0 && syms.fn_make_ai_event_key != 0 &&
