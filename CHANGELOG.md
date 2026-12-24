@@ -2,11 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
-## [Unreleased]
+## [2.3.1] - 2026-12-25
 
 ### Added
 - Added **Witch Elemental School (Non-Witch)** (`WitchSchoolOverride` under `[Combat]`: `Auto`, `Power`, `Wisdom`, `Goodness`, `Modesty`) in the Hub Settings tab and `NaxSpouseJobs.ini` so players not married to a Witch can grant their spouse ranged Witch combat AI, elemental spells, ambient and Loadout wards, RPG Loadout scaling, Daemoness mind and jealousy, and `VoidEmbrace` kiss choreography, while keeping real Witches locked to their canonical elemental school and Abyss Gear Workshop, and cleanly skipping `2_phw` female casting clips on male (`2_phm`) spouses.
 - Added **Witch Banter & Voice Pack** (`WitchVoiceProfile` under `[Banter]`: `Auto`, `Witch`, `Areciel`, `Elowen`, `Bari`, `Lyseleah`) in the Hub Settings tab and `NaxSpouseJobs.ini` so any spouse can use the `[Witch]` banter pool and any of the five Witch voice packs with 50 Hz lip-sync.
+- Added automatic detection of `Nax-SpouseBeauty` custom outfits for `[Beauty]` Wardrobe labels.
 
 ### Fixed
 - Fixed married Witches still cowering and screaming during combat by ignoring all 64 fear, battle, damage, and deadbody AI events on civilian spouse Follow and Panic `AIState`s (while keeping strictly `[0..30]` on shared road-mob states such as `0x1B5A420D`), blocking unblocked panic event `0x53127AFB`, and adding the four newly observed panic state hashes (`0xBA7DA7C7`, `0xB587081C`, `0xFD1310D9`, `0x0C38CD70`) to immediate calm-follow recovery.
