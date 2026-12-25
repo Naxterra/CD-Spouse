@@ -241,10 +241,15 @@ std::string compact_tile_label(const std::string& full_label, WardrobeSlot slot)
     (void)slot;
     std::string out = full_label;
     for (const char* noun : kNouns) {
+        const size_t nlen = std::strlen(noun);
         const size_t pos = out.find(noun);
         if (pos != std::string::npos) {
-            out.erase(pos, std::strlen(noun));
-            break;
+            const size_t after = pos + nlen;
+            const bool boundary = (after == out.size()) || (out[after] == ' ') || (out[after] == '(') || (out[after] == '[');
+            if (boundary) {
+                out.erase(pos, nlen);
+                break;
+            }
         }
     }
     return out.empty() ? full_label : out;
@@ -864,6 +869,8 @@ std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector
     };
     const std::string needle = search_query_.empty() ? std::string() : to_low(search_query_);
 
+    std::vector<int> beauty_first;
+    beauty_first.reserve(12);
     std::string resolved_key;
     bool exact = false;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -873,13 +880,19 @@ std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector
             to_low(items[i].icon_key).find(needle) == std::string::npos) {
             continue;
         }
+        const bool is_beauty = (items[i].label.find("[Beauty]") != std::string::npos);
         exact = false;
         resolve_item_icon(items[i], selected_slot_, resolved_key, exact);
-        if (exact) {
+        if (is_beauty) {
+            beauty_first.push_back(static_cast<int>(i));
+        } else if (exact) {
             with_preview.push_back(static_cast<int>(i));
         } else {
             without_preview.push_back(static_cast<int>(i));
         }
+    }
+    if (!beauty_first.empty()) {
+        with_preview.insert(with_preview.begin(), beauty_first.begin(), beauty_first.end());
     }
     if (previews_only_) {
         if (!with_preview.empty() || !needle.empty()) {
@@ -2559,7 +2572,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.3.5", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.3.6", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

@@ -624,7 +624,11 @@ bool WardrobeIconArchive::resolve_icon_for_part(
     if (entries_.empty()) {
         return false;
     }
-    const std::string low = to_lower_ascii(part_name);
+    std::string low = to_lower_ascii(part_name);
+    // Custom Nax-SpouseBeauty slot 0205_u has no vanilla icon; reuse 0204_u's crimson dress icon when installed.
+    if (low == "cd_phw_00_ub_00_0205_u" && is_spouse_beauty_outfits_detected()) {
+        low = "cd_phw_00_ub_00_0204_u";
+    }
     const bool has_cd = (low.size() > 3u && low.compare(0, 3, "cd_") == 0);
     const std::string no_cd = has_cd ? low.substr(3u) : low;
     const std::string with_cd = has_cd ? low : ("cd_" + low);

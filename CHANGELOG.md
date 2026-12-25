@@ -2,7 +2,20 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.6] - 2026-12-25
+
+### Added
+- Pinned all `Nax-SpouseBeauty` `[Beauty]` custom outfits and stiletto boots directly to the top of the **Top** and **Boots** Wardrobe tabs under **Previews Only** (with automatic dress icon fallback for `Crimson Shadow Sorceress [Beauty]` / `0205_u`), eliminating manual searching or toggling `Previews Only` off.
+- Included the full expanded 10-line `[Witch]` and `[Default]` banter pools in `sj_banter.cpp` and `NaxSpouseBanter.ini` (270 `[Witch]` lines and 240 `[Default]` lines matching `VoicePack v2.3.5`).
+
+### Fixed
+- Fixed Wardrobe tile label compaction stripping `" Armor"` inside `"Armored"` on `Obsidian Armored Witch [Beauty]` and `Crimson Armored Witch [Beauty]` by enforcing word boundaries.
+
 ## [2.3.5] - 2026-12-25
+
+### Added
+- Expanded every `[Witch]` mood-variant category (`Summon.Grumpy`, `Summon.Affectionate`, `IdleFollow.Grumpy`, `IdleFollow.Affectionate`, `CombatVictory.FiredUp`, `CombatVictory.Worried`, `AffectionKiss.Affectionate`, and `AffectionKiss.Playful`) and every `[Default]` situation and mood category in `sj_banter.cpp` and `NaxSpouseBanter.ini` to 10 unique lines each (270 `[Witch]` lines and 240 `[Default]` lines total).
+- Rebuilt the optional voice pack as `Nax-SpouseJobs-VoicePack-v2.3.5.zip` with 1,590 studio-normalized 24 kHz mono 16-bit PCM `.wav` files (270 each for `Character_Elowen`, `Character_Areciel`, `Character_Bari`, `Character_Lyseleah`, and `Witch` fallback, plus 240 for `Default`), featuring five distinct expressive original synthetic voices with clean leading-hiss trimming, smooth fade-ins, and automatic real-time 50 Hz lip-sync.
 
 ### Fixed
 - Replaced the oversized opaque black smoke/shard ambient aura (`1002397`) on Wisdom (`FrostWard`) and Modesty (`VoidWard`) Witches with the subtle ethereal body aura (`1000905`) and toned down ambient aura scaling (`0.32` idle / `0.55` combat) so the spouse is never obscured by a giant dark cloud.
