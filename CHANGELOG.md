@@ -2,6 +2,11 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.5] - 2026-12-25
+
+### Fixed
+- Replaced the oversized opaque black smoke/shard ambient aura (`1002397`) on Wisdom (`FrostWard`) and Modesty (`VoidWard`) Witches with the subtle ethereal body aura (`1000905`) and toned down ambient aura scaling (`0.32` idle / `0.55` combat) so the spouse is never obscured by a giant dark cloud.
+
 ## [2.3.4] - 2026-12-25
 
 ### Fixed

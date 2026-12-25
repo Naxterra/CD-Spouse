@@ -18200,12 +18200,12 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
 
         auto select_school_fallback_aura_key = [](LoadoutWardKind ward) noexcept -> uint32_t {
             // Verified continuous looping (_switch) character aura EffectInfo keys from effectinfo.staticinfoheader.
-            // True _switch effects stay attached to spouse_client's body while walking/fighting with zero ground trails.
+            // Avoid 1002397 (fx_aura_cast_d_absor_black1_nomesh_switch), which emits an opaque 4m pitch-black cloud.
             switch (ward) {
                 case LoadoutWardKind::FlameWard: return 1000170u; // cdfx_cs_burn_abyss_002a_lkh_switch_01 (crimson abyssal smoke aura)
-                case LoadoutWardKind::FrostWard: return 1002397u; // fx_aura_cast_d_absor_black1_nomesh_switch (dark/violet wispy smoke aura)
-                case LoadoutWardKind::StormAura: return 1000905u; // pafx_soulknight_aura_switch_02 (ethereal looping body aura)
-                case LoadoutWardKind::VoidWard:  return 1002397u; // fx_aura_cast_d_absor_black1_nomesh_switch (dark/violet wispy smoke aura)
+                case LoadoutWardKind::FrostWard: return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
+                case LoadoutWardKind::StormAura: return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
+                case LoadoutWardKind::VoidWard:  return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
                 case LoadoutWardKind::None: break;
             }
             return 0u;
@@ -18248,7 +18248,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                 clear_layered_aura();
                 const float hem_off[3] = {0.0f, 0.75f, -0.02f};
                 const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                const float aura_scale = in_combat_aura ? 0.75f : 0.45f;
+                const float aura_scale = in_combat_aura ? 0.55f : 0.32f;
                 const uint32_t t_hem = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
                 if (seh_spawn_client_world_effect(
                         syms_, spouse_client, single_key, t_hem, hem_off, local_rot, aura_scale, false, nullptr, nullptr)) {
