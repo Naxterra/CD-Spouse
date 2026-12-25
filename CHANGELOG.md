@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.7] - 2026-12-25
+
+### Fixed
+- Fixed Witch spouses accidentally hitting allied NPCs (causing allies to turn hostile toward Kliff) by replacing the blind proximity and HP enemy-detection fallback with Crimson Desert's native actor-relation check (`ServerAggroActorComponent::vt[+0x160]`, `0x02` Ally and `0x0B` Enemy) plus party, ally-buff, faction, and marriageable-NPC exclusions across every server targeting path.
+- Fixed a persistent blue ice dome (`Active_IceShield`) remaining stuck on Wisdom Witches after combat by gating server cast VFX pulses behind `!can_spawn_client_vfx()` across all Loadout Ward branches and removing `Active_IceShield` from fallback bindings.
+
 ## [2.3.6] - 2026-12-25
 
 ### Added

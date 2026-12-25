@@ -4744,6 +4744,11 @@ void seh_append_nearby_hostiles_targeting_pair(const ResolvedSpouseSymbols& syms
 void seh_append_recent_hostile_attackers_verified(const ResolvedSpouseSymbols& syms,
     const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
     uint64_t now_ms, uint32_t* out_keys, uint32_t max_keys, uint32_t& io_cnt) noexcept;
+bool seh_actor_is_protected_ally(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, const uint8_t* cand_actor) noexcept;
+void seh_filter_out_protected_allies(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key,
+    uint32_t* io_keys, uint32_t& io_cnt) noexcept;
 
 bool seh_read_actor_party_leader_key_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
     uint32_t& out_leader_key) noexcept {
@@ -9762,6 +9767,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                             uint32_t enemy_keys[16] = {};
                             uint32_t enemy_cnt = 0;
                             seh_snapshot_actor_aggro_keys(syms, sp, self_key, active_ally_key, enemy_keys, 16u, enemy_cnt);
+                            seh_filter_out_protected_allies(syms, sp, self_key, enemy_keys, enemy_cnt);
                             void** sam_slot = *syms.g_server_actor_mgr;
                             bool ally_alive = false;
                             if (sam_slot && *sam_slot) {
@@ -9843,6 +9849,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                         uint32_t enemy_keys[16] = {};
                         uint32_t enemy_cnt = 0;
                         seh_snapshot_actor_aggro_keys(syms, sp, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
+                        seh_filter_out_protected_allies(syms, sp, self_key, enemy_keys, enemy_cnt);
                         void** sam_slot = *syms.g_server_actor_mgr;
                         if (sam_slot && *sam_slot) {
                             reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
@@ -9868,6 +9875,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                 uint32_t spouse_own_keys[16] = {};
                                 uint32_t spouse_own_cnt = 0;
                                 seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, spouse_own_keys, 16u, spouse_own_cnt);
+                                seh_filter_out_protected_allies(syms, sp, self_key, spouse_own_keys, spouse_own_cnt);
                                 for (uint32_t k = 0; k < spouse_own_cnt && enemy_cnt < 16u; ++k) {
                                     bool dup = false;
                                     for (uint32_t j = 0; j < enemy_cnt; ++j) {
@@ -10371,6 +10379,166 @@ bool seh_read_actor_hp_ratio(const ResolvedSpouseSymbols& syms, const void* acto
 bool seh_resolve_actor_part_mgr(const void* client_actor, void*& out_part_mgr) noexcept;
 bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor, EngineWorldPosition& out_pos) noexcept;
 
+bool seh_read_actor_faction_and_party_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor,
+    uint16_t& out_live_faction, uint16_t& out_static_faction, uint32_t& out_party_leader) noexcept {
+    out_live_faction = kInvalidIndex16;
+    out_static_faction = kInvalidIndex16;
+    out_party_leader = 0u;
+    if (!actor || reinterpret_cast<uintptr_t>(actor) < 0x10000u) {
+        return false;
+    }
+    void* lock_holder = nullptr;
+    bool ok = false;
+    __try {
+        const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
+        if (info && reinterpret_cast<uintptr_t>(info) >= 0x10000u) {
+            out_static_faction = *reinterpret_cast<const uint16_t*>(info + 0x80u);
+            ok = true;
+        }
+        if (syms.fn_actor_read_lock != 0) {
+            void* actor_lock = *reinterpret_cast<void* const*>(actor + 0x08);
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
+            const auto* status_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
+            if (actor_lock && status_comp && reinterpret_cast<uintptr_t>(status_comp) >= 0x10000u) {
+                const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+                if (lock_vt &&
+                    is_in_range(lock_vt[3], syms.code_base, syms.code_size) &&
+                    is_in_range(lock_vt[4], syms.code_base, syms.code_size)) {
+                    reinterpret_cast<FnActorReadLock>(syms.fn_actor_read_lock)(&lock_holder, actor_lock);
+                    if (lock_holder) {
+                        out_party_leader = *reinterpret_cast<const uint32_t*>(status_comp + 0x364u);
+                        out_live_faction = *reinterpret_cast<const uint16_t*>(status_comp + 0x36Cu);
+                        ok = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (lock_holder) {
+        seh_release_actor_read_lock(lock_holder);
+    }
+    return ok;
+}
+
+// Engine ServerAggroActorComponent::vt[+0x160](aggro_comp, target_actor, relation_mask, 0)
+// verified from CheckActorRelation (0x023A4AA1..0x023A4B7C) and DetectRelationType enum (0x001BAED1..0x001BAF05):
+//   0x02u = Ally, 0x0Bu = Enemy, 0x0Du = EnemyAndNeutral.
+// Safe to call on 0x080E with no actor locks held (acquires and releases its own read locks internally).
+bool seh_check_player_actor_relation(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, const uint8_t* cand_actor, uint32_t relation_mask) noexcept {
+    if (!sp_ptr || !cand_actor || sp_ptr == cand_actor ||
+        reinterpret_cast<uintptr_t>(sp_ptr) < 0x10000u ||
+        reinterpret_cast<uintptr_t>(cand_actor) < 0x10000u ||
+        syms.code_base == 0 || syms.code_size == 0) {
+        return false;
+    }
+    __try {
+        const auto* pcomps = *reinterpret_cast<const uint8_t* const*>(sp_ptr + 0x68);
+        const void* paggro = pcomps ? *reinterpret_cast<const void* const*>(pcomps + 0x90) : nullptr;
+        if (!paggro || reinterpret_cast<uintptr_t>(paggro) < 0x10000u) {
+            return false;
+        }
+        const auto* aggro_vt = *reinterpret_cast<const uintptr_t* const*>(paggro);
+        if (!aggro_vt || reinterpret_cast<uintptr_t>(aggro_vt) < 0x10000u) {
+            return false;
+        }
+        const uintptr_t fn_rel = aggro_vt[0x160u / sizeof(uintptr_t)];
+        if (!is_in_range(fn_rel, syms.code_base, syms.code_size)) {
+            return false;
+        }
+        using FnAggroCheckRelation = uint8_t(__fastcall*)(const void*, const void*, uint32_t, uint8_t);
+        return reinterpret_cast<FnAggroCheckRelation>(fn_rel)(paggro, cand_actor, relation_mask, 0u) != 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_actor_is_protected_ally(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key, const uint8_t* cand_actor) noexcept {
+    if (!cand_actor || reinterpret_cast<uintptr_t>(cand_actor) < 0x10000u) {
+        return false;
+    }
+    AllyTargetCheck check{};
+    __try {
+        const auto* cinfo = *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x88);
+        if (cinfo && reinterpret_cast<uintptr_t>(cinfo) >= 0x10000u && cinfo[0x20u] != 0u) {
+            check.is_marriageable_npc = true;
+        }
+        const auto* ccomps = *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x68);
+        const void* cbuff = ccomps ? *reinterpret_cast<const void* const*>(ccomps + 0xF0u) : nullptr;
+        if (cbuff &&
+            (seh_buff_comp_has_buff_type(syms, cbuff, 0x27u) ||
+             seh_buff_comp_has_buff_type(syms, cbuff, 0x2Au))) {
+            check.has_player_ally_buff = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (is_protected_ally_actor(check)) {
+        return true;
+    }
+    if (sp_ptr && seh_check_player_actor_relation(syms, sp_ptr, cand_actor, 0x2u)) {
+        check.is_engine_ally = true;
+        return true;
+    }
+    uint16_t cand_live_fac = kInvalidIndex16;
+    uint16_t cand_static_fac = kInvalidIndex16;
+    uint32_t cand_party_leader = 0u;
+    seh_read_actor_faction_and_party_locked(syms, cand_actor, cand_live_fac, cand_static_fac, cand_party_leader);
+    if (self_actor_key != 0u && cand_party_leader == self_actor_key) {
+        check.is_player_party_member = true;
+    }
+    if (sp_ptr && !check.is_player_party_member) {
+        uint16_t player_live_fac = kInvalidIndex16;
+        uint16_t player_static_fac = kInvalidIndex16;
+        uint32_t unused_leader = 0u;
+        seh_read_actor_faction_and_party_locked(syms, sp_ptr, player_live_fac, player_static_fac, unused_leader);
+        check.shares_player_faction = is_ally_faction_match(
+            player_live_fac, player_static_fac, cand_live_fac, cand_static_fac);
+    }
+    return is_protected_ally_actor(check);
+}
+
+void seh_filter_out_protected_allies(const ResolvedSpouseSymbols& syms,
+    const uint8_t* sp_ptr, uint32_t self_actor_key,
+    uint32_t* io_keys, uint32_t& io_cnt) noexcept {
+    if (!io_keys || io_cnt == 0u || !syms.g_server_actor_mgr || !syms.fn_find_actor_by_key) {
+        return;
+    }
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < io_cnt; ++i) {
+        const uint32_t ck = io_keys[i];
+        if (ck == 0u || ck == self_actor_key) {
+            continue;
+        }
+        alignas(16) uint8_t cand_ref[0x28] = {};
+        bool cand_acq = false;
+        bool drop_ally = false;
+        __try {
+            void** sam_slot = *syms.g_server_actor_mgr;
+            if (sam_slot && *sam_slot) {
+                reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, cand_ref, ck);
+                cand_acq = true;
+                if (cand_ref[0x10] != 0) {
+                    const auto* cand_actor = *reinterpret_cast<const uint8_t* const*>(cand_ref + 0x08);
+                    if (cand_actor && seh_actor_is_protected_ally(syms, sp_ptr, self_actor_key, cand_actor)) {
+                        drop_ally = true;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            drop_ally = false;
+        }
+        if (cand_acq) {
+            seh_release_actor_ref(syms, cand_ref);
+        }
+        if (!drop_ally) {
+            io_keys[kept++] = ck;
+        }
+    }
+    io_cnt = kept;
+}
+
 void seh_append_nearby_hostiles_targeting_pair(const ResolvedSpouseSymbols& syms,
     const uint8_t* sp_ptr, uint32_t self_actor_key, uint32_t spouse_actor_key,
     const uint32_t* candidate_keys, uint8_t candidate_count,
@@ -10430,39 +10598,57 @@ void seh_append_nearby_hostiles_targeting_pair(const ResolvedSpouseSymbols& syms
                     const auto* cstatus = ccomps ? *reinterpret_cast<const uint8_t* const*>(ccomps + 0x20) : nullptr;
                     if (cinfo && d_sample_type == 0xFFu) d_sample_type = cinfo[1];
                     if (cstatus && d_sample_dead293 == 0xFFu) d_sample_dead293 = cstatus[0x293];
-                    if (cand_actor && cand_actor != sp_ptr && cinfo &&
+                    if (cand_actor && cand_actor != sp_ptr && cinfo && cstatus &&
                         is_valid_hostile_combat_actor_type(cinfo[1]) &&
-                        cstatus && cstatus[0x293] == 0) {
+                        cstatus[0x293] == 0) {
                         if (d_alive_valid < 255u) ++d_alive_valid;
+                        const bool is_ally = seh_actor_is_protected_ally(syms, sp_ptr, self_actor_key, cand_actor);
                         bool has_ag = false;
                         bool has_dt = false;
                         uint8_t dt_r = 0xFFu;
-                        hostile_hit = seh_actor_aggro_contains_any(
-                            syms, cand_actor, self_actor_key, spouse_actor_key,
-                            &has_ag, &has_dt, &dt_r);
-                        if (!hostile_hit && cinfo[0x20] == 0 && has_self_pos) {
-                            EngineWorldPosition cpos{};
-                            if (seh_read_actor_world_pos_locked(syms, cand_actor, cpos)) {
-                                const int32_t dsx = static_cast<int32_t>(cpos.sector_x) - static_cast<int32_t>(self_pos.sector_x);
-                                const int32_t dsz = static_cast<int32_t>(cpos.sector_z) - static_cast<int32_t>(self_pos.sector_z);
-                                if (dsx >= -1 && dsx <= 1 && dsz >= -1 && dsz <= 1) {
-                                    const float dx = (cpos.x - self_pos.x) + static_cast<float>(dsx) * kSectorSizeMeters;
-                                    const float dy = cpos.y - self_pos.y;
-                                    const float dz = (cpos.z - self_pos.z) + static_cast<float>(dsz) * kSectorSizeMeters;
-                                    const float dsq = dx * dx + dy * dy + dz * dz;
-                                    if (dsq >= 0.0f && dsq <= 28.0f * 28.0f) {
-                                        float chp = 1.0f;
-                                        if (seh_read_actor_hp_ratio(syms, cand_actor, chp) && chp >= 0.0f && chp < 0.995f) {
-                                            hostile_hit = true;
-                                            has_ag = true;
-                                        } else if (cinfo[1] == 3u && dsq <= 18.0f * 18.0f &&
-                                            ((player_hp_ratio >= 0.0f && player_hp_ratio < 0.98f) || io_cnt > 0u)) {
-                                            hostile_hit = true;
-                                            has_ag = true;
+                        bool direct_aggro = false;
+                        bool is_engine_enemy = false;
+                        float dist_m = 999.0f;
+                        bool target_damaged = false;
+                        if (!is_ally) {
+                            direct_aggro = seh_actor_aggro_contains_any(
+                                syms, cand_actor, self_actor_key, spouse_actor_key,
+                                &has_ag, &has_dt, &dt_r);
+                            is_engine_enemy = seh_check_player_actor_relation(syms, sp_ptr, cand_actor, 0xBu);
+                            if (!direct_aggro && is_engine_enemy && has_self_pos) {
+                                EngineWorldPosition cpos{};
+                                if (seh_read_actor_world_pos_locked(syms, cand_actor, cpos)) {
+                                    const int32_t dsx = static_cast<int32_t>(cpos.sector_x) - static_cast<int32_t>(self_pos.sector_x);
+                                    const int32_t dsz = static_cast<int32_t>(cpos.sector_z) - static_cast<int32_t>(self_pos.sector_z);
+                                    if (dsx >= -1 && dsx <= 1 && dsz >= -1 && dsz <= 1) {
+                                        const float dx = (cpos.x - self_pos.x) + static_cast<float>(dsx) * kSectorSizeMeters;
+                                        const float dy = cpos.y - self_pos.y;
+                                        const float dz = (cpos.z - self_pos.z) + static_cast<float>(dsz) * kSectorSizeMeters;
+                                        const float dsq = dx * dx + dy * dy + dz * dz;
+                                        if (dsq >= 0.0f && dsq <= 28.0f * 28.0f) {
+                                            dist_m = std::sqrt(dsq);
+                                            float chp = 1.0f;
+                                            if (seh_read_actor_hp_ratio(syms, cand_actor, chp) && chp >= 0.0f && chp < 0.995f) {
+                                                target_damaged = true;
+                                            }
                                         }
                                     }
                                 }
                             }
+                        }
+                        HostileTargetCheck hcheck{};
+                        hcheck.actor_type = cinfo[1];
+                        hcheck.is_dead = (cstatus[0x293] != 0);
+                        hcheck.is_protected_ally = is_ally;
+                        hcheck.has_direct_aggro_on_pair = direct_aggro;
+                        hcheck.is_engine_enemy = is_engine_enemy;
+                        hcheck.distance_meters = dist_m;
+                        hcheck.target_damaged = target_damaged;
+                        hcheck.combat_already_active =
+                            (io_cnt > 0u) || (player_hp_ratio >= 0.0f && player_hp_ratio < 0.98f);
+                        hostile_hit = should_accept_hostile_combat_target(hcheck);
+                        if (hostile_hit) {
+                            has_ag = true;
                         }
                         if (has_ag && d_any_aggro < 255u) {
                             ++d_any_aggro;
@@ -10536,11 +10722,15 @@ void seh_append_recent_hostile_attackers_verified(const ResolvedSpouseSymbols& s
                     const auto* cinfo = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x88) : nullptr;
                     const auto* ccomps = cand_actor ? *reinterpret_cast<const uint8_t* const*>(cand_actor + 0x68) : nullptr;
                     const auto* cstatus = ccomps ? *reinterpret_cast<const uint8_t* const*>(ccomps + 0x20) : nullptr;
-                    if (cand_actor && cand_actor != sp_ptr && cinfo &&
-                        is_valid_hostile_combat_actor_type(cinfo[1]) &&
-                        cstatus && cstatus[0x293] == 0 &&
-                        seh_actor_aggro_contains_any(syms, cand_actor, self_actor_key, spouse_actor_key)) {
-                        valid_alive_hostile = true;
+                    if (cand_actor && cand_actor != sp_ptr && cinfo && cstatus) {
+                        const bool is_ally = seh_actor_is_protected_ally(syms, sp_ptr, self_actor_key, cand_actor);
+                        HostileTargetCheck hcheck{};
+                        hcheck.actor_type = cinfo[1];
+                        hcheck.is_dead = (cstatus[0x293] != 0);
+                        hcheck.is_protected_ally = is_ally;
+                        hcheck.has_direct_aggro_on_pair = !is_ally &&
+                            seh_actor_aggro_contains_any(syms, cand_actor, self_actor_key, spouse_actor_key);
+                        valid_alive_hostile = should_accept_hostile_combat_target(hcheck);
                     }
                 }
             }
@@ -10833,6 +11023,7 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
         }
         if (spell_kind == WitchSpellKind::SingleTarget || spell_kind == WitchSpellKind::AoE) {
             seh_snapshot_actor_aggro_keys(syms, sp, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+            seh_filter_out_protected_allies(syms, sp, self_actor_key, enemy_keys, enemy_cnt);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         fb.status = 4;
@@ -10955,6 +11146,7 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
                     if (spouse_actor_ptr && enemy_cnt < 16u) {
                         seh_snapshot_actor_aggro_keys(
                             syms, spouse_actor_ptr, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+                        seh_filter_out_protected_allies(syms, sp_ptr, self_actor_key, enemy_keys, enemy_cnt);
                     }
                 }
             }
@@ -11016,7 +11208,8 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
                     enemy_skill_comp = ecomps ? *reinterpret_cast<void* const*>(ecomps + 0xF0) : nullptr;
                     if (enemy_actor && enemy_actor != sp_ptr && einfo &&
                         is_valid_hostile_combat_actor_type(einfo[1]) &&
-                        estatus && estatus[0x293] == 0 && enemy_skill_comp) {
+                        estatus && estatus[0x293] == 0 && enemy_skill_comp &&
+                        !seh_actor_is_protected_ally(syms, sp_ptr, self_actor_key, enemy_actor)) {
                         valid_target = true;
                     }
                 }
@@ -11057,16 +11250,16 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
     }
 
     uint32_t vfx_applied_flag = 0u;
-    if (hits_ok > 0u && spouse_actor_ptr != nullptr && spouse_spawned_key != 0u) {
+    if (hits_ok > 0u && spouse_actor_ptr != nullptr && spouse_spawned_key != 0u && !syms.can_spawn_client_vfx()) {
         if (cmd.witch_ward_kind >= 1u && cmd.witch_ward_kind <= 4u) {
             // Map LoadoutWardKind (1=Frost->Wisdom(2), 2=Storm->Goodness(3), 3=Flame->Power(1), 4=Void->Modesty(4))
-            // to the verified native non-damaging server ward/aura skill on the spouse.
+            // to the verified native non-damaging server ward/aura skill on the spouse (fallback only when client VFX is unavailable).
             static constexpr uint8_t kWardToSchool[5] = {0u, 2u, 3u, 1u, 4u};
             if (seh_pulse_witch_cast_vfx_on_spouse(
                     syms, spouse_actor_ptr, spouse_spawned_key, kWardToSchool[cmd.witch_ward_kind], default_tag)) {
                 vfx_applied_flag = 1u;
             }
-        } else if (!syms.can_spawn_client_vfx()) {
+        } else {
             if (seh_pulse_witch_cast_vfx_on_spouse(syms, spouse_actor_ptr, spouse_spawned_key, cmd.witch_school, default_tag)) {
                 vfx_applied_flag = 1u;
             }
@@ -12025,6 +12218,7 @@ void seh_execute_server_witch_combat_ally_cmd(const ResolvedSpouseSymbols& syms,
                                         uint32_t enemy_keys[16] = {};
                                         uint32_t enemy_cnt = 0u;
                                         seh_snapshot_actor_aggro_keys(syms, sp, self_key, spawned_ally_key, enemy_keys, 16u, enemy_cnt);
+                                        seh_filter_out_protected_allies(syms, sp, self_key, enemy_keys, enemy_cnt);
                                         seh_append_nearby_hostiles_targeting_pair(
                                             syms, sp, self_key, spawned_ally_key,
                                             cmd.nearby_actor_keys, cmd.nearby_actor_count,
@@ -16751,17 +16945,16 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
             g_witch_cast_vfx_secondary_idx[s].store(kInvalidIndex16, std::memory_order_relaxed);
             g_witch_cast_vfx_secondary_key[s].store(0u, std::memory_order_relaxed);
         }
-        uint16_t idx_ice_shield = kInvalidIndex16, idx_burn_vfx = kInvalidIndex16;
+        uint16_t idx_burn_vfx = kInvalidIndex16;
         uint16_t idx_elec_aura = kInvalidIndex16, idx_void_vfx = kInvalidIndex16;
-        uint32_t key_ice_shield = 0u, key_burn_vfx = 0u, key_elec_aura = 0u, key_void_vfx = 0u;
+        uint32_t key_burn_vfx = 0u, key_elec_aura = 0u, key_void_vfx = 0u;
         for (uint32_t si = 0; si < sk_limit; ++si) {
             uint32_t skey = 0;
             const uint8_t* nm_obj = nullptr;
             uint8_t* sp = nullptr;
             if (!seh_read_info_entry(sk_view, si, skey, nm_obj, sp) || !sp || !nm_obj) continue;
             const std::string sname = read_pa_str(nm_obj);
-            if (sname == "Active_IceShield") { idx_ice_shield = static_cast<uint16_t>(si); key_ice_shield = skey; }
-            else if (sname == "Passive_Effect_Burn") { idx_burn_vfx = static_cast<uint16_t>(si); key_burn_vfx = skey; }
+            if (sname == "Passive_Effect_Burn") { idx_burn_vfx = static_cast<uint16_t>(si); key_burn_vfx = skey; }
             else if (sname == "Passive_Aura_ElectricityArea") { idx_elec_aura = static_cast<uint16_t>(si); key_elec_aura = skey; }
             else if (sname == "Passive_Effect_VoidKnight_Effect") { idx_void_vfx = static_cast<uint16_t>(si); key_void_vfx = skey; }
             else if (sname == "Passive_Immune_Damage") {
@@ -16775,14 +16968,12 @@ void SpouseJobsBridge::resolve_witch_magic_skills(const SpouseJobsConfig& cfg) {
             g_witch_cast_vfx_secondary_idx[s].store(kInvalidIndex16, std::memory_order_release);
             g_witch_cast_vfx_secondary_key[s].store(0u, std::memory_order_release);
         };
-        // v11: Single crisp non-ghostly elemental barrier/aura per school (no EffectGhost_* body transparency).
-        bind_vfx(1, idx_burn_vfx != kInvalidIndex16 ? idx_burn_vfx : idx_ice_shield,
-                    idx_burn_vfx != kInvalidIndex16 ? key_burn_vfx : key_ice_shield);
-        bind_vfx(2, idx_ice_shield, key_ice_shield);
-        bind_vfx(3, idx_elec_aura != kInvalidIndex16 ? idx_elec_aura : idx_ice_shield,
-                    idx_elec_aura != kInvalidIndex16 ? key_elec_aura : key_ice_shield);
-        bind_vfx(4, idx_void_vfx != kInvalidIndex16 ? idx_void_vfx : idx_ice_shield,
-                    idx_void_vfx != kInvalidIndex16 ? key_void_vfx : key_ice_shield);
+        // v11: Single crisp non-ghostly passive elemental aura per school (never bind Active_IceShield,
+        // whose 0x4F/0x59/0x11 dome buffs cannot be stripped by fn_remove_passive_skill_buff).
+        bind_vfx(1, idx_burn_vfx, key_burn_vfx);
+        bind_vfx(2, idx_elec_aura, key_elec_aura);
+        bind_vfx(3, idx_elec_aura, key_elec_aura);
+        bind_vfx(4, idx_void_vfx, key_void_vfx);
         static bool s_logged_vfx_bind = false;
         if (!s_logged_vfx_bind) {
             s_logged_vfx_bind = true;

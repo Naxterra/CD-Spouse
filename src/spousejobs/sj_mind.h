@@ -314,4 +314,75 @@ inline bool is_valid_hostile_combat_actor_type(uint8_t actor_type) noexcept {
     return (actor_type > 1u) && (actor_type != 7u);
 }
 
+inline bool is_valid_faction_id(uint16_t faction_id) noexcept {
+    return (faction_id != 0u) && (faction_id != kInvalidIndex16);
+}
+
+inline uint16_t resolve_effective_faction_id(uint16_t live_faction, uint16_t static_faction) noexcept {
+    if (is_valid_faction_id(live_faction)) {
+        return live_faction;
+    }
+    if (is_valid_faction_id(static_faction)) {
+        return static_faction;
+    }
+    return kInvalidIndex16;
+}
+
+inline bool is_ally_faction_match(
+    uint16_t player_live_faction,
+    uint16_t player_static_faction,
+    uint16_t cand_live_faction,
+    uint16_t cand_static_faction) noexcept {
+    const uint16_t player_fac = resolve_effective_faction_id(player_live_faction, player_static_faction);
+    const uint16_t cand_fac = resolve_effective_faction_id(cand_live_faction, cand_static_faction);
+    return is_valid_faction_id(player_fac) && is_valid_faction_id(cand_fac) && (cand_fac == player_fac);
+}
+
+struct AllyTargetCheck {
+    bool is_player_party_member = false;
+    bool has_player_ally_buff = false;
+    bool shares_player_faction = false;
+    bool is_marriageable_npc = false;
+    bool is_engine_ally = false;
+};
+
+inline bool is_protected_ally_actor(const AllyTargetCheck& in) noexcept {
+    return in.is_player_party_member ||
+           in.has_player_ally_buff ||
+           in.shares_player_faction ||
+           in.is_marriageable_npc ||
+           in.is_engine_ally;
+}
+
+struct HostileTargetCheck {
+    uint8_t actor_type = 0;
+    bool is_dead = false;
+    bool is_protected_ally = false;
+    bool has_direct_aggro_on_pair = false;
+    bool is_engine_enemy = false;
+    float distance_meters = 999.0f;
+    bool target_damaged = false;
+    bool combat_already_active = false;
+};
+
+inline bool should_accept_hostile_combat_target(const HostileTargetCheck& in) noexcept {
+    if (in.is_dead || !is_valid_hostile_combat_actor_type(in.actor_type) || in.is_protected_ally) {
+        return false;
+    }
+    if (in.has_direct_aggro_on_pair) {
+        return true;
+    }
+    if (!in.is_engine_enemy) {
+        return false;
+    }
+    if (in.distance_meters >= 0.0f && in.distance_meters <= 22.0f) {
+        return true;
+    }
+    if (in.distance_meters >= 0.0f && in.distance_meters <= 28.0f &&
+        (in.target_damaged || in.combat_already_active)) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace nax::sj

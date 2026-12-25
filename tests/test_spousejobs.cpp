@@ -3198,6 +3198,103 @@ TEST_CASE(witch_voice_profile_overrides_banter_pool_and_voice_folder_priority) {
     RemoveDirectoryW(base.c_str());
 }
 
+TEST_CASE(ally_faction_match_prefers_live_override_and_rejects_invalid_ids) {
+    // Both live factions unset -> falls back to static Graymane faction (1).
+    REQUIRE(nax::sj::is_ally_faction_match(0u, 1u, 0u, 1u));
+    REQUIRE(nax::sj::is_ally_faction_match(0xFFFFu, 1u, 0xFFFFu, 1u));
+    // Candidate live faction matches player static faction.
+    REQUIRE(nax::sj::is_ally_faction_match(0u, 1u, 1u, 0xFFFFu));
+    // Candidate live faction overrides static faction to hostile (e.g. duel/betrayal).
+    REQUIRE(!nax::sj::is_ally_faction_match(0u, 1u, 5u, 1u));
+    // Different static factions with no live override.
+    REQUIRE(!nax::sj::is_ally_faction_match(0u, 1u, 0u, 4u));
+    // Invalid/unset faction IDs (0 or 0xFFFF) never match each other.
+    REQUIRE(!nax::sj::is_ally_faction_match(0u, 0u, 0u, 0u));
+    REQUIRE(!nax::sj::is_ally_faction_match(0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu));
+    REQUIRE(!nax::sj::is_ally_faction_match(0u, 1u, 0u, 0xFFFFu));
+}
+
+TEST_CASE(protected_ally_actor_blocks_party_buff_faction_and_marriageable_npcs) {
+    nax::sj::AllyTargetCheck enemy{};
+    REQUIRE(!nax::sj::is_protected_ally_actor(enemy));
+
+    nax::sj::AllyTargetCheck party_ally{};
+    party_ally.is_player_party_member = true;
+    REQUIRE(nax::sj::is_protected_ally_actor(party_ally));
+
+    nax::sj::AllyTargetCheck buff_ally{};
+    buff_ally.has_player_ally_buff = true;
+    REQUIRE(nax::sj::is_protected_ally_actor(buff_ally));
+
+    nax::sj::AllyTargetCheck faction_ally{};
+    faction_ally.shares_player_faction = true;
+    REQUIRE(nax::sj::is_protected_ally_actor(faction_ally));
+
+    nax::sj::AllyTargetCheck marriageable{};
+    marriageable.is_marriageable_npc = true;
+    REQUIRE(nax::sj::is_protected_ally_actor(marriageable));
+
+    nax::sj::AllyTargetCheck engine_ally{};
+    engine_ally.is_engine_ally = true;
+    REQUIRE(nax::sj::is_protected_ally_actor(engine_ally));
+}
+
+TEST_CASE(hostile_combat_target_requires_direct_aggro_and_excludes_allies_and_dead) {
+    // Alive monster/bandit actively aggroed on Kliff or spouse is accepted.
+    nax::sj::HostileTargetCheck hostile{};
+    hostile.actor_type = 3u;
+    hostile.is_dead = false;
+    hostile.is_protected_ally = false;
+    hostile.has_direct_aggro_on_pair = true;
+    REQUIRE(nax::sj::should_accept_hostile_combat_target(hostile));
+
+    // Engine-confirmed Enemy within 22m is accepted even before aggro_comp populates.
+    nax::sj::HostileTargetCheck nearby_enemy{};
+    nearby_enemy.actor_type = 3u;
+    nearby_enemy.is_engine_enemy = true;
+    nearby_enemy.distance_meters = 18.0f;
+    REQUIRE(nax::sj::should_accept_hostile_combat_target(nearby_enemy));
+
+    // Engine-confirmed Enemy at 25m is accepted when damaged or combat is already active, rejected when idle.
+    nax::sj::HostileTargetCheck mid_enemy = nearby_enemy;
+    mid_enemy.distance_meters = 25.0f;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(mid_enemy));
+    mid_enemy.target_damaged = true;
+    REQUIRE(nax::sj::should_accept_hostile_combat_target(mid_enemy));
+    mid_enemy.target_damaged = false;
+    mid_enemy.combat_already_active = true;
+    REQUIRE(nax::sj::should_accept_hostile_combat_target(mid_enemy));
+
+    // Nearby neutral/allied fighter without direct aggro and not engine-Enemy is rejected even when injured.
+    nax::sj::HostileTargetCheck nearby_ally_fighter{};
+    nearby_ally_fighter.actor_type = 3u;
+    nearby_ally_fighter.is_engine_enemy = false;
+    nearby_ally_fighter.distance_meters = 8.0f;
+    nearby_ally_fighter.target_damaged = true;
+    nearby_ally_fighter.combat_already_active = true;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(nearby_ally_fighter));
+
+    // Protected ally is rejected even if it briefly has aggro or engine-enemy flag.
+    nax::sj::HostileTargetCheck grazed_ally = hostile;
+    grazed_ally.is_protected_ally = true;
+    grazed_ally.is_engine_enemy = true;
+    grazed_ally.distance_meters = 5.0f;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(grazed_ally));
+
+    // Dead actors, player type (1), and gimmick type (7) are rejected.
+    nax::sj::HostileTargetCheck dead_enemy = hostile;
+    dead_enemy.is_dead = true;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(dead_enemy));
+
+    nax::sj::HostileTargetCheck player_actor = hostile;
+    player_actor.actor_type = 1u;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(player_actor));
+
+    nax::sj::HostileTargetCheck gimmick_actor = hostile;
+    gimmick_actor.actor_type = 7u;
+    REQUIRE(!nax::sj::should_accept_hostile_combat_target(gimmick_actor));
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-default-ini") == 0) {
         std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
