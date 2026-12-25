@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.3] - 2026-12-25
+
+### Fixed
+- Upgraded all four Witch ambient auras to true continuous looping (`_switch`) character aura effects extracted from `effectinfo.staticinfoheader` (`1002397` wispy dark/violet smoke aura for Wisdom and Modesty, `1000170` crimson abyssal smoke aura for Power, `1000905` ethereal body aura for Goodness) that stay cleanly attached to her body with zero trailing ground splashes.
+- Excluded `Skill_JiJeongTa_Lightning` from Witch combat spell selection so Wisdom and Goodness Witches use clean direct lightning (`Damage_Lightning`) instead of a ground shock field that could stun Kliff in melee range.
+
 ## [2.3.2] - 2026-12-25
 
 ### Fixed

@@ -3118,6 +3118,10 @@ TEST_CASE(effective_witch_school_preserves_native_witch_and_grants_non_witch_ove
     // Real Witch spouse always preserves her canonical elemental school.
     REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSchoolOverride::Power) == nax::sj::WitchSchool::Wisdom);
     REQUIRE(nax::sj::resolve_effective_witch_school(nax::sj::WitchSchool::Power, nax::sj::WitchSchoolOverride::Modesty) == nax::sj::WitchSchool::Power);
+    // Skill_JiJeongTa_Lightning emits a friendly-fire shock field that stuns Kliff in melee; must be excluded.
+    REQUIRE(!nax::sj::is_safe_witch_combat_skill_name("Skill_JiJeongTa_Lightning"));
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Wisdom, "Skill_JiJeongTa_Lightning") == 0);
+    REQUIRE(nax::sj::score_witch_offense_skill(nax::sj::WitchSchool::Wisdom, "Damage_Lightning") > 0);
 }
 
 TEST_CASE(witch_voice_profile_overrides_banter_pool_and_voice_folder_priority) {

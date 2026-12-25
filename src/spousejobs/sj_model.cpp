@@ -134,7 +134,8 @@ bool is_safe_witch_combat_skill_name(std::string_view skill_name) noexcept {
         contains_ci(s, "repeat_increase") || contains_ci(s, "removefire") || contains_ci(s, "warmachine") ||
         contains_ci(s, "gimmick") || contains_ci(s, "rotationbash") || contains_ci(s, "drowning") ||
         contains_ci(s, "climb") || contains_ci(s, "clearfire") || contains_ci(s, "clearice") ||
-        contains_ci(s, "burnend") || contains_ci(s, "unfreeze") || contains_ci(s, "nolimit")) {
+        contains_ci(s, "burnend") || contains_ci(s, "unfreeze") || contains_ci(s, "nolimit") ||
+        contains_ci(s, "jijeongta_lightning")) {
         return false;
     }
     return true;
@@ -162,7 +163,6 @@ int score_witch_offense_skill(WitchSchool school, std::string_view skill_name) n
             if (contains_ci(s, "fire") || contains_ci(s, "flame")) return 60;
             return 0;
         case WitchSchool::Wisdom:
-            if (contains_ci(s, "jijeongta_lightning")) return 108;
             if (contains_ci(s, "jijeongta_ice")) return 106;
             if (s == "Damage_Lightning") return 104;
             if (s == "Damage_Ice") return 102;
@@ -176,8 +176,8 @@ int score_witch_offense_skill(WitchSchool school, std::string_view skill_name) n
             if (contains_ci(s, "ice") || contains_ci(s, "frost") || contains_ci(s, "shock")) return 60;
             return 0;
         case WitchSchool::Goodness:
-            if (contains_ci(s, "jijeongta_lightning")) return 104;
             if (contains_ci(s, "wind") && !contains_ci(s, "window")) return 95;
+            if (s == "Damage_Lightning") return 92;
             if (contains_ci(s, "tristar_attack_lightning")) return 90;
             if (contains_ci(s, "repeat_lightningdamage")) return 88;
             if (contains_ci(s, "lightning")) return 85;
