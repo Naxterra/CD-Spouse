@@ -2,6 +2,15 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.4] - 2026-12-25
+
+### Fixed
+- Fixed Witch combat spell VFX (especially Modesty Abyss spells) lingering in the world long after combat by removing infinite looping `_wait1`, `_casting`, and `_switch_01` keys (`1001353`, `1001054`, `1000097`) from free-world-space spell VFX, tracking every conjure, projectile, impact, and flank-step effect on `spouse_client`, and passing the engine's verified `r8d = 0` remove argument so expired and post-combat effects clear immediately.
+- Fixed spouses failing to remount a Wyvern after an earlier Wyvern dismount by force-dismounting stale vehicle state, clearing stale self-occupants from `veh_ride` seats before calling `rideOn`, using `force = 1` on pre-mount warps, and retrying `AutoRideWithPlayer` up to three times across mount and takeoff transitions.
+- Fixed custom `.wav` voice packs not playing when the Subtitle Banter Bar (`EnableCustomBanter`) was turned off by decoupling custom voice playback from subtitle display, preventing forced Witch voice profiles from falling back to `Default`, and wrapping expanded 10-line `[Witch]` pools cleanly across 6-clip VoicePack folders.
+- Improved Summon button responsiveness by separating manual Summon cooldown (`350 ms`) from `AutoCatchUp`, force-dismounting seated spouses before warping, passing `force = 1` immediately on manual Summon, and scheduling an automatic 400 ms follow-up warp if a fresh spawn is not yet beside Kliff.
+- Improved follow keep-up reliability by trusting valid `<= 1000 m` distances on loaded spouse actors outside the ~30 m proximity list, resetting catch-up warp backoff whenever a warp makes progress instead of stalling for 30 seconds during normal sprinting, and tightening follow thresholds to `22 m` exploring / `18 m` in combat.
+
 ## [2.3.3] - 2026-12-25
 
 ### Fixed

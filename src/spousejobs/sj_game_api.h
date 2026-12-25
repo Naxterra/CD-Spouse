@@ -762,6 +762,7 @@ private:
     uint16_t failed_auto_equip_item_idx_ = kInvalidIndex16;
     uint32_t failed_auto_mount_spouse_key_ = 0;
     uint32_t failed_auto_mount_vehicle_key_ = 0;
+    uint8_t auto_mount_fail_count_ = 0;
     uint32_t auto_mounted_spouse_key_ = 0;
     uint32_t auto_mounted_vehicle_key_ = 0;
     uint64_t last_weapon_equip_ms_ = 0;
@@ -781,6 +782,11 @@ private:
     uint16_t affection_buff_skill_idx_ = kInvalidIndex16;
     std::string affection_buff_skill_name_;
     uint64_t last_summon_ms_ = 0;
+    uint64_t last_manual_summon_ms_ = 0;
+    uint64_t pending_manual_summon_retry_ms_ = 0;
+    uint8_t pending_manual_summon_retries_ = 0;
+    bool pending_manual_summon_auto_follow_ = true;
+    std::wstring logged_missing_voice_folder_;
     uint64_t last_follow_toggle_ms_ = 0;
     uint64_t last_open_shop_ms_ = 0;
     bool pending_open_shop_audit_ = false;
@@ -951,8 +957,16 @@ private:
         uint32_t tag_id = 0u;
         uint64_t expire_ms = 0u;
     };
-    static constexpr size_t kMaxTrackedClientVfx = 12u;
+    static constexpr size_t kMaxTrackedClientVfx = 32u;
     std::array<TrackedClientVfx, kMaxTrackedClientVfx> tracked_client_vfx_{};
+    void track_client_vfx_entry(
+        const void* actor_mgr,
+        const uint8_t* self_player,
+        uint32_t self_actor_key,
+        uint32_t host_key,
+        uint32_t eff_key,
+        uint32_t tag_id,
+        uint64_t expire_ms) noexcept;
 
     struct PendingWitchSpellCast {
         bool active = false;
@@ -1012,6 +1026,7 @@ private:
     uint64_t spouse_far_since_ms_ = 0u;
     uint64_t last_auto_warp_ms_ = 0u;
     uint64_t last_fresh_summon_ms_ = 0u;
+    float last_auto_warp_dist_m_ = -1.0f;
     uint8_t auto_catchup_consecutive_warps_ = 0u;
     uint64_t auto_catchup_respawn_due_ms_ = 0u;
     uint64_t auto_catchup_backoff_until_ms_ = 0u;

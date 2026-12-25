@@ -2284,30 +2284,30 @@ TEST_CASE(spouse_catchup_warp_triggers_fast_in_combat_and_blocks_unsafe_states) 
     base.far_since_ms = 10000u;
     base.now_ms = 12000u;
 
-    // 1. Safe exploring catch-up (>38m for >=1400ms) warps, then throttles for 4500ms.
+    // 1. Safe exploring catch-up (>22m for >=800ms) warps, then throttles for 2500ms.
     auto ev = nax::sj::evaluate_spouse_catchup_warp(base);
     REQUIRE(ev.is_far && ev.should_warp);
 
     auto throttled = base;
-    throttled.last_warp_ms = 9000u;
-    throttled.now_ms = 12000u; // 3000ms < 4500ms exploring throttle
+    throttled.last_warp_ms = 10000u;
+    throttled.now_ms = 12000u; // 2000ms < 2500ms exploring throttle
     ev = nax::sj::evaluate_spouse_catchup_warp(throttled);
     REQUIRE(ev.is_far && !ev.should_warp);
 
-    // 2. Combat catch-up triggers at >24m after only 500ms dwell, with faster 2200ms combat throttle.
+    // 2. Combat catch-up triggers at >18m after only 400ms dwell, with faster 1800ms combat throttle.
     auto combat = base;
     combat.in_combat = true;
-    combat.distance_m = 28.0f;
+    combat.distance_m = 22.0f;
     combat.far_since_ms = 10000u;
-    combat.now_ms = 10400u; // 400ms < 500ms
+    combat.now_ms = 10300u; // 300ms < 400ms
     ev = nax::sj::evaluate_spouse_catchup_warp(combat);
     REQUIRE(ev.is_far && !ev.should_warp);
 
-    combat.now_ms = 10550u; // 550ms >= 500ms
+    combat.now_ms = 10450u; // 450ms >= 400ms
     ev = nax::sj::evaluate_spouse_catchup_warp(combat);
     REQUIRE(ev.is_far && ev.should_warp);
 
-    combat.last_warp_ms = 8000u; // 2550ms >= 2200ms combat throttle
+    combat.last_warp_ms = 8500u; // 1950ms >= 1800ms combat throttle
     ev = nax::sj::evaluate_spouse_catchup_warp(combat);
     REQUIRE(ev.is_far && ev.should_warp);
 
@@ -3032,11 +3032,14 @@ TEST_CASE(witch_aura_defaults_always_on_toggles_and_strips_projectile_orbs) {
                                 nax::sj::WitchSpellKind::Heal, nax::sj::WitchSpellKind::Buff}) {
             for (uint32_t v = 0u; v < 2u; ++v) {
                 const auto vfx = nax::sj::select_witch_vfx_keys_for_school(school, kind, v);
-                REQUIRE(vfx.conjure_key != 1001369u && vfx.conjure_key != 1001368u);
-                REQUIRE(vfx.conjure_secondary_key != 1001369u && vfx.conjure_secondary_key != 1001368u);
-                REQUIRE(vfx.projectile_key != 1001369u && vfx.projectile_key != 1001368u);
-                REQUIRE(vfx.impact_key != 1001369u && vfx.impact_key != 1001368u);
-                REQUIRE(vfx.impact_secondary_key != 1001369u && vfx.impact_secondary_key != 1001368u);
+                auto check_no_banned = [](uint32_t k) {
+                    REQUIRE(k != 1001369u && k != 1001368u && k != 1001353u && k != 1001054u && k != 1000097u);
+                };
+                check_no_banned(vfx.conjure_key);
+                check_no_banned(vfx.conjure_secondary_key);
+                check_no_banned(vfx.projectile_key);
+                check_no_banned(vfx.impact_key);
+                check_no_banned(vfx.impact_secondary_key);
             }
         }
     }
@@ -3145,37 +3148,53 @@ TEST_CASE(witch_voice_profile_overrides_banter_pool_and_voice_folder_priority) {
     const std::wstring dir_elowen = base + L"\\Character_Elowen";
     const std::wstring dir_witch = base + L"\\Witch";
     const std::wstring dir_villager = base + L"\\Character_Anna";
+    const std::wstring dir_default = base + L"\\Default";
     CreateDirectoryW(base.c_str(), nullptr);
     CreateDirectoryW(dir_elowen.c_str(), nullptr);
     CreateDirectoryW(dir_witch.c_str(), nullptr);
     CreateDirectoryW(dir_villager.c_str(), nullptr);
+    CreateDirectoryW(dir_default.c_str(), nullptr);
 
     const std::wstring f_elowen = dir_elowen + L"\\Summon_01.wav";
     const std::wstring f_witch = dir_witch + L"\\CombatStart_01.wav";
     const std::wstring f_villager_sum = dir_villager + L"\\Summon_01.wav";
     const std::wstring f_villager_cbt = dir_villager + L"\\CombatStart_01.wav";
+    const std::wstring f_default_greet = dir_default + L"\\Greeting_01.wav";
     {
         std::ofstream(f_elowen, std::ios::binary) << "RIFF";
         std::ofstream(f_witch, std::ios::binary) << "RIFF";
         std::ofstream(f_villager_sum, std::ios::binary) << "RIFF";
         std::ofstream(f_villager_cbt, std::ios::binary) << "RIFF";
+        std::ofstream(f_default_greet, std::ios::binary) << "RIFF";
     }
 
     const std::wstring hit_elowen = nax::sj::resolve_banter_voice_wav_path(
         base, nax::sj::BanterEvent::Summon, 0u, "Some line", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
     REQUIRE(hit_elowen == f_elowen);
 
+    // Slot index 7 (> available clips in v2.2.0 VoicePack) wraps cleanly into available clips in the forced Witch folder.
+    const std::wstring hit_elowen_wrap = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::Summon, 7u, "Expanded line 8", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
+    REQUIRE(hit_elowen_wrap == f_elowen);
+
     const std::wstring hit_witch_fallback = nax::sj::resolve_banter_voice_wav_path(
         base, nax::sj::BanterEvent::CombatStart, 0u, "Another line", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
     REQUIRE(hit_witch_fallback == f_witch);
+
+    // Explicit forced Witch voice folder must never silently fall back to Default when missing.
+    const std::wstring miss_no_default = nax::sj::resolve_banter_voice_wav_path(
+        base, nax::sj::BanterEvent::Greeting, 0u, "Hello", 1234u, "Anna", true, false, nullptr, L"Character_Elowen");
+    REQUIRE(miss_no_default.empty());
 
     DeleteFileW(f_elowen.c_str());
     DeleteFileW(f_witch.c_str());
     DeleteFileW(f_villager_sum.c_str());
     DeleteFileW(f_villager_cbt.c_str());
+    DeleteFileW(f_default_greet.c_str());
     RemoveDirectoryW(dir_elowen.c_str());
     RemoveDirectoryW(dir_witch.c_str());
     RemoveDirectoryW(dir_villager.c_str());
+    RemoveDirectoryW(dir_default.c_str());
     RemoveDirectoryW(base.c_str());
 }
 

@@ -218,43 +218,43 @@ std::wstring resolve_banter_voice_wav_path(
             folders.push_back(f);
         }
     };
-    if (forced_voice_folder != nullptr && forced_voice_folder[0] != L'\0') {
+    const bool has_forced_folder = (forced_voice_folder != nullptr && forced_voice_folder[0] != L'\0');
+    if (has_forced_folder) {
         push_unique_folder(forced_voice_folder);
+        push_unique_folder(L"Witch");
+    } else {
+        if (char_idx != 0xFFFFu) {
+            push_unique_folder(L"CharIdx_" + std::to_wstring(char_idx));
+        }
+        if (!spouse_name.empty()) {
+            // Map internal Witch Store character names to their canonical Witch voice-pack folder names
+            // (verified from 0006 funcnpc_witchstore_* voice banks: Power=Areciel, Wisdom=Elowen, Goodness=Bari, Modesty=Lyseleah).
+            std::string low_name;
+            low_name.reserve(spouse_name.size());
+            for (char c : spouse_name) {
+                low_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+            if (low_name.find("witch") != std::string::npos) {
+                if (low_name.find("power") != std::string::npos || low_name.find("areciel") != std::string::npos) {
+                    push_unique_folder(L"Character_Areciel");
+                } else if (low_name.find("wisdom") != std::string::npos || low_name.find("elowen") != std::string::npos) {
+                    push_unique_folder(L"Character_Elowen");
+                } else if (low_name.find("goodness") != std::string::npos || low_name.find("bari") != std::string::npos) {
+                    push_unique_folder(L"Character_Bari");
+                } else if (low_name.find("modesty") != std::string::npos || low_name.find("lyseleah") != std::string::npos) {
+                    push_unique_folder(L"Character_Lyseleah");
+                }
+            }
+            const std::wstring clean_name = widen_ascii_safe(spouse_name);
+            if (!clean_name.empty()) {
+                push_unique_folder(L"Character_" + clean_name);
+            }
+        }
         if (is_witch_spouse) {
             push_unique_folder(L"Witch");
         }
+        push_unique_folder(L"Default");
     }
-    if (char_idx != 0xFFFFu) {
-        push_unique_folder(L"CharIdx_" + std::to_wstring(char_idx));
-    }
-    if (!spouse_name.empty()) {
-        // Map internal Witch Store character names to their canonical Witch voice-pack folder names
-        // (verified from 0006 funcnpc_witchstore_* voice banks: Power=Areciel, Wisdom=Elowen, Goodness=Bari, Modesty=Lyseleah).
-        std::string low_name;
-        low_name.reserve(spouse_name.size());
-        for (char c : spouse_name) {
-            low_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        }
-        if (low_name.find("witch") != std::string::npos) {
-            if (low_name.find("power") != std::string::npos || low_name.find("areciel") != std::string::npos) {
-                push_unique_folder(L"Character_Areciel");
-            } else if (low_name.find("wisdom") != std::string::npos || low_name.find("elowen") != std::string::npos) {
-                push_unique_folder(L"Character_Elowen");
-            } else if (low_name.find("goodness") != std::string::npos || low_name.find("bari") != std::string::npos) {
-                push_unique_folder(L"Character_Bari");
-            } else if (low_name.find("modesty") != std::string::npos || low_name.find("lyseleah") != std::string::npos) {
-                push_unique_folder(L"Character_Lyseleah");
-            }
-        }
-        const std::wstring clean_name = widen_ascii_safe(spouse_name);
-        if (!clean_name.empty()) {
-            push_unique_folder(L"Character_" + clean_name);
-        }
-    }
-    if (is_witch_spouse) {
-        push_unique_folder(L"Witch");
-    }
-    push_unique_folder(L"Default");
 
     auto try_join = [&](const std::wstring& sub, const std::wstring& file) -> std::wstring {
         std::wstring p = voices_dir;
@@ -285,6 +285,22 @@ std::wstring resolve_banter_voice_wav_path(
         for (const auto& folder : folders) {
             if (std::wstring hit = try_join(folder, slot_file); !hit.empty()) {
                 return hit;
+            }
+        }
+        // Priority 3 (base events only): If the installed VoicePack has fewer clips than the expanded text pool
+        // (e.g. VoicePack v2.2.0 with 6 clips/event vs v2.3.0+ 10-line [Witch] pools), wrap into available slots.
+        if (!is_mood_variant) {
+            for (const auto& folder : folders) {
+                if (try_join(folder, format_slot_name(ev_key, 0u)).empty()) {
+                    continue;
+                }
+                size_t avail = 1u;
+                while (avail < 16u && !try_join(folder, format_slot_name(ev_key, avail)).empty()) {
+                    ++avail;
+                }
+                if (std::wstring hit = try_join(folder, format_slot_name(ev_key, line_index % avail)); !hit.empty()) {
+                    return hit;
+                }
             }
         }
     }

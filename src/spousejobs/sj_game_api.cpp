@@ -2043,6 +2043,7 @@ bool seh_remove_client_effect(
     const uint8_t* host_client_actor,
     uint32_t effect_key,
     uint32_t tag_id) noexcept {
+    (void)tag_id;
     if (!syms.fn_client_remove_effect || !is_valid_ptr(host_client_actor) || effect_key == 0u) {
         return false;
     }
@@ -2052,7 +2053,8 @@ bool seh_remove_client_effect(
         void* effect_ctrl = *reinterpret_cast<void* const*>(scene_comp + 0x60);
         if (!is_valid_ptr(effect_ctrl)) return false;
         uint32_t key_copy = effect_key;
-        reinterpret_cast<FnClientRemoveEffect>(syms.fn_client_remove_effect)(effect_ctrl, &key_copy, tag_id, 1u);
+        // Engine spawns via EffectDesc with sub_id=0 and removes via xor r8d, r8d (r8d=0, r9b=1) in witch_client_vfx_dtor_remove.
+        reinterpret_cast<FnClientRemoveEffect>(syms.fn_client_remove_effect)(effect_ctrl, &key_copy, 0u, 1u);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -4269,7 +4271,7 @@ bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const ui
 // under the player's read lock, normalizes sector bounds (matching 0x019AF3E5..0x019AF44A), then teleports the spouse
 // server actor to ~1.4m beside the player via ServerMovementActorComponent::vt[+0x198] (6-arg ABI, self-locking).
 bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint8_t* server_self_player,
-    uint32_t spouse_actor_key) noexcept {
+    uint32_t spouse_actor_key, bool force_immediate = false) noexcept {
     if (!server_self_player || spouse_actor_key == 0 || !syms.g_server_actor_mgr ||
         !syms.fn_find_actor_by_key || !syms.fn_actor_ref_release || !syms.actor_ref_dtor_vt ||
         !syms.fn_actor_read_lock) {
@@ -4330,6 +4332,22 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
                 const auto* sp_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
                 if (sp_actor) {
                     const auto* sp_comps = *reinterpret_cast<const uint8_t* const*>(sp_actor + 0x68);
+                    // If the spouse is currently seated on a vehicle, force-dismount her first so teleportWithYaw is not rejected.
+                    const auto* sp_ride = sp_comps ? *reinterpret_cast<const uint8_t* const*>(sp_comps + 0x48) : nullptr;
+                    if (sp_ride) {
+                        const auto* active_info = *reinterpret_cast<const uint8_t* const*>(sp_ride + 0x18);
+                        const uint32_t seated_veh = active_info ? *reinterpret_cast<const uint32_t*>(active_info + 0x10) : 0u;
+                        if (seated_veh != 0u) {
+                            const auto* svt = *reinterpret_cast<const uintptr_t* const*>(sp_actor);
+                            const uintptr_t fn_force_off = svt ? svt[0x2A8 / sizeof(uintptr_t)] : 0u;
+                            if (is_in_range(fn_force_off, syms.code_base, syms.code_size)) {
+                                uint64_t dummy_node = 0;
+                                uint32_t derr = 0;
+                                using FnForceRideOff = uint32_t*(__fastcall*)(void*, uint32_t*, const void*);
+                                reinterpret_cast<FnForceRideOff>(fn_force_off)(const_cast<uint8_t*>(sp_actor), &derr, &dummy_node);
+                            }
+                        }
+                    }
                     void* sp_move = sp_comps ? *reinterpret_cast<void* const*>(sp_comps + 0x1A0) : nullptr;
                     if (sp_move) {
                         const auto* mvt = *reinterpret_cast<const uintptr_t* const*>(sp_move);
@@ -4337,8 +4355,9 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
                             const float face_player_yaw = -1.5707963f; // faces -X toward player from +1.4m X offset
                             EngineWorldPosition before_pos{};
                             const bool have_before = seh_read_actor_world_pos_locked(syms, sp_actor, before_pos);
+                            const uint8_t first_force = force_immediate ? 1u : 0u;
                             reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / 8])(
-                                sp_move, &target_pos, face_player_yaw, 4u, 5u, 0u);
+                                sp_move, &target_pos, face_player_yaw, 4u, 5u, first_force);
                             EngineWorldPosition after_pos{};
                             const bool have_after = seh_read_actor_world_pos_locked(syms, sp_actor, after_pos);
                             const float d1 = have_after ? world_dist(after_pos, exact_pos) : -1.0f;
@@ -4594,9 +4613,10 @@ void seh_execute_server_summon_cmd(const ResolvedSpouseSymbols& syms, const void
                             uint32_t sk2 = 0;
                             if (seh_query_active_spouse_locked(syms, sp, misc_comp, cmd.self_char_idx, m2, nid2, sk2) && sk2 != 0) {
                                 new_key = sk2;
-                                // Warp the spawned spouse across the map directly to the player's current position.
-                                warped = seh_teleport_spouse_to_player(syms, sp, sk2);
                                 const bool is_auto_warp = ((cmd.auto_follow & 2u) != 0u);
+                                // Warp the spawned spouse across the map directly to the player's current position.
+                                // Always pass force=1 on manual Summon so steep terrain or sector transitions never stall the warp.
+                                warped = seh_teleport_spouse_to_player(syms, sp, sk2, !is_auto_warp);
                                 // Never re-call FnOpenParty / FnJoinParty on a spouse who is already in Kliff's party;
                                 // redundant FnOpenParty calls on an already-open player party deadlock ServerPlayer::logout.
                                 if (!is_auto_warp && (cmd.auto_follow & 1u) != 0u) {
@@ -11158,64 +11178,112 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
                                 if (already_veh == cmd.vehicle_actor_key) {
                                     fb.detail = 0;
                                     fb.status = 1;
-                                } else if (already_veh == 0 && veh_ride && veh_ride[0xEB] != 0) {
-                                    // 1. Ensure RideStatInfo + 0x12 (max_seats) >= 2 for this vehicle.
-                                    if (syms.fn_get_actor_ride_stat_idx != 0 && syms.g_ride_stat_info_mgr != nullptr &&
-                                        *syms.g_ride_stat_info_mgr != nullptr && syms.fn_get_ride_stat_info != 0) {
-                                        uint16_t rs_idx = kInvalidIndex16;
-                                        reinterpret_cast<FnGetActorRideStatIdx>(syms.fn_get_actor_ride_stat_idx)(vehicle_actor, &rs_idx);
-                                        if (rs_idx != kInvalidIndex16) {
-                                            uint8_t* rinfo = reinterpret_cast<FnGetRideStatInfo>(syms.fn_get_ride_stat_info)(
-                                                *syms.g_ride_stat_info_mgr, rs_idx);
-                                            if (rinfo) {
-                                                record_lazy_ride_stat_patch_and_bump(rs_idx, rinfo);
+                                } else {
+                                    // If spouse is still flagged on another vehicle (e.g. stale state after a failed dismount),
+                                    // force-dismount her first so she can mount the player's current Horse or Wyvern cleanly.
+                                    if (already_veh != 0 && spouse_actor) {
+                                        const auto* svt = *reinterpret_cast<const uintptr_t* const*>(spouse_actor);
+                                        const uintptr_t fn_force_off = svt ? svt[0x2A8 / sizeof(uintptr_t)] : 0u;
+                                        if (is_in_range(fn_force_off, syms.code_base, syms.code_size)) {
+                                            uint64_t dummy_node = 0;
+                                            uint32_t derr = 0;
+                                            using FnForceRideOff = uint32_t*(__fastcall*)(void*, uint32_t*, const void*);
+                                            reinterpret_cast<FnForceRideOff>(fn_force_off)(spouse_actor, &derr, &dummy_node);
+                                        }
+                                        already_veh = 0u;
+                                        if (spouse_ride) {
+                                            const auto* active_info2 = *reinterpret_cast<const uint8_t* const*>(spouse_ride + 0x18);
+                                            if (active_info2) {
+                                                already_veh = *reinterpret_cast<const uint32_t*>(active_info2 + 0x10);
                                             }
                                         }
                                     }
-
-                                    // 2. Sync physics scene by teleporting spouse beside the vehicle (+1.4m, sector-normalized).
-                                    EngineWorldPosition veh_pos{};
-                                    if (seh_read_actor_world_pos_locked(syms, vehicle_actor, veh_pos)) {
-                                        normalize_sector_world_offset(
-                                            veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z,
-                                            1.4f, 0.0f, 0.0f,
-                                            veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z);
-                                        void* sp_move = spouse_comps ? *reinterpret_cast<void* const*>(spouse_comps + 0x1A0) : nullptr;
-                                        const auto* mvt = sp_move ? *reinterpret_cast<const uintptr_t* const*>(sp_move) : nullptr;
-                                        if (mvt && is_in_range(mvt[0x198 / sizeof(uintptr_t)], syms.code_base, syms.code_size)) {
-                                            reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(
-                                                sp_move, &veh_pos, 0.0f, 4u, 5u, 0u);
-                                        }
-                                    }
-
-                                    // 3. Call ServerVehicleActorComponent::rideOn (vtable[+0x1A8]) + completeRideOn (vtable[+0x1B0]).
-                                    const auto* veh_vt = *reinterpret_cast<const uintptr_t* const*>(veh_ride);
-                                    const uintptr_t fn_ride_on_va = veh_vt ? veh_vt[0x1A8 / sizeof(uintptr_t)] : 0;
-                                    const uintptr_t fn_complete_va = veh_vt ? veh_vt[0x1B0 / sizeof(uintptr_t)] : 0;
-                                    if (is_in_range(fn_ride_on_va, syms.code_base, syms.code_size) &&
-                                        is_in_range(fn_complete_va, syms.code_base, syms.code_size)) {
-                                        uint32_t last_err = 0xFFFFFFFFu;
-                                        for (uint8_t seat = 1u; seat < 4u; ++seat) {
-                                            const uint32_t occupant = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + static_cast<size_t>(seat) * 4u);
-                                            if (occupant != 0) {
-                                                continue;
-                                            }
-                                            uint32_t err1 = 0;
-                                            reinterpret_cast<FnVehicleRideOn>(fn_ride_on_va)(veh_ride, &err1, spouse_actor, seat, 0u);
-                                            last_err = err1;
-                                            if (err1 == 0) {
-                                                uint32_t err2 = 0;
-                                                reinterpret_cast<FnVehicleCompleteRideOn>(fn_complete_va)(veh_ride, &err2, spouse_actor, seat);
-                                                last_err = err2;
-                                                if (err2 == 0) {
-                                                    fb.detail = seat;
-                                                    fb.status = 1;
-                                                    break;
+                                    if (already_veh != 0) {
+                                        fb.detail = 0xE0010000u | (already_veh & 0xFFFFu);
+                                    } else if (!veh_ride || veh_ride[0xEB] == 0) {
+                                        fb.detail = !veh_ride ? 0xE0020000u : 0xE0020001u;
+                                    } else {
+                                        // 1. Ensure RideStatInfo + 0x12 (max_seats) >= 2 for this vehicle.
+                                        if (syms.fn_get_actor_ride_stat_idx != 0 && syms.g_ride_stat_info_mgr != nullptr &&
+                                            *syms.g_ride_stat_info_mgr != nullptr && syms.fn_get_ride_stat_info != 0) {
+                                            uint16_t rs_idx = kInvalidIndex16;
+                                            reinterpret_cast<FnGetActorRideStatIdx>(syms.fn_get_actor_ride_stat_idx)(vehicle_actor, &rs_idx);
+                                            if (rs_idx != kInvalidIndex16) {
+                                                uint8_t* rinfo = reinterpret_cast<FnGetRideStatInfo>(syms.fn_get_ride_stat_info)(
+                                                    *syms.g_ride_stat_info_mgr, rs_idx);
+                                                if (rinfo) {
+                                                    record_lazy_ride_stat_patch_and_bump(rs_idx, rinfo);
                                                 }
                                             }
                                         }
-                                        if (fb.status != 1) {
-                                            fb.detail = last_err;
+
+                                        // 2. Sync physics scene by teleporting spouse beside the vehicle (+1.4m, force=1 for Wyverns/cliffs).
+                                        EngineWorldPosition veh_pos{};
+                                        if (seh_read_actor_world_pos_locked(syms, vehicle_actor, veh_pos)) {
+                                            EngineWorldPosition exact_veh_pos = veh_pos;
+                                            normalize_sector_world_offset(
+                                                veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z,
+                                                1.4f, 0.0f, 0.0f,
+                                                veh_pos.x, veh_pos.y, veh_pos.z, veh_pos.sector_x, veh_pos.sector_z);
+                                            void* sp_move = spouse_comps ? *reinterpret_cast<void* const*>(spouse_comps + 0x1A0) : nullptr;
+                                            const auto* mvt = sp_move ? *reinterpret_cast<const uintptr_t* const*>(sp_move) : nullptr;
+                                            if (mvt && is_in_range(mvt[0x198 / sizeof(uintptr_t)], syms.code_base, syms.code_size)) {
+                                                reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(
+                                                    sp_move, &veh_pos, 0.0f, 4u, 5u, 1u);
+                                                EngineWorldPosition sp_after{};
+                                                if (seh_read_actor_world_pos_locked(syms, spouse_actor, sp_after)) {
+                                                    const float ddx = (static_cast<float>(sp_after.sector_x - exact_veh_pos.sector_x) * 1000.0f) + (sp_after.x - exact_veh_pos.x);
+                                                    const float ddz = (static_cast<float>(sp_after.sector_z - exact_veh_pos.sector_z) * 1000.0f) + (sp_after.z - exact_veh_pos.z);
+                                                    if (ddx * ddx + ddz * ddz > 64.0f) {
+                                                        reinterpret_cast<FnTeleportWithYaw>(mvt[0x198 / sizeof(uintptr_t)])(
+                                                            sp_move, &exact_veh_pos, 0.0f, 4u, 5u, 1u);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // 3. Clear any stale self-occupant left in seat 1..3 (e.g. after a failed Wyvern dismount).
+                                        for (uint8_t seat = 1u; seat < 4u; ++seat) {
+                                            const uint32_t occ = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + static_cast<size_t>(seat) * 4u);
+                                            if (occ == spawned_key && syms.fn_vehicle_ride_off != 0) {
+                                                uint32_t off_err = 0;
+                                                reinterpret_cast<FnVehicleRideOff>(syms.fn_vehicle_ride_off)(
+                                                    veh_ride, &off_err, &spawned_key, 0u);
+                                                break;
+                                            }
+                                        }
+
+                                        // 4. Call ServerVehicleActorComponent::rideOn (vtable[+0x1A8]) + completeRideOn (vtable[+0x1B0]).
+                                        const auto* veh_vt = *reinterpret_cast<const uintptr_t* const*>(veh_ride);
+                                        const uintptr_t fn_ride_on_va = veh_vt ? veh_vt[0x1A8 / sizeof(uintptr_t)] : 0;
+                                        const uintptr_t fn_complete_va = veh_vt ? veh_vt[0x1B0 / sizeof(uintptr_t)] : 0;
+                                        if (is_in_range(fn_ride_on_va, syms.code_base, syms.code_size) &&
+                                            is_in_range(fn_complete_va, syms.code_base, syms.code_size)) {
+                                            uint32_t last_err = 0xE0030000u;
+                                            for (uint8_t seat = 1u; seat < 4u; ++seat) {
+                                                const uint32_t occupant = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + static_cast<size_t>(seat) * 4u);
+                                                if (occupant != 0 && occupant != spawned_key) {
+                                                    continue;
+                                                }
+                                                uint32_t err1 = 0;
+                                                reinterpret_cast<FnVehicleRideOn>(fn_ride_on_va)(veh_ride, &err1, spouse_actor, seat, 0u);
+                                                last_err = err1;
+                                                if (err1 == 0) {
+                                                    uint32_t err2 = 0;
+                                                    reinterpret_cast<FnVehicleCompleteRideOn>(fn_complete_va)(veh_ride, &err2, spouse_actor, seat);
+                                                    last_err = err2;
+                                                    if (err2 == 0) {
+                                                        fb.detail = seat;
+                                                        fb.status = 1;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (fb.status != 1) {
+                                                fb.detail = last_err;
+                                            }
+                                        } else {
+                                            fb.detail = 0xE0040000u;
                                         }
                                     }
                                 }
@@ -13640,10 +13708,13 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     spouse_following_ = false;
     spouse_far_since_ms_ = 0u;
     last_auto_warp_ms_ = 0u;
+    last_auto_warp_dist_m_ = -1.0f;
     auto_catchup_consecutive_warps_ = 0u;
     auto_catchup_respawn_due_ms_ = 0u;
     auto_catchup_backoff_until_ms_ = 0u;
     auto_catchup_had_recent_respawn_ = false;
+    pending_manual_summon_retry_ms_ = 0u;
+    pending_manual_summon_retries_ = 0u;
     g_gear_icon_pending_count.store(0u, std::memory_order_release);
     g_gear_icon_pending_cursor.store(0u, std::memory_order_release);
     g_gear_icons_ready_refresh.store(false, std::memory_order_release);
@@ -13656,6 +13727,7 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     failed_auto_equip_item_idx_ = kInvalidIndex16;
     failed_auto_mount_spouse_key_ = 0;
     failed_auto_mount_vehicle_key_ = 0;
+    auto_mount_fail_count_ = 0;
     auto_mounted_spouse_key_ = 0;
     auto_mounted_vehicle_key_ = 0;
     last_weapon_equip_ms_ = 0;
@@ -17520,6 +17592,48 @@ bool SpouseJobsBridge::dispatch_witch_spell_server_hit(
     return true;
 }
 
+void SpouseJobsBridge::track_client_vfx_entry(
+    const void* actor_mgr,
+    const uint8_t* self_player,
+    uint32_t self_actor_key,
+    uint32_t host_key,
+    uint32_t eff_key,
+    uint32_t tag_id,
+    uint64_t expire_ms) noexcept {
+    if (host_key == 0u || eff_key == 0u) {
+        return;
+    }
+    // Deduplicate by (host_actor_key, effect_key) and extend expire_ms so repeated bursts never fill the table.
+    for (auto& e : tracked_client_vfx_) {
+        if (e.active && e.host_actor_key == host_key && e.effect_key == eff_key) {
+            if (expire_ms > e.expire_ms) {
+                e.expire_ms = expire_ms;
+            }
+            e.tag_id = tag_id;
+            return;
+        }
+    }
+    for (auto& e : tracked_client_vfx_) {
+        if (!e.active) {
+            e = TrackedClientVfx{true, host_key, eff_key, tag_id, expire_ms};
+            return;
+        }
+    }
+    size_t oldest = 0u;
+    for (size_t i = 1u; i < tracked_client_vfx_.size(); ++i) {
+        if (tracked_client_vfx_[i].expire_ms < tracked_client_vfx_[oldest].expire_ms) {
+            oldest = i;
+        }
+    }
+    if (tracked_client_vfx_[oldest].host_actor_key != 0u) {
+        if (const uint8_t* h = seh_find_any_client_actor_by_key(
+                actor_mgr, self_player, self_actor_key, tracked_client_vfx_[oldest].host_actor_key)) {
+            seh_remove_client_effect(syms_, h, tracked_client_vfx_[oldest].effect_key, tracked_client_vfx_[oldest].tag_id);
+        }
+    }
+    tracked_client_vfx_[oldest] = TrackedClientVfx{true, host_key, eff_key, tag_id, expire_ms};
+}
+
 void SpouseJobsBridge::cleanup_expired_client_vfx(
     const void* actor_mgr,
     const uint8_t* self_player,
@@ -17610,42 +17724,18 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
         return 0x4E410000u | ((seq % 0xFFFFu) + 1u);
     };
     auto track_vfx = [&](uint32_t host_key, uint32_t eff_key, uint32_t tag_id, uint64_t expire_ms) noexcept {
-        for (auto& e : tracked_client_vfx_) {
-            if (!e.active) {
-                e.active = true;
-                e.host_actor_key = host_key;
-                e.effect_key = eff_key;
-                e.tag_id = tag_id;
-                e.expire_ms = expire_ms;
-                return;
-            }
-        }
-        // Evict oldest slot cleanly if full.
-        size_t oldest = 0u;
-        for (size_t i = 1u; i < tracked_client_vfx_.size(); ++i) {
-            if (tracked_client_vfx_[i].expire_ms < tracked_client_vfx_[oldest].expire_ms) {
-                oldest = i;
-            }
-        }
-        if (tracked_client_vfx_[oldest].host_actor_key != 0u) {
-            if (const uint8_t* h = seh_find_any_client_actor_by_key(
-                    actor_mgr, self_player, self_actor_key, tracked_client_vfx_[oldest].host_actor_key)) {
-                seh_remove_client_effect(syms_, h, tracked_client_vfx_[oldest].effect_key, tracked_client_vfx_[oldest].tag_id);
-            }
-        }
-        tracked_client_vfx_[oldest] = TrackedClientVfx{true, host_key, eff_key, tag_id, expire_ms};
+        track_client_vfx_entry(actor_mgr, self_player, self_actor_key, host_key, eff_key, tag_id, expire_ms);
     };
-    auto remove_tracked_tag = [&](const uint8_t* host, uint32_t eff_key, uint32_t& tag_id) noexcept {
-        if (tag_id == 0u) return;
+    auto remove_tracked_key = [&](const uint8_t* host, uint32_t host_key, uint32_t eff_key) noexcept {
+        if (eff_key == 0u) return;
         if (host) {
-            seh_remove_client_effect(syms_, host, eff_key, tag_id);
+            seh_remove_client_effect(syms_, host, eff_key, 0u);
         }
         for (auto& e : tracked_client_vfx_) {
-            if (e.active && e.tag_id == tag_id) {
+            if (e.active && e.host_actor_key == host_key && e.effect_key == eff_key) {
                 e = TrackedClientVfx{};
             }
         }
-        tag_id = 0u;
     };
 
     EngineWorldPosition sp_wpos{};
@@ -17741,6 +17831,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                 active_witch_spell_.conjure_tag_primary = t1;
                 ++active_witch_spell_.conjure_ok_cnt;
                 active_witch_spell_.conjure_eff_idx = eff_idx;
+                track_vfx(spouse_actor_key, active_witch_spell_.vfx.conjure_key, t1, now_ms + 900u);
             } else if (fail_stage != 0u) {
                 active_witch_spell_.last_vfx_fail_stage = fail_stage;
             }
@@ -17753,6 +17844,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                         hpos, aim_quat, active_witch_spell_.vfx.conjure_scale * 0.88f, true, &fail2, nullptr)) {
                     active_witch_spell_.conjure_tag_secondary = t2;
                     ++active_witch_spell_.conjure_ok_cnt;
+                    track_vfx(spouse_actor_key, active_witch_spell_.vfx.conjure_secondary_key, t2, now_ms + 900u);
                 } else if (fail2 != 0u) {
                     active_witch_spell_.last_vfx_fail_stage = fail2;
                 }
@@ -17766,6 +17858,17 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
     // STAGE 2 & 3: RELEASE & TRAVEL — Launch blazing elemental comet bursts across 3D space toward target!
     if (ev.should_launch && !ev.should_impact) {
         if (!active_witch_spell_.release_fired) {
+            // Stop hand-conjure effects the moment the spell launches so casting loops never linger.
+            if (active_witch_spell_.vfx.conjure_key != 0u &&
+                active_witch_spell_.vfx.conjure_key != active_witch_spell_.vfx.projectile_key) {
+                remove_tracked_key(spouse_client, spouse_actor_key, active_witch_spell_.vfx.conjure_key);
+            }
+            if (active_witch_spell_.vfx.conjure_secondary_key != 0u &&
+                active_witch_spell_.vfx.conjure_secondary_key != active_witch_spell_.vfx.projectile_key) {
+                remove_tracked_key(spouse_client, spouse_actor_key, active_witch_spell_.vfx.conjure_secondary_key);
+            }
+            active_witch_spell_.conjure_tag_primary = 0u;
+            active_witch_spell_.conjure_tag_secondary = 0u;
             active_witch_spell_.launch_pos[0] = hand_world.x;
             active_witch_spell_.launch_pos[1] = hand_world.y;
             active_witch_spell_.launch_pos[2] = hand_world.z;
@@ -17812,6 +17915,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                     ppos, flight_quat, active_witch_spell_.vfx.projectile_scale, true, &pfail, &pidx)) {
                 ++active_witch_spell_.proj_ok_cnt;
                 active_witch_spell_.proj_eff_idx = pidx;
+                track_vfx(spouse_actor_key, active_witch_spell_.vfx.projectile_key, ptag, now_ms + 900u);
             } else if (pfail != 0u) {
                 active_witch_spell_.last_vfx_fail_stage = pfail;
             }
@@ -17821,9 +17925,10 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
     }
 
     // STAGE 4: IMPACT — Detonate elemental explosion on target, synchronized with server skill hit!
+    // Always host free-world-space impact VFX on spouse_client so cleanup succeeds even after enemies die and despawn.
     if (ev.should_impact && !active_witch_spell_.impact_fired) {
         const float ipos[3] = {tgt_abs.x, tgt_abs.y, tgt_abs.z};
-        const uint8_t* impact_host = tgt_cli ? tgt_cli : spouse_client;
+        const uint8_t* impact_host = spouse_client;
         const uint32_t itag1 = alloc_vfx_tag();
         uint8_t ifail = 0u;
         uint16_t iidx = kInvalidIndex16;
@@ -17832,6 +17937,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                 ipos, aim_quat, active_witch_spell_.vfx.impact_scale, true, &ifail, &iidx)) {
             ++active_witch_spell_.impact_ok_cnt;
             active_witch_spell_.impact_eff_idx = iidx;
+            track_vfx(spouse_actor_key, active_witch_spell_.vfx.impact_key, itag1, now_ms + 2200u);
         } else if (ifail != 0u) {
             active_witch_spell_.last_vfx_fail_stage = ifail;
         }
@@ -17843,6 +17949,7 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                     syms_, impact_host, active_witch_spell_.vfx.impact_secondary_key, itag2,
                     ipos, aim_quat, active_witch_spell_.vfx.impact_scale * 0.92f, true, &ifail2, nullptr)) {
                 ++active_witch_spell_.impact_ok_cnt;
+                track_vfx(spouse_actor_key, active_witch_spell_.vfx.impact_secondary_key, itag2, now_ms + 2200u);
             } else if (ifail2 != 0u) {
                 active_witch_spell_.last_vfx_fail_stage = ifail2;
             }
@@ -17873,15 +17980,14 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
                 const float opos[3] = {o_abs.x, o_abs.y, o_abs.z};
                 const uint32_t otag = alloc_vfx_tag();
                 if (seh_spawn_client_world_effect(
-                        syms_, other, active_witch_spell_.vfx.impact_key, otag,
+                        syms_, impact_host, active_witch_spell_.vfx.impact_key, otag,
                         opos, aim_quat, active_witch_spell_.vfx.impact_scale * 0.88f, true)) {
                     ++active_witch_spell_.impact_ok_cnt;
+                    track_vfx(spouse_actor_key, active_witch_spell_.vfx.impact_key, otag, now_ms + 2200u);
                     ++extra_bursts;
                 }
             }
         }
-        (void)track_vfx;
-        (void)remove_tracked_tag;
 
         // Synchronize actual server skill hit (damage / CC / heal / buff) right with visual detonation!
         const bool dispatched = dispatch_witch_spell_server_hit(
@@ -18321,8 +18427,14 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
                 };
                 const uint32_t t_dep = 0x4E590001u + ((witch_phase_step_seq_ * 2u) & 0x7FFEu);
                 const uint32_t t_arr = t_dep + 1u;
-                seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_dep, dep_pos, id_q, 1.35f, false, nullptr, nullptr);
-                seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_arr, arr_pos, id_q, 1.35f, false, nullptr, nullptr);
+                if (seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_dep, dep_pos, id_q, 1.35f, true, nullptr, nullptr)) {
+                    track_client_vfx_entry(ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key,
+                        spouse_actor_key, bfx.conjure_key, t_dep, now_ms + 1200u);
+                }
+                if (seh_spawn_client_world_effect(syms_, spouse_client, bfx.conjure_key, t_arr, arr_pos, id_q, 1.35f, true, nullptr, nullptr)) {
+                    track_client_vfx_entry(ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key,
+                        spouse_actor_key, bfx.conjure_key, t_arr, now_ms + 1200u);
+                }
             }
             nax::Logger::instance().info(
                 "WitchFlankStep: enemyDist=%.1fm -> flanked %.1fm (dx=%.1f dz=%.1f).",
@@ -18404,7 +18516,11 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
         }
         return false;
     }
-    if (last_summon_ms_ != 0 && now_ms >= last_summon_ms_ && (now_ms - last_summon_ms_) < kSummonSpouseCooldownMs) {
+    if (!is_auto_warp && !silent_recovery) {
+        if (last_manual_summon_ms_ != 0 && now_ms >= last_manual_summon_ms_ && (now_ms - last_manual_summon_ms_) < 350u) {
+            return false;
+        }
+    } else if (last_summon_ms_ != 0 && now_ms >= last_summon_ms_ && (now_ms - last_summon_ms_) < kSummonSpouseCooldownMs) {
         return false;
     }
 
@@ -18455,11 +18571,18 @@ bool SpouseJobsBridge::request_summon_spouse(bool auto_follow, uint64_t now_ms, 
         spouse_following_ = true;
     }
     if (!is_auto_warp) {
+        if (!silent_recovery) {
+            last_manual_summon_ms_ = now_ms;
+            pending_manual_summon_retry_ms_ = 0u;
+            pending_manual_summon_retries_ = 0u;
+            pending_manual_summon_auto_follow_ = auto_follow;
+        }
         last_fresh_summon_ms_ = now_ms;
         auto_catchup_respawn_due_ms_ = 0u;
-    auto_catchup_backoff_until_ms_ = 0u;
-    auto_catchup_had_recent_respawn_ = false;
+        auto_catchup_backoff_until_ms_ = 0u;
+        auto_catchup_had_recent_respawn_ = false;
         auto_catchup_consecutive_warps_ = 0u;
+        last_auto_warp_dist_m_ = -1.0f;
         spouse_far_since_ms_ = 0u;
         nax::Logger::instance().info("SummonSpouse: dispatched server-shard summon request (charIdx=%u autoFollow=%d).",
             static_cast<unsigned>(ps.self_char_idx), auto_follow ? 1 : 0);
@@ -18850,6 +18973,9 @@ bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
         return false;
     }
     last_ride_cmd_ms_ = now_ms;
+    failed_auto_mount_spouse_key_ = 0u;
+    failed_auto_mount_vehicle_key_ = 0u;
+    auto_mount_fail_count_ = 0u;
     nax::Logger::instance().info("ToggleSpouseRide: dispatched %s (vehicle=0x%X vehIdx=%u).",
         want_dismount ? "DismountSpouseFromVehicle" : "MountSpouseOnVehicle",
         cmd.vehicle_actor_key, static_cast<unsigned>(veh_info_idx));
@@ -19617,9 +19743,19 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             }
         }
 
-        // If the proximity list was scanned and the spouse is NOT in it (outside the ~150m local bubble),
-        // treat her as unloaded so AutoCatchUp warps her back even if move_comp + 0xB4 reports > 1000m.
-        const bool spouse_in_local_bubble = (spouse_client != nullptr) && (!prox_scanned || found_in_prox);
+        // Pump any automatic follow-up warp for a manual Summon click whose first tick spawned/warped before movement settled.
+        if (pending_manual_summon_retry_ms_ != 0u && !cutscene_suppressed_ && now_ms >= pending_manual_summon_retry_ms_) {
+            pending_manual_summon_retry_ms_ = 0u;
+            if (!have_spouse_pos || dist_to_player_m > 12.0f) {
+                last_summon_ms_ = 0u;
+                request_summon_spouse(pending_manual_summon_auto_follow_, now_ms, false, true);
+            }
+        }
+
+        // Only treat a loaded spouse_client as outside the local bubble when we lack a valid <=1000m distance
+        // (prox_list only covers a smaller ~30m radius, so a loaded spouse at 32-150m still has a valid distance!).
+        const bool have_valid_local_dist = have_spouse_pos && dist_to_player_m >= 0.0f && dist_to_player_m <= 1000.0f;
+        const bool spouse_in_local_bubble = (spouse_client != nullptr) && ((!prox_scanned || found_in_prox) || have_valid_local_dist);
 
         SpouseCatchUpWarpInput win{};
         win.spouse_following = spouse_following_;
@@ -19643,6 +19779,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     auto_catchup_backoff_until_ms_ = 0u;
                     auto_catchup_had_recent_respawn_ = true;
                     auto_catchup_consecutive_warps_ = 0u;
+                    last_auto_warp_dist_m_ = -1.0f;
                     last_auto_warp_ms_ = now_ms;
                     spouse_far_since_ms_ = 0u;
                     nax::Logger::instance().info(
@@ -19652,18 +19789,21 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                 }
             }
         } else if (auto_catchup_backoff_until_ms_ != 0u && now_ms < auto_catchup_backoff_until_ms_) {
-            if (dist_to_player_m >= 0.0f && dist_to_player_m <= 38.0f) {
+            if (have_valid_local_dist && dist_to_player_m <= 22.0f) {
                 auto_catchup_backoff_until_ms_ = 0u;
                 auto_catchup_had_recent_respawn_ = false;
+                auto_catchup_consecutive_warps_ = 0u;
+                last_auto_warp_dist_m_ = -1.0f;
             }
         } else {
             const SpouseCatchUpWarpEval wev = evaluate_spouse_catchup_warp(win);
             if (!wev.is_far) {
                 spouse_far_since_ms_ = 0u;
                 auto_catchup_consecutive_warps_ = 0u;
+                last_auto_warp_dist_m_ = -1.0f;
                 // Only clear recent-respawn tracking when the spouse is confirmed physically nearby;
                 // do NOT wipe it during the 6000ms post-summon settle grace or invalid distance ticks.
-                if (have_spouse_pos && dist_to_player_m >= 0.0f && dist_to_player_m <= 38.0f) {
+                if (have_valid_local_dist && dist_to_player_m <= 22.0f) {
                     auto_catchup_had_recent_respawn_ = false;
                 }
             } else {
@@ -19671,19 +19811,28 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                     spouse_far_since_ms_ = now_ms;
                 }
                 if (wev.should_warp) {
-                    if (auto_catchup_consecutive_warps_ >= 2u) {
+                    // Only count consecutive stuck warps when the previous warp left her stuck at >=65% of the prior
+                    // distance (e.g. boss-arena barrier); normal sprinting/gliding warps keep succeeding without 30s stalls.
+                    const bool made_progress = have_valid_local_dist && last_auto_warp_dist_m_ > 0.0f &&
+                        (dist_to_player_m < last_auto_warp_dist_m_ * 0.65f);
+                    if (made_progress) {
+                        auto_catchup_consecutive_warps_ = 0u;
+                    }
+                    if (auto_catchup_consecutive_warps_ >= 3u) {
                         // Never escalate AutoCatchUp to fn_spawn(0)/fn_spawn(1) + leaveParty/FnOpenParty:
                         // despawn/respawn party churn causes ServerPlayer::logout (uiMode == 5) to hang on Quit to Desktop.
-                        // Back off for 30s cleanly when a boss-arena barrier or navmesh boundary holds her out.
-                        auto_catchup_backoff_until_ms_ = now_ms + 30000u;
+                        // Back off for 15s cleanly when a boss-arena barrier or navmesh boundary holds her out.
+                        auto_catchup_backoff_until_ms_ = now_ms + 15000u;
                         auto_catchup_had_recent_respawn_ = false;
                         auto_catchup_consecutive_warps_ = 0u;
+                        last_auto_warp_dist_m_ = -1.0f;
                         spouse_far_since_ms_ = 0u;
                         nax::Logger::instance().info(
-                            "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after 2 warps (restricted zone/barrier); backing off 30s without despawn.",
+                            "SummonSpouse [AutoCatchUp]: spouse remains %.1fm away after 3 warps (restricted zone/barrier); backing off 15s without despawn.",
                             static_cast<double>(dist_to_player_m));
                     } else if (request_summon_spouse(true, now_ms, true)) {
                         ++auto_catchup_consecutive_warps_;
+                        last_auto_warp_dist_m_ = have_valid_local_dist ? dist_to_player_m : -1.0f;
                         last_auto_warp_ms_ = now_ms;
                         spouse_far_since_ms_ = 0u;
                         nax::Logger::instance().info(
@@ -19793,6 +19942,7 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         if (player_veh_key != failed_auto_mount_vehicle_key_) {
             failed_auto_mount_spouse_key_ = 0;
             failed_auto_mount_vehicle_key_ = 0;
+            auto_mount_fail_count_ = 0;
         }
         if (player_veh_key == 0 || player_veh_key != auto_mounted_vehicle_key_) {
             auto_mounted_spouse_key_ = 0;
@@ -19808,8 +19958,9 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             return;
         }
 
+        // Allow up to 3 automatic mount attempts per vehicle (Wyvern mount/takeoff transitions can reject tick 0).
         const bool mount_already_failed = (failed_auto_mount_spouse_key_ == spouse_actor_key &&
-            failed_auto_mount_vehicle_key_ == player_veh_key);
+            failed_auto_mount_vehicle_key_ == player_veh_key && auto_mount_fail_count_ >= 3u);
         const bool already_auto_mounted = (auto_mounted_spouse_key_ == spouse_actor_key &&
             auto_mounted_vehicle_key_ == player_veh_key);
         // Only auto-mount when the spouse is actively following so a non-following spouse at home/after load is never yanked onto a mount.
@@ -20966,6 +21117,12 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     (was_auto_warp || was_silent_recovery) ? " [AutoCatchUp]" : "",
                     was_auto_warp ? "warped beside player" : "summoned",
                     fb.new_count, fb.actor_key);
+                // If a fresh manual Summon spawned her without completing the same-tick warp (detail == 0x54454C45),
+                // schedule one automatic 400ms follow-up warp so a single click reliably brings her beside Kliff.
+                if (!was_auto_warp && fb.detail == 0x54454C45u && pending_manual_summon_retries_ < 2u) {
+                    ++pending_manual_summon_retries_;
+                    pending_manual_summon_retry_ms_ = now_ms + 400u;
+                }
                 if (!was_auto_warp && !was_silent_recovery) {
                     pending_summon_banter_ = true;
                     pending_summon_banter_after_ms_ = now_ms + 900u;
@@ -20978,6 +21135,10 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().info("SummonSpouse: no active married spouse found for current character.");
             } else {
                 nax::Logger::instance().warn("SummonSpouse: failed on server shard (err=0x%X).", fb.detail);
+                if (!was_auto_warp && pending_manual_summon_retries_ < 2u) {
+                    ++pending_manual_summon_retries_;
+                    pending_manual_summon_retry_ms_ = now_ms + 400u;
+                }
             }
             continue;
         }
@@ -21375,6 +21536,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 spouse_mounted_vehicle_key_ = is_mount ? fb.new_count : 0u;
                 failed_auto_mount_spouse_key_ = 0;
                 failed_auto_mount_vehicle_key_ = 0;
+                auto_mount_fail_count_ = 0;
                 if (is_mount) {
                     auto_mounted_spouse_key_ = fb.actor_key;
                     auto_mounted_vehicle_key_ = fb.new_count;
@@ -21404,16 +21566,23 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 auto_mounted_vehicle_key_ = 0;
             } else if (fb.status == 4) {
                 if (is_mount) {
-                    failed_auto_mount_spouse_key_ = fb.actor_key;
-                    failed_auto_mount_vehicle_key_ = fb.new_count;
+                    if (failed_auto_mount_spouse_key_ == fb.actor_key &&
+                        failed_auto_mount_vehicle_key_ == fb.new_count) {
+                        if (auto_mount_fail_count_ < 255u) ++auto_mount_fail_count_;
+                    } else {
+                        failed_auto_mount_spouse_key_ = fb.actor_key;
+                        failed_auto_mount_vehicle_key_ = fb.new_count;
+                        auto_mount_fail_count_ = 1u;
+                    }
                 } else {
                     spouse_mounted_vehicle_key_ = 0u;
                     auto_mounted_spouse_key_ = 0;
                     auto_mounted_vehicle_key_ = 0;
                 }
                 nax::Logger::instance().warn(
-                    "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X).",
-                    is_mount ? "mount" : "dismount", fb.new_count, fb.detail);
+                    "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X attempt=%u).",
+                    is_mount ? "mount" : "dismount", fb.new_count, fb.detail,
+                    static_cast<unsigned>(is_mount ? auto_mount_fail_count_ : 0u));
             }
             continue;
         }
@@ -22451,7 +22620,8 @@ bool SpouseJobsBridge::fire_spouse_banter(
     if (is_cutscene_or_dialogue_suppressed(now_ms, !force_ignore_cooldown)) {
         return false;
     }
-    if (!cfg.enable_native_voice_barks && !cfg.enable_custom_banter) {
+    const bool custom_voice_enabled = cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
+    if (!cfg.enable_native_voice_barks && !cfg.enable_custom_banter && !custom_voice_enabled) {
         return false;
     }
     if (!force_ignore_cooldown && !banter_scheduler_.can_trigger(ev, now_ms, cfg.banter_cooldown_seconds)) {
@@ -22513,12 +22683,12 @@ bool SpouseJobsBridge::fire_spouse_banter(
     uint32_t custom_wav_ms = 0;
 
     // 1. Optional custom voiced banter pack (.wav in NaxSpouseVoices\): takes priority over generic vanilla barks
-    // whenever a matching .wav clip exists for this spouse/event, pairing spoken audio + subtitle + real-time lip-sync.
+    // whenever a matching .wav clip exists for this spouse/event, even when the Subtitle Banter Bar is turned off.
     BanterSelection pre_sel{};
     bool have_pre_sel = false;
     const SpouseEmotion live_emo = cfg.enable_companion_mind ? last_mind_emotion_ : SpouseEmotion::Calm;
     const bool use_mood_banter = cfg.enable_companion_mind;
-    if (cfg.enable_custom_banter && cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u) {
+    if (cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u) {
         pre_sel = banter_scheduler_.pick_line(
             ev, spouse.spouse_char_idx, raw_name, effective_witch_banter, spouse_following_, seed, live_emo, use_mood_banter);
         have_pre_sel = pre_sel.valid;
@@ -22558,21 +22728,38 @@ bool SpouseJobsBridge::fire_spouse_banter(
                     }
                 }
             }
+            if (wav_path.empty() && forced_voice_folder != nullptr && forced_voice_folder[0] != L'\0' &&
+                logged_missing_voice_folder_ != forced_voice_folder) {
+                std::wstring check_dir = voices_dir_;
+                if (!check_dir.empty() && check_dir.back() != L'\\' && check_dir.back() != L'/') {
+                    check_dir.push_back(L'\\');
+                }
+                check_dir.append(forced_voice_folder);
+                const DWORD attrs = GetFileAttributesW(check_dir.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    logged_missing_voice_folder_ = forced_voice_folder;
+                    nax::Logger::instance().warn(
+                        "SpouseBanter: selected WitchVoiceProfile='%s' but voice pack folder is not installed (install optional Nax-SpouseJobs-VoicePack zip into bin64\\NaxSpouseVoices\\).",
+                        witch_voice_profile_name(cfg.witch_voice_profile));
+                }
+            }
             if (!wav_path.empty() &&
                 spouse_voice_player().play_wav_file(wav_path, cfg.custom_voice_volume_percent, now_ms, custom_wav_ms)) {
                 played_custom_voice = true;
-                const uint32_t reading_ms = BanterScheduler::compute_display_duration_ms(
-                    voiced_sel.text, cfg.banter_subtitle_duration_seconds);
-                const uint32_t dur_ms = std::clamp<uint32_t>(
-                    std::max<uint32_t>(reading_ms, custom_wav_ms + 750u), 2500u, 20000u);
-                const std::string speaker = format_speaker_display_name(raw_name, is_witch);
-                banter_overlay_.show_line(
-                    speaker,
-                    voiced_sel.text,
-                    dur_ms,
-                    static_cast<uint8_t>(cfg.banter_subtitle_opacity),
-                    cfg.banter_subtitle_bottom_offset_px);
-                showed_custom = true;
+                if (cfg.enable_custom_banter) {
+                    const uint32_t reading_ms = BanterScheduler::compute_display_duration_ms(
+                        voiced_sel.text, cfg.banter_subtitle_duration_seconds);
+                    const uint32_t dur_ms = std::clamp<uint32_t>(
+                        std::max<uint32_t>(reading_ms, custom_wav_ms + 750u), 2500u, 20000u);
+                    const std::string speaker = format_speaker_display_name(raw_name, is_witch);
+                    banter_overlay_.show_line(
+                        speaker,
+                        voiced_sel.text,
+                        dur_ms,
+                        static_cast<uint8_t>(cfg.banter_subtitle_opacity),
+                        cfg.banter_subtitle_bottom_offset_px);
+                    showed_custom = true;
+                }
             }
         }
     }
@@ -22580,7 +22767,11 @@ bool SpouseJobsBridge::fire_spouse_banter(
     // 2. Native vanilla voiced bark (real recorded voice lines via ClientAIDialogPlayer::play) when no custom voice clip played.
     // Never fire generic vanilla AIDialogType buckets on AffectionKiss: Crimson Desert has no romantic kiss voice bucket,
     // so generic Thank/CheerUp mentor lines ("There is still so much for you to learn") break immersion and fight kiss lips.
-    if (!played_custom_voice && ev != BanterEvent::AffectionKiss &&
+    // Also skip vanilla barks when the user explicitly overrode WitchVoiceProfile and has custom subtitles enabled,
+    // so vanilla lines never suppress the chosen [Witch] banter lines when the optional VoicePack is not installed.
+    const bool suppress_vanilla_for_witch_override =
+        (forced_voice_folder != nullptr && cfg.enable_custom_banter);
+    if (!played_custom_voice && !suppress_vanilla_for_witch_override && ev != BanterEvent::AffectionKiss &&
         cfg.enable_native_voice_barks && syms_.can_play_native_voice_barks()) {
         probe_spouse_native_dialog_types_once(spouse.self_player, spouse.spouse_actor, spouse.spouse_char_idx);
         const auto& preferred = native_dialog_pool_.by_event[static_cast<size_t>(ev)];
@@ -22623,10 +22814,12 @@ bool SpouseJobsBridge::fire_spouse_banter(
     if (played_voice || played_custom_voice || showed_custom) {
         banter_scheduler_.mark_triggered(ev, now_ms);
         nax::Logger::instance().info(
-            "SpouseBanter [%s]: charIdx=%u witch=%d voice=%d customVoice=%d custom=%d (wav=%ums).",
+            "SpouseBanter [%s]: charIdx=%u witch=%d effWitch=%d profile=%s voice=%d customVoice=%d custom=%d (wav=%ums).",
             banter_event_key(ev),
             static_cast<unsigned>(spouse.spouse_char_idx),
             is_witch ? 1 : 0,
+            effective_witch_banter ? 1 : 0,
+            witch_voice_profile_name(cfg.witch_voice_profile),
             played_voice ? 1 : 0,
             played_custom_voice ? 1 : 0,
             showed_custom ? 1 : 0,
@@ -26882,7 +27075,7 @@ bool SpouseJobsBridge::request_kiss_spouse(const SpouseJobsConfig& cfg, uint64_t
 
 void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
     last_cfg_witch_school_override_ = cfg.witch_school_override;
-    const bool need_voice_lip_sync = cfg.enable_banter && cfg.enable_custom_banter &&
+    const bool need_voice_lip_sync = cfg.enable_banter &&
         cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
     const bool need_witch_cast_pose = cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
         cfg.spouse_combat_mode == SpouseCombatMode::Fight;
@@ -27424,7 +27617,10 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
         auto_catchup_backoff_until_ms_ = 0u;
         auto_catchup_had_recent_respawn_ = false;
         auto_catchup_consecutive_warps_ = 0u;
+        last_auto_warp_dist_m_ = -1.0f;
         spouse_far_since_ms_ = 0u;
+        pending_manual_summon_retry_ms_ = 0u;
+        pending_manual_summon_retries_ = 0u;
         pending_gear_resummon_after_ms_ = 0u;
         pending_gear_resummon_auto_follow_ = false;
         // Never post server actor commands during uiMode == 5 Logout: racing fn_server_actor_despawn or party leave

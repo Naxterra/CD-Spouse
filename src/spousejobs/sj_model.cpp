@@ -982,12 +982,13 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
     uint32_t variant_index) noexcept {
     WitchSpellVfxSet out{};
     if (kind == WitchSpellKind::Heal || kind == WitchSpellKind::Buff) {
-        // Golden restorative / protective aura in hands -> traveling mote -> radiant heal/shield burst.
+        // Golden restorative / protective burst in hands -> traveling mote -> radiant heal/shield burst.
+        // Avoid infinite _switch_01 keys (1000097) in free world space so no spell aura lingers after combat.
         out.conjure_key = 1000578u;           // fx_glow_aura_b_aura1
         out.conjure_secondary_key = 1000523u; // fx_cc_heal_b_gpu3
         out.projectile_key = 1000578u;        // fx_glow_aura_b_aura1
         out.impact_key = (kind == WitchSpellKind::Heal) ? 1000523u : 1000578u;
-        out.impact_secondary_key = (kind == WitchSpellKind::Heal) ? 1000578u : 1000097u; // fx_common_aura_b_switch_01
+        out.impact_secondary_key = (kind == WitchSpellKind::Heal) ? 1000578u : 1000523u;
         out.conjure_scale = 1.15f;
         out.projectile_scale = 1.05f;
         out.impact_scale = 1.45f;
@@ -1023,9 +1024,9 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
                 out.impact_scale = is_aoe ? 1.65f : 1.45f;
                 out.arc_height_m = is_aoe ? 0.55f : 0.28f;
             } else {
-                // Electric violet/cyan conjure -> lightning arc -> detonation + shock burst (zero ground-candle orbs).
+                // Electric violet/cyan conjure -> lightning arc -> detonation + shock burst (zero looping _switch keys).
                 out.conjure_key = 1001676u;           // fx_lightning_cast_b_cast2
-                out.conjure_secondary_key = 1000097u; // fx_common_aura_b_switch_01
+                out.conjure_secondary_key = 1000052u; // CC_Shock_Hit2
                 out.projectile_key = 1001676u;        // fx_lightning_cast_b_cast2
                 out.impact_key = 1000681u;            // fx_lightning_exp_d_exp5
                 out.impact_secondary_key = 1000052u;  // CC_Shock_Hit2
@@ -1050,14 +1051,15 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
 
         case WitchSchool::Modesty: // Lyseleah: Abyss / Witch (Hexe)
         default:
-            out.conjure_key = 1001353u;           // fx_Battle_Hexe_Purple_Bomb_wait1
-            out.conjure_secondary_key = 1001054u; // fx_abyss_hand_cannon_casting
+            // Avoid infinite looping _wait1 (1001353) and giant persistent cube-cloud _casting (1001054) keys.
+            out.conjure_key = 1001421u;           // fx_object_projectile_c_hexe1
+            out.conjure_secondary_key = 1001676u; // fx_lightning_cast_b_cast2 (violet/abyssal spark)
             out.projectile_key = 1001421u;        // fx_object_projectile_c_hexe1
             out.impact_key = 1001339u;            // fx_blackhole_exp_a_exp1
             out.impact_secondary_key = is_aoe ? 1000135u : 1001339u; // fx_blackhole_exp_a_exp5_big
-            out.conjure_scale = 1.35f;
-            out.projectile_scale = is_aoe ? 1.55f : 1.38f;
-            out.impact_scale = is_aoe ? 1.72f : 1.48f;
+            out.conjure_scale = 1.15f;
+            out.projectile_scale = is_aoe ? 1.40f : 1.25f;
+            out.impact_scale = is_aoe ? 1.55f : 1.38f;
             out.arc_height_m = 0.35f;
             break;
     }
@@ -1552,7 +1554,7 @@ SpouseCatchUpWarpEval evaluate_spouse_catchup_warp(const SpouseCatchUpWarpInput&
     uint64_t required_dwell_ms = 0u;
     if (!in.spouse_client_loaded) {
         out.is_far = true;
-        required_dwell_ms = in.in_combat ? 400u : 900u;
+        required_dwell_ms = in.in_combat ? 400u : 700u;
     } else {
         // A loaded client actor inside ActorManager is already within the streamed bubble;
         // readings > 1000m (e.g. 9885m/11319m when ClientMovementActorComponent + 0xB4 has stale/zero sector_x/sector_z)
@@ -1561,12 +1563,12 @@ SpouseCatchUpWarpEval evaluate_spouse_catchup_warp(const SpouseCatchUpWarpInput&
         if (!std::isfinite(in.distance_m) || in.distance_m < 0.0f || in.distance_m > 1000.0f) {
             return out;
         }
-        const float dist_thresh_m = in.in_combat ? 24.0f : 38.0f;
+        const float dist_thresh_m = in.in_combat ? 18.0f : 22.0f;
         if (in.distance_m <= dist_thresh_m) {
             return out;
         }
         out.is_far = true;
-        required_dwell_ms = in.in_combat ? 500u : 1400u;
+        required_dwell_ms = in.in_combat ? 400u : 800u;
     }
 
     if (in.far_since_ms == 0u || in.now_ms < in.far_since_ms) {
@@ -1575,7 +1577,7 @@ SpouseCatchUpWarpEval evaluate_spouse_catchup_warp(const SpouseCatchUpWarpInput&
     if ((in.now_ms - in.far_since_ms) < required_dwell_ms) {
         return out;
     }
-    const uint64_t warp_throttle_ms = in.in_combat ? 2200u : 4500u;
+    const uint64_t warp_throttle_ms = in.in_combat ? 1800u : 2500u;
     if (in.last_warp_ms != 0u && in.now_ms >= in.last_warp_ms && (in.now_ms - in.last_warp_ms) < warp_throttle_ms) {
         return out;
     }
