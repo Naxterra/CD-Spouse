@@ -42,13 +42,7 @@ struct CharacterJobRecord {
     std::string store_name;
 };
 
-enum class WitchSchool : uint8_t {
-    None = 0u,
-    Power = 1u,    // Crimson Desert Witch of Power (Fire)
-    Wisdom = 2u,   // Hernand Witch of Wisdom (Frost & Lightning)
-    Goodness = 3u, // Pailune Witch of Goodness (Wind & Restoration)
-    Modesty = 4u,  // Demeniss Witch of Modesty (Abyss & Protection)
-};
+// WitchSchool is defined in sj_aura.h (included via sj_config.h).
 
 enum class WitchSpellKind : uint8_t {
     None = 0u,

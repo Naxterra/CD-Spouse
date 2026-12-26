@@ -1,7 +1,11 @@
 #pragma once
 
+#include "sj_aura.h"
+
+#include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nax::sj {
 
@@ -76,7 +80,16 @@ struct SpouseJobsConfig {
     bool enable_witch_combat_magic = true;
     WitchSchoolOverride witch_school_override = WitchSchoolOverride::Auto;
     bool witch_magic_blessing_player = true;
-    bool witch_ambient_aura_idle = true;    // true = always-on silent ambient aura (pauses in cutscenes/kisses); false = combat-only
+    bool witch_ambient_aura_idle = false;   // Legacy toggle synced with aura_mode (kept for INI compatibility)
+    uint32_t witch_ambient_aura_key = 0u;   // Legacy EffectInfo key override (preserved cleanly on load; never overwrites 3-layer keys)
+    uint32_t witch_ambient_aura_scale = 25u; // Legacy scale (%) kept for INI compatibility
+
+    // v2.4.0 Per-Element 3-Layer Native Visual Aura System
+    AuraMode aura_mode = AuraMode::CombatOnly;
+    uint32_t aura_scale_percent = 100u;     // 25..200 (%): global scale multiplier across all 3 aura layers
+    uint32_t aura_hand_pulse_ms = 900u;     // 350..3000 (ms): rate limit for optional LeftHand/RightHand one-shot accents
+    std::array<AuraSchoolProfile, kAuraSchoolCount> aura_profiles = default_aura_profiles();
+    std::vector<uint32_t> aura_blacklisted_keys{};
     uint32_t witch_magic_cooldown_seconds = 5u;
     uint32_t witch_divine_power_percent = 160u; // 100..250: scales Witch spell power, cast speed, AoE, and bonus pulses
     uint32_t witch_power_spell_key = 0u;    // 0 = auto-discover Fire spell from SkillInfo

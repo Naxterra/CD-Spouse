@@ -805,8 +805,21 @@ def run_all(exe_path: str, name_filter: str = "") -> int:
         assert_in_code(rip_rel(code, cva, o_vfx1 + 0x07, 1, 5), "fn_effect_desc_ctor")
         assert_writable(rip_rel(code, cva, o_vfx1 + 0x11, 3, 7), "g_effect_info_mgr")
         assert_in_code(rip_rel(code, cva, o_vfx1 + 0x18, 1, 5), "fn_get_effect_info_by_idx")
-        assert_in_code(rip_rel(code, cva, o_vfx1 + 0x35, 1, 5), "fn_effect_desc_init_from_info")
+        rva_init = rip_rel(code, cva, o_vfx1 + 0x35, 1, 5)
+        assert_in_code(rva_init, "fn_effect_desc_init_from_info")
         assert_in_code(rip_rel(code, cva, o_vfx1 + 0x5C, 1, 5), "fn_effect_desc_set_transform")
+        # Verify native ApplyEffectModifyParam (0xC6EDC0) and empty emitter string inside EffectDescInitFromInfo.
+        off_init = rva_init - cva
+        mod_hits = []
+        for off in range(off_init + 0x330, off_init + 0x3A0 - 0x17 + 1):
+            if (
+                code[off : off + 3] == bytes.fromhex("4C 8D 05")
+                and code[off + 7 : off + 0x13] == bytes.fromhex("48 8D 53 04 48 8D 8F 88 00 00 00 E8")
+            ):
+                mod_hits.append(off)
+        assert len(mod_hits) == 1, f"Expected 1 ApplyEffectModifyParam call in EffectDescInitFromInfo, found {len(mod_hits)}"
+        assert_in_module(rip_rel(code, cva, mod_hits[0], 3, 7), "g_effect_empty_emitter_name")
+        assert_in_code(rip_rel(code, cva, mod_hits[0] + 0x12, 1, 5), "fn_apply_effect_modify_param")
 
         o_vfx2 = find_unique(
             code, cva,
@@ -838,6 +851,31 @@ def run_all(exe_path: str, name_filter: str = "") -> int:
         assert code[o_vfx4 + 0x36] == 0xE8
         assert_in_code(rip_rel(code, cva, o_vfx4 + 0x19, 1, 5), "fn_effect_vec_grow_50")
         assert_in_code(rip_rel(code, cva, o_vfx4 + 0x36, 1, 5), "fn_effect_desc_move_ctor")
+
+        o_tci = find_unique(
+            code, cva,
+            "41 B9 FF FF 02 00 41 B8 01 00 00 00 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "90 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "C7 85 20 01 00 00 F1 87 05 FF C7 44 24 60 00 14 FF FF"
+        )
+        assert code[o_tci + 0x1A] == 0xE8
+        assert_in_code(rip_rel(code, cva, o_tci + 0x1A, 1, 5), "fn_intern_indexed_string")
+
+        o_vtc = find_unique(
+            code, cva,
+            "44 89 45 A0 48 8D 15 ?? ?? ?? ?? 48 89 54 24 78 89 5D A8 89 45 AC "
+            "48 8D 1D ?? ?? ?? ?? 48 89 5D B0"
+        )
+        assert code[o_vtc + 0x04 : o_vtc + 0x07] == bytes.fromhex("48 8D 15")
+        assert_in_module(rip_rel(code, cva, o_vtc + 0x04, 3, 7), "vt_material_param_color")
+
+        o_vtf = find_unique(
+            code, cva,
+            "4C 89 7D 08 44 89 7D 10 4C 8D 35 ?? ?? ?? ?? 4C 89 75 E8 "
+            "C5 FA 11 75 18 C5 7A 11 45 1C"
+        )
+        assert code[o_vtf + 0x08 : o_vtf + 0x0B] == bytes.fromhex("4C 8D 35")
+        assert_in_module(rip_rel(code, cva, o_vtf + 0x08, 3, 7), "vt_material_param_float")
 
     def test_witch_native_anim_aobs_resolve_uniquely():
         o_na1 = find_unique(

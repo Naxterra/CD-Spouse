@@ -805,7 +805,7 @@ TEST_CASE(hub_delta_commands_toggle_step_and_hotkey_assign_preserve_concurrent_s
     REQUIRE(nax::sj::apply_hub_step_field(cfg, 0, -1));
     REQUIRE(cfg.banter_cooldown_seconds == orig_banter_cd);
     REQUIRE(!nax::sj::apply_hub_step_field(cfg, 0, 0));
-    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 11, +1));
+    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 14, +1));
 
     // Optional slot cannot steal ToggleMenu's active chord (default Ctrl+F2 or custom Alt+F8).
     const uint32_t ctrl_f2 = nax::sj::parse_hotkey_value("Ctrl+F2", 0);
@@ -3016,15 +3016,15 @@ TEST_CASE(witch_void_embrace_stays_grounded_exposes_whisper_window_and_banter_ha
     REQUIRE(!rt.enable_kiss_whispers);
 }
 
-TEST_CASE(witch_aura_defaults_always_on_toggles_and_strips_projectile_orbs) {
+TEST_CASE(witch_aura_defaults_combat_only_toggles_and_strips_projectile_orbs) {
     auto cfg = nax::sj::default_config();
+    REQUIRE(!cfg.witch_ambient_aura_idle);
+    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
     REQUIRE(cfg.witch_ambient_aura_idle);
+    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
+    REQUIRE(rt.witch_ambient_aura_idle);
     REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
     REQUIRE(!cfg.witch_ambient_aura_idle);
-    const auto rt = nax::sj::parse_config_text(nax::sj::serialize_config(cfg));
-    REQUIRE(!rt.witch_ambient_aura_idle);
-    REQUIRE(nax::sj::apply_hub_toggle_field(cfg, 31));
-    REQUIRE(cfg.witch_ambient_aura_idle);
 
     for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
                               nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {
@@ -3293,6 +3293,344 @@ TEST_CASE(hostile_combat_target_requires_direct_aggro_and_excludes_allies_and_de
     nax::sj::HostileTargetCheck gimmick_actor = hostile;
     gimmick_actor.actor_type = 7u;
     REQUIRE(!nax::sj::should_accept_hostile_combat_target(gimmick_actor));
+}
+
+TEST_CASE(aura_default_profiles_low_anchored_distinct_and_blacklist_clean) {
+    const auto profiles = nax::sj::default_aura_profiles();
+    const std::vector<uint32_t> empty_bl{};
+    for (int s = 0; s < static_cast<int>(nax::sj::kAuraSchoolCount); ++s) {
+        const auto school = nax::sj::aura_index_to_witch_school(s);
+        const auto& prof = profiles[static_cast<size_t>(s)];
+        // Layer 1: Hem / Ground (0.05..0.15m total Y)
+        const float y1 = nax::sj::aura_anchor_base_y(prof.layers[0].anchor) + prof.layers[0].offset_y;
+        REQUIRE(prof.layers[0].anchor == nax::sj::AuraAnchor::Ground);
+        REQUIRE(y1 >= 0.05f && y1 <= 0.15f);
+        // Layer 2: Rising Ambient (0.25..0.50m total Y)
+        const float y2 = nax::sj::aura_anchor_base_y(prof.layers[1].anchor) + prof.layers[1].offset_y;
+        REQUIRE(prof.layers[1].anchor == nax::sj::AuraAnchor::LowerSpine);
+        REQUIRE(y2 >= 0.25f && y2 <= 0.50f);
+        // Layer 3: GroundSigil default (0.02..0.05m total Y, actor-attached, zero floating leaks)
+        const float y3 = nax::sj::aura_anchor_base_y(prof.layers[2].anchor) + prof.layers[2].offset_y;
+        REQUIRE(prof.layers[2].anchor == nax::sj::AuraAnchor::GroundSigil);
+        REQUIRE(!nax::sj::is_hand_aura_anchor(prof.layers[2].anchor));
+        REQUIRE(y3 >= 0.02f && y3 <= 0.05f);
+        // Layer 1 defaults to 1000905 (Soul Knight Aura) with each school's signature target RGB color;
+        // Layers 2 and 3 default disabled (0) so only the clean Soul Knight aura renders out of the box.
+        REQUIRE(prof.layers[0].effect_key == 1000905u);
+        REQUIRE(prof.layers[0].tint_rgb != nax::sj::kAuraTintNative);
+        REQUIRE(prof.layers[1].effect_key == 0u);
+        REQUIRE(prof.layers[2].effect_key == 0u);
+        for (size_t l = 0; l < nax::sj::kAuraLayerCount; ++l) {
+            REQUIRE(!nax::sj::is_aura_effect_blacklisted(prof.layers[l].effect_key, empty_bl));
+        }
+        // Curated candidate tables also never contain built-in blacklisted keys.
+        size_t cnt = 0;
+        const auto* cands = nax::sj::aura_candidates_for_school(school, cnt);
+        REQUIRE(cands != nullptr && cnt >= 5u);
+        REQUIRE(cands[0].effect_key == 1000905u);
+        for (size_t i = 0; i < cnt; ++i) {
+            REQUIRE(!nax::sj::is_builtin_blacklisted_aura_key(cands[i].effect_key));
+        }
+    }
+    // Engulfing burn fireballs must be permanently blacklisted.
+    REQUIRE(nax::sj::is_builtin_blacklisted_aura_key(1000028u));
+    REQUIRE(nax::sj::is_builtin_blacklisted_aura_key(1000023u));
+    // All four Witch schools must carry distinct default target RGB colors.
+    for (size_t a = 0; a < nax::sj::kAuraSchoolCount; ++a) {
+        for (size_t b = a + 1u; b < nax::sj::kAuraSchoolCount; ++b) {
+            REQUIRE(profiles[a].layers[0].tint_rgb != profiles[b].layers[0].tint_rgb);
+        }
+    }
+}
+
+TEST_CASE(aura_config_ini_roundtrip_and_legacy_key_compatibility) {
+    auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.aura_mode == nax::sj::AuraMode::CombatOnly);
+    REQUIRE(cfg.aura_scale_percent == 100u);
+    REQUIRE(cfg.aura_hand_pulse_ms == 900u);
+
+    // Hub steppers 11 (AuraMode), 12 (AuraScalePercent), 13 (AuraHandPulseMs).
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 11, +1));
+    REQUIRE(cfg.aura_mode == nax::sj::AuraMode::Off);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 11, +1));
+    REQUIRE(cfg.aura_mode == nax::sj::AuraMode::AlwaysOn);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 12, +1));
+    REQUIRE(cfg.aura_scale_percent == 105u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 13, -1));
+    REQUIRE(cfg.aura_hand_pulse_ms == 800u);
+
+    // Customize a layer (including custom RGB tint) and blacklist a bad key, then verify exact INI round-trip.
+    cfg.aura_profiles[1].layers[2].effect_key = 1000846u;
+    cfg.aura_profiles[1].layers[2].anchor = nax::sj::AuraAnchor::LeftHand;
+    cfg.aura_profiles[1].layers[2].offset_x = 0.14f;
+    cfg.aura_profiles[1].layers[2].offset_y = -0.04f;
+    cfg.aura_profiles[1].layers[2].offset_z = 0.06f;
+    cfg.aura_profiles[1].layers[2].scale_pct = 35u;
+    cfg.aura_profiles[1].layers[2].tint_rgb = 0xC82896u;
+    REQUIRE(nax::sj::add_unique_aura_blacklist_key(cfg.aura_blacklisted_keys, 1000999u));
+
+    const std::string ini = nax::sj::serialize_config(cfg);
+    REQUIRE(ini.find("[Aura]") != std::string::npos);
+    REQUIRE(ini.find("AuraMode=AlwaysOn") != std::string::npos);
+    REQUIRE(ini.find("AuraWisdomL3Key=1000846") != std::string::npos);
+    REQUIRE(ini.find("AuraWisdomL3Anchor=LeftHand") != std::string::npos);
+    REQUIRE(ini.find("AuraWisdomL3Tint=C82896") != std::string::npos);
+    REQUIRE(ini.find("AuraBlacklistedKeys=1000999") != std::string::npos);
+
+    const auto rt = nax::sj::parse_config_text(ini);
+    REQUIRE(rt.aura_mode == nax::sj::AuraMode::AlwaysOn);
+    REQUIRE(rt.aura_scale_percent == 105u);
+    REQUIRE(rt.aura_hand_pulse_ms == 800u);
+    REQUIRE(rt.aura_profiles[1].layers[2] == cfg.aura_profiles[1].layers[2]);
+    REQUIRE(nax::sj::is_aura_effect_blacklisted(1000999u, rt.aura_blacklisted_keys));
+
+    // Legacy INI migration: WitchAmbientAuraIdle=1 maps to AlwaysOn when AuraMode is absent,
+    // and legacy WitchAmbientAuraKey=1000846 never crashes or overwrites user-tuned 3-layer keys.
+    const auto legacy_only = nax::sj::parse_config_text(
+        "[Combat]\nWitchAmbientAuraIdle=1\nWitchAmbientAuraKey=1000846\nWitchAmbientAuraScale=35\n");
+    REQUIRE(legacy_only.aura_mode == nax::sj::AuraMode::AlwaysOn);
+    REQUIRE(legacy_only.witch_ambient_aura_key == 1000846u);
+    REQUIRE(legacy_only.aura_profiles[0].layers[0].effect_key == nax::sj::default_aura_layer_config(nax::sj::WitchSchool::Power, 0u).effect_key);
+
+    const auto mixed = nax::sj::parse_config_text(
+        "[Combat]\nWitchAmbientAuraIdle=1\nWitchAmbientAuraKey=1000846\n"
+        "[Aura]\nAuraMode=Off\nAuraPowerL1Key=1002031\n");
+    REQUIRE(mixed.aura_mode == nax::sj::AuraMode::Off);
+    REQUIRE(!mixed.witch_ambient_aura_idle);
+    REQUIRE(mixed.aura_profiles[0].layers[0].effect_key == 1002031u);
+
+    const auto always_only = nax::sj::parse_config_text("[Aura]\nAuraMode=AlwaysOn\n");
+    REQUIRE(always_only.aura_mode == nax::sj::AuraMode::AlwaysOn);
+    REQUIRE(always_only.witch_ambient_aura_idle);
+}
+
+TEST_CASE(aura_layer_plan_enforces_modes_school_resolution_and_all_suppressions) {
+    nax::sj::AuraEvalInput in{};
+    in.mod_enabled = true;
+    in.spouse_present = true;
+    in.effective_school = nax::sj::WitchSchool::Wisdom;
+    // Enable all 3 layers on Wisdom explicitly to exercise full 3-layer gating logic.
+    in.profiles[1].layers[1].effect_key = 1001509u;
+    in.profiles[1].layers[2].effect_key = 1000592u;
+    in.mode = nax::sj::AuraMode::Off;
+    {
+        const auto p = nax::sj::evaluate_aura_layer_plan(in);
+        REQUIRE(!p.any_active);
+        REQUIRE(!p.layers[0].want_active && !p.layers[1].want_active && !p.layers[2].want_active);
+    }
+
+    // CombatOnly: off while exploring, active in combat.
+    in.mode = nax::sj::AuraMode::CombatOnly;
+    in.in_combat = false;
+    REQUIRE(!nax::sj::evaluate_aura_layer_plan(in).any_active);
+    in.in_combat = true;
+    {
+        const auto p = nax::sj::evaluate_aura_layer_plan(in);
+        REQUIRE(p.any_active);
+        REQUIRE(p.layers[0].want_active && p.layers[1].want_active && p.layers[2].want_active);
+    }
+
+    // AlwaysOn while running (not stationary, not in combat): L1 + L2 active, L3 suppressed.
+    in.mode = nax::sj::AuraMode::AlwaysOn;
+    in.in_combat = false;
+    in.is_casting = false;
+    in.is_stationary_idle = false;
+    {
+        const auto p = nax::sj::evaluate_aura_layer_plan(in);
+        REQUIRE(p.layers[0].want_active && p.layers[1].want_active && !p.layers[2].want_active);
+    }
+    // Stationary idle enables Layer 3 accent.
+    in.is_stationary_idle = true;
+    REQUIRE(nax::sj::evaluate_aura_layer_plan(in).layers[2].want_active);
+
+    // Optional LeftHand/RightHand anchors on ANY layer (L1/L2/L3) must stay off while moving in combat.
+    in.profiles[1].layers[0].anchor = nax::sj::AuraAnchor::RightHand;
+    in.profiles[1].layers[2].anchor = nax::sj::AuraAnchor::LeftHand;
+    in.is_stationary_idle = false;
+    in.in_combat = true;
+    in.is_casting = false;
+    {
+        const auto p = nax::sj::evaluate_aura_layer_plan(in);
+        REQUIRE(!p.layers[0].want_active);
+        REQUIRE(!p.layers[2].want_active);
+    }
+    in.is_casting = true;
+    {
+        const auto p = nax::sj::evaluate_aura_layer_plan(in);
+        REQUIRE(p.layers[0].want_active && p.layers[0].is_hand_oneshot);
+        REQUIRE(p.layers[2].want_active && p.layers[2].is_hand_oneshot);
+    }
+    // Low scale floor (5% layer scale at 50% global scale) clamps cleanly to 0.05f.
+    in.global_scale_pct = 50u;
+    in.profiles[1].layers[1].scale_pct = 5u;
+    REQUIRE(nax::sj::evaluate_aura_layer_plan(in).layers[1].effective_scale >= 0.049f);
+    REQUIRE(nax::sj::evaluate_aura_layer_plan(in).layers[1].effective_scale <= 0.051f);
+
+    // Every hard suppression flag must disable all 3 layers cleanly (even during Tuner preview).
+    in.tuner_preview_active = true;
+    in.tuner_school = nax::sj::WitchSchool::Power;
+    in.tuner_layer_idx = 0u;
+    REQUIRE(nax::sj::evaluate_aura_layer_plan(in).layers[0].want_active);
+    REQUIRE(!nax::sj::evaluate_aura_layer_plan(in).layers[1].want_active); // isolated preview
+
+    auto check_suppressed = [&](auto mutator) {
+        auto copy = in;
+        mutator(copy);
+        const auto p = nax::sj::evaluate_aura_layer_plan(copy);
+        REQUIRE(!p.any_active);
+        REQUIRE(!p.layers[0].want_active && !p.layers[1].want_active && !p.layers[2].want_active);
+    };
+    check_suppressed([](auto& x) { x.suppressed_cutscene = true; });
+    check_suppressed([](auto& x) { x.suppressed_riding = true; });
+    check_suppressed([](auto& x) { x.suppressed_romance = true; });
+    check_suppressed([](auto& x) { x.suppressed_wardrobe = true; });
+    check_suppressed([](auto& x) { x.spouse_present = false; });
+    check_suppressed([](auto& x) { x.mod_enabled = false; });
+}
+
+TEST_CASE(aura_sync_ops_detaches_old_key_first_and_reattaches_shared_surviving_layers) {
+    // Scenario 1: Layer 1 and Layer 2 share key 1000343; Layer 1 switches to 1002031.
+    // Engine FnClientRemoveEffect removes all matching key 1000343 entries, so Layer 2 MUST re-attach.
+    std::array<nax::sj::AuraAttachedLayerState, nax::sj::kAuraLayerCount> cur{};
+    cur[0] = {true, 1000343u, nax::sj::AuraAnchor::Ground, 0.0f, 0.08f, 0.0f, 0.22f};
+    cur[1] = {true, 1000343u, nax::sj::AuraAnchor::LowerSpine, 0.0f, 0.35f, 0.0f, 0.18f};
+    cur[2] = {true, 1000463u, nax::sj::AuraAnchor::GroundSigil, 0.0f, 0.03f, 0.0f, 0.20f};
+
+    nax::sj::AuraLayerPlan plan{};
+    plan.any_active = true;
+    plan.layers[0] = {true, 1002031u, nax::sj::AuraAnchor::Ground, 0.0f, 0.08f, 0.0f, 0.22f, nax::sj::kAuraTintNative, false};
+    plan.layers[1] = {true, 1000343u, nax::sj::AuraAnchor::LowerSpine, 0.0f, 0.35f, 0.0f, 0.18f, nax::sj::kAuraTintNative, false};
+    plan.layers[2] = {true, 1000463u, nax::sj::AuraAnchor::GroundSigil, 0.0f, 0.03f, 0.0f, 0.20f, nax::sj::kAuraTintNative, false};
+
+    const auto ops = nax::sj::compute_aura_sync_ops(0x1111u, 0x1111u, cur, plan);
+    REQUIRE(!ops.host_changed);
+    REQUIRE(ops.remove_count == 1u);
+    REQUIRE(ops.remove_keys[0] == 1000343u);
+    REQUIRE(ops.detach_state_layer[0] && ops.attach_layer[0]);
+    REQUIRE(ops.detach_state_layer[1] && ops.attach_layer[1]);  // shared-key surviving layer re-attached!
+    REQUIRE(!ops.detach_state_layer[2] && !ops.attach_layer[2]); // untouched layer stays live!
+
+    // Scenario 2: Full suppression detaches all distinct keys once.
+    nax::sj::AuraLayerPlan empty_plan{};
+    const auto off_ops = nax::sj::compute_aura_sync_ops(0x1111u, 0x1111u, cur, empty_plan);
+    REQUIRE(off_ops.remove_count == 2u); // 1000343 deduplicated + 1000463
+    REQUIRE(off_ops.detach_state_layer[0] && off_ops.detach_state_layer[1] && off_ops.detach_state_layer[2]);
+    REQUIRE(!off_ops.attach_layer[0] && !off_ops.attach_layer[1] && !off_ops.attach_layer[2]);
+
+    // Scenario 3: Host actor despawned/swapped clears state without removing against stale host.
+    const auto swap_ops = nax::sj::compute_aura_sync_ops(0x1111u, 0x2222u, cur, plan);
+    REQUIRE(swap_ops.host_changed);
+    REQUIRE(swap_ops.remove_count == 0u);
+    REQUIRE(swap_ops.detach_state_layer[0] && swap_ops.detach_state_layer[1] && swap_ops.detach_state_layer[2]);
+    REQUIRE(swap_ops.attach_layer[0] && swap_ops.attach_layer[1] && swap_ops.attach_layer[2]);
+}
+
+TEST_CASE(aura_candidate_and_valid_key_steppers_skip_blacklisted_keys) {
+    const std::vector<uint32_t> sorted_valid = {1000097u, 1000100u, 1000200u, 1001054u, 1001353u, 1002000u, 1002397u};
+    const std::vector<uint32_t> user_bl = {1000200u};
+
+    // Forward from 1000100 skips user-blacklisted 1000200 and built-in 1001054/1001353 -> lands on 1002000.
+    REQUIRE(nax::sj::step_valid_effect_key(sorted_valid, 1000100u, +1, user_bl) == 1002000u);
+    // Forward from 1002000 skips built-in 1002397 and 1000097 -> wraps to 1000100.
+    REQUIRE(nax::sj::step_valid_effect_key(sorted_valid, 1002000u, +1, user_bl) == 1000100u);
+    // Backward from 1000100 wraps cleanly to 1002000.
+    REQUIRE(nax::sj::step_valid_effect_key(sorted_valid, 1000100u, -1, user_bl) == 1002000u);
+
+    // Candidate stepper skips user-blacklisted candidate cleanly and exposes real engine asset names.
+    const std::vector<uint32_t> cand_bl = {1002162u};
+    REQUIRE(nax::sj::step_aura_candidate_key(nax::sj::WitchSchool::Power, 1000905u, +1, cand_bl) == 1000196u);
+    REQUIRE(std::string(nax::sj::find_aura_engine_name(1000905u)) == "pafx_soulknight_aura_switch_02");
+    REQUIRE(std::string(nax::sj::find_aura_engine_name(1002162u)) == "fx_fire_c_tpl_fire1");
+    REQUIRE(std::string(nax::sj::find_aura_engine_name(1001610u)) == "fx_lightning_spark_loop_medium");
+    REQUIRE(std::string(nax::sj::find_aura_engine_name(0u)).empty());
+}
+
+TEST_CASE(aura_tint_hex_presets_and_sync_ops_reattach_on_color_change) {
+    REQUIRE(nax::sj::format_aura_tint_hex(nax::sj::kAuraTintNative) == "Native");
+    REQUIRE(nax::sj::format_aura_tint_hex(0xDC1C14u) == "DC1C14");
+    REQUIRE(nax::sj::parse_aura_tint_hex("Native", 0x112233u) == nax::sj::kAuraTintNative);
+    REQUIRE(nax::sj::parse_aura_tint_hex("#38b8ff", 0u) == 0x38B8FFu);
+    REQUIRE(nax::sj::parse_aura_tint_hex("0x9B2CE8", 0u) == 0x9B2CE8u);
+    REQUIRE(nax::sj::parse_aura_tint_hex("invalid", 0xDC1C14u) == 0xDC1C14u);
+
+    // Preset cycling advances cleanly from Native -> Crimson Fire -> Ice Frost Blue and back.
+    const uint32_t first = nax::sj::step_aura_tint_preset(nax::sj::kAuraTintNative, +1);
+    REQUIRE(first == 0xDC1C14u);
+    const uint32_t second = nax::sj::step_aura_tint_preset(first, +1);
+    REQUIRE(second == 0x38B8FFu);
+    REQUIRE(nax::sj::step_aura_tint_preset(second, -1) == 0xDC1C14u);
+
+    // Changing ONLY tint_rgb on an attached layer updates target material color live in-place
+    // when live tint override is available, and falls back to detach + re-attach otherwise.
+    std::array<nax::sj::AuraAttachedLayerState, nax::sj::kAuraLayerCount> cur{};
+    cur[0] = {true, 1000905u, nax::sj::AuraAnchor::Ground, 0.0f, 0.06f, -0.02f, 0.55f, 0x38B8FFu};
+    nax::sj::AuraLayerPlan plan{};
+    plan.any_active = true;
+    plan.layers[0] = {true, 1000905u, nax::sj::AuraAnchor::Ground, 0.0f, 0.06f, -0.02f, 0.55f, 0xDC1C14u, false};
+
+    const auto ops = nax::sj::compute_aura_sync_ops(0x2222u, 0x2222u, cur, plan, true);
+    REQUIRE(ops.remove_count == 0u);
+    REQUIRE(!ops.detach_state_layer[0] && !ops.attach_layer[0]);
+    REQUIRE(ops.update_tint_layer[0]);
+
+    const auto ops_fb = nax::sj::compute_aura_sync_ops(0x2222u, 0x2222u, cur, plan, false);
+    REQUIRE(ops_fb.remove_count == 1u && ops_fb.remove_keys[0] == 1000905u);
+    REQUIRE(ops_fb.detach_state_layer[0] && ops_fb.attach_layer[0] && !ops_fb.update_tint_layer[0]);
+
+    // Pass 2 shared-key promotion must clear update_tint_layer so flags stay mutually exclusive.
+    cur[1] = {true, 1000905u, nax::sj::AuraAnchor::LowerSpine, 0.0f, 0.33f, 0.0f, 0.45f, 0x38B8FFu};
+    plan.layers[0].effect_key = 1002162u;
+    plan.layers[1] = {true, 1000905u, nax::sj::AuraAnchor::LowerSpine, 0.0f, 0.33f, 0.0f, 0.45f, 0xDC1C14u, false};
+    const auto ops_shared = nax::sj::compute_aura_sync_ops(0x2222u, 0x2222u, cur, plan, true);
+    REQUIRE(ops_shared.remove_count == 1u && ops_shared.remove_keys[0] == 1000905u);
+    REQUIRE(ops_shared.detach_state_layer[1] && ops_shared.attach_layer[1] && !ops_shared.update_tint_layer[1]);
+}
+
+TEST_CASE(aura_ini_auto_upgrades_blacklisted_flare_keys_without_clobbering_custom_keys) {
+    // Legacy/v1 test INI containing lens-flare/water/bug keys must auto-upgrade those slots
+    // to verified flare-free defaults while preserving valid non-blacklisted user keys.
+    const auto cfg = nax::sj::parse_config_text(
+        "[Aura]\n"
+        "AuraMode=AlwaysOn\n"
+        "AuraPowerL1Key=1000343\n"   // blacklisted lens flare -> key upgraded, custom scale preserved
+        "AuraPowerL1Scale=72\n"
+        "AuraWisdomL1Key=1000578\n"  // blacklisted flare -> upgraded
+        "AuraWisdomL2Key=1000399\n"  // blacklisted ground water -> upgraded
+        "AuraModestyL2Key=1000416\n" // blacklisted leaf bug -> upgraded
+        "AuraGoodnessL1Key=1000533\n" // valid user-tuned aura -> preserved!
+        "AuraGoodnessL1Scale=64\n");
+
+    REQUIRE(cfg.aura_profiles[0].layers[0].effect_key == nax::sj::default_aura_layer_config(nax::sj::WitchSchool::Power, 0u).effect_key);
+    REQUIRE(cfg.aura_profiles[0].layers[0].scale_pct == 72u);
+    REQUIRE(cfg.aura_profiles[1].layers[0].effect_key == nax::sj::default_aura_layer_config(nax::sj::WitchSchool::Wisdom, 0u).effect_key);
+    REQUIRE(cfg.aura_profiles[1].layers[1].effect_key == nax::sj::default_aura_layer_config(nax::sj::WitchSchool::Wisdom, 1u).effect_key);
+    REQUIRE(cfg.aura_profiles[3].layers[1].effect_key == nax::sj::default_aura_layer_config(nax::sj::WitchSchool::Modesty, 1u).effect_key);
+    REQUIRE(cfg.aura_profiles[2].layers[0].effect_key == 1000533u);
+    REQUIRE(cfg.aura_profiles[2].layers[0].scale_pct == 64u);
+}
+
+TEST_CASE(civilian_fear_recovery_never_spams_calm_follow_when_peaceful_out_of_combat) {
+    // Peaceful standing Elowen: enemies=0, calm reaction, s1=0xEA57D1F4 or 0xFD1310D9, spAct=2.
+    // Must NEVER trigger ClearDetectTarget or OnPartyJoinFollow resets out of combat.
+    const auto calm_ea = nax::sj::evaluate_civilian_fear_recovery(false, true, 0xEA57D1F4u, 2u, false);
+    REQUIRE(!calm_ea.clear_detect_target && !calm_ea.send_calm_follow);
+
+    const auto calm_fd = nax::sj::evaluate_civilian_fear_recovery(false, true, 0xFD1310D9u, 2u, false);
+    REQUIRE(!calm_fd.clear_detect_target && !calm_fd.send_calm_follow);
+
+    // During active combat, spAct=2 or 0xFD1310D9 triggers stuck-draw-stance/panic recovery.
+    const auto combat_sp2 = nax::sj::evaluate_civilian_fear_recovery(false, true, 0xEA57D1F4u, 2u, true);
+    REQUIRE(combat_sp2.clear_detect_target && combat_sp2.send_calm_follow);
+
+    const auto combat_fd = nax::sj::evaluate_civilian_fear_recovery(false, true, 0xFD1310D9u, 0u, true);
+    REQUIRE(combat_fd.clear_detect_target && combat_fd.send_calm_follow);
+
+    // Active fear detect reaction clears detect target cleanly even if enemies==0; strict panic states always recover.
+    const auto fear_react = nax::sj::evaluate_civilian_fear_recovery(true, true, 0xEA57D1F4u, 0u, false);
+    REQUIRE(fear_react.clear_detect_target && !fear_react.send_calm_follow);
+
+    const auto strict_cower = nax::sj::evaluate_civilian_fear_recovery(false, true, 0xCFFF126Bu, 0u, false);
+    REQUIRE(strict_cower.clear_detect_target && strict_cower.send_calm_follow);
 }
 
 int main(int argc, char** argv) {

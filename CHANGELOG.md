@@ -2,6 +2,16 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.3.8] - 2026-12-26
+
+### Added
+- Added a per-school native elemental aura system (`sj_aura.h/.cpp` and `[Aura]` in `NaxSpouseJobs.ini`) anchored to the pulsing Soul Knight body aura (`1000905`) with per-Witch color tinting via native `ApplyEffectModifyParam` (`Power` Crimson Fire `#DC1C14`, `Wisdom` Ice Frost Blue `#38B8FF`, `Goodness` Radiant Gold `#FFD452`, `Modesty` Abyss Violet `#9B2CE8`), `AuraMode` (`Off`, `Combat Only`, `Always On`), and automatic suppression during co-riding, romance choreographies, Wardrobe previews, cutscenes, and fast travel.
+- Added the optional reversible in-place `.pae` neutralizer (`tools/patch_aura_white.py`, `--dry-run` / `--apply` / `--restore`) that converts `fx_buff_mon_a__buff6.pae` (`1000905`) to a neutral-white luminance envelope inside `0007/0.paz` without touching `0007/0.pamt`, enabling true crimson red, radiant gold, abyss violet, and ice blue aura tinting.
+
+### Fixed
+- Fixed `seh_remove_client_effect` leaving attached aura VFX lingering for several seconds by requesting immediate removal (`r9b=0`) and expiring pending-removal entries in `effect_ctrl + 0xA0` under the owner actor write lock, plus detaching previous-host aura keys on host changes.
+- Fixed peaceful out-of-combat idle arm-waving and silent-talk loops on Witch spouses by gating civilian fear recovery strictly to active combat (`evaluate_civilian_fear_recovery`).
+
 ## [2.3.7] - 2026-12-25
 
 ### Fixed

@@ -32,6 +32,7 @@ add_library(nax_spousejobs_core STATIC
     src/common/aob_scanner.cpp
     src/common/logger.cpp
     src/common/ui_sound.cpp
+    src/spousejobs/sj_aura.cpp
     src/spousejobs/sj_banter.cpp
     src/spousejobs/sj_config.cpp
     src/spousejobs/sj_icon_loader.cpp

@@ -182,6 +182,16 @@ struct ResolvedSpouseSymbols {
     uintptr_t fn_get_effect_info_by_idx = 0;
     uintptr_t fn_effect_desc_ctor = 0;
     uintptr_t fn_effect_desc_init_from_info = 0;
+    uintptr_t fn_apply_effect_modify_param = 0;
+    const char* g_effect_empty_emitter_name = nullptr;
+    uintptr_t fn_intern_indexed_string = 0;
+    uintptr_t vt_material_param_color = 0;
+    uintptr_t vt_material_param_float = 0;
+    uint32_t sym_target_base_color = 0;
+    uint32_t sym_target_emissive_color = 0;
+    uint32_t sym_target_color_lerp_ratio = 0;
+    bool target_color_syms_interned = false;
+    bool target_color_syms_failed = false;
     uintptr_t fn_effect_desc_set_transform = 0;
     uintptr_t fn_effect_desc_dtor = 0;
     uintptr_t fn_client_add_effect_entry = 0;
@@ -357,6 +367,19 @@ struct ResolvedSpouseSymbols {
 
     bool can_detect_cutscene() const noexcept {
         return g_ui_mode_holder != nullptr && ui_mode_layout_verified;
+    }
+
+    bool can_override_effect_target_color() const noexcept {
+        return !target_color_syms_failed &&
+            fn_intern_indexed_string != 0u &&
+            vt_material_param_color != 0u &&
+            vt_material_param_float != 0u &&
+            fn_actor_write_lock != 0u &&
+            fn_actor_write_unlock != 0u &&
+            code_base != 0u &&
+            code_size != 0u &&
+            module_base != 0u &&
+            image_size != 0u;
     }
 
     bool can_spawn_client_vfx() const noexcept {
@@ -940,15 +963,35 @@ private:
     uint64_t last_witch_stance_publish_ms_ = 0;
     uint32_t witch_cast_style_seq_ = 0u;
     uint32_t witch_vfx_tag_seq_ = 1u;
-    uint64_t ambient_aura_last_pulse_ms_ = 0u;
-    uint32_t ambient_aura_tag_ = 0u;
-    uint32_t ambient_aura_eff_key_ = 0u;
-    uint32_t ambient_aura_wisp_tag_ = 0u;
-    uint32_t ambient_aura_wisp_key_ = 0u;
-    uint32_t ambient_aura_mote_tag_ = 0u;
-    uint32_t ambient_aura_mote_key_ = 0u;
-    uint32_t ambient_aura_host_key_ = 0u;
-    bool ambient_aura_in_combat_ = false;
+
+    struct AuraRuntimeState {
+        uint32_t host_actor_key = 0u;
+        uint32_t motion_actor_key = 0u;
+        std::array<AuraAttachedLayerState, kAuraLayerCount> attached{};
+        std::array<uint64_t, kAuraLayerCount> applied_tint_sig{};
+        std::array<uint32_t, kAuraLayerCount> applied_tint_rgb{};
+        std::array<uint64_t, kAuraLayerCount> last_hand_pulse_ms{};
+        std::array<uint64_t, kAuraLayerCount> last_tint_probe_ms{};
+        std::array<uint32_t, kAuraLayerCount> tint_probe_log_budget{};
+        bool has_motion_sample = false;
+        float last_x = 0.0f;
+        float last_y = 0.0f;
+        float last_z = 0.0f;
+        uint64_t last_motion_ms = 0u;
+        uint64_t stationary_since_ms = 0u;
+    };
+    AuraRuntimeState aura_rt_{};
+    bool aura_tuner_preview_active_ = false;
+    WitchSchool aura_tuner_school_ = WitchSchool::Power;
+    uint8_t aura_tuner_layer_idx_ = 0u;
+    uint64_t romance_hug_suppress_until_ms_ = 0u;
+    uint64_t wardrobe_swap_suppress_until_ms_ = 0u;
+    bool valid_effect_keys_scanned_ = false;
+    std::vector<uint32_t> valid_effect_keys_;
+
+    void ensure_valid_effect_keys_scanned() noexcept;
+    void detach_all_witch_auras(const uint8_t* spouse_client) noexcept;
+    void update_witch_aura_tick(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept;
 
     struct TrackedClientVfx {
         bool active = false;

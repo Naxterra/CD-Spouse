@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -63,6 +64,89 @@ uint32_t parse_u32(const std::string& val, uint32_t fallback) noexcept {
         return fallback;
     }
     return static_cast<uint32_t>(parsed);
+}
+
+float parse_f32(const std::string& val, float fallback) noexcept {
+    const std::string v = trim(val);
+    if (v.empty()) {
+        return fallback;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const float parsed = std::strtof(v.c_str(), &end);
+    if (errno == ERANGE || end == v.c_str() || (end && *end != '\0') || !std::isfinite(parsed)) {
+        return fallback;
+    }
+    return parsed;
+}
+
+std::string format_f32_2dp(float v) {
+    if (!std::isfinite(v)) v = 0.0f;
+    if (std::fabs(v) < 0.005f) v = 0.0f;
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(v));
+    return std::string(buf);
+}
+
+bool parse_aura_layer_ini_key(
+    const std::string& key_lower,
+    const std::string& val,
+    std::array<AuraSchoolProfile, kAuraSchoolCount>& profiles) noexcept {
+    // Expected lowercase format: aura<school>l<1..3><field>
+    // e.g. aurapowerl1key, aurawisdoml2offsety, auragoodnessl3anchor, auramodestyl1scale.
+    if (key_lower.size() < 12u || key_lower.rfind("aura", 0u) != 0u) {
+        return false;
+    }
+    static constexpr const char* kSchoolTags[kAuraSchoolCount] = {"power", "wisdom", "goodness", "modesty"};
+    int sidx = -1;
+    size_t pos = 4u;
+    for (int s = 0; s < static_cast<int>(kAuraSchoolCount); ++s) {
+        const std::string_view tag(kSchoolTags[s]);
+        if (key_lower.compare(pos, tag.size(), tag.data(), tag.size()) == 0) {
+            sidx = s;
+            pos += tag.size();
+            break;
+        }
+    }
+    if (sidx < 0 || pos + 2u >= key_lower.size() || key_lower[pos] != 'l') {
+        return false;
+    }
+    const char lch = key_lower[pos + 1u];
+    if (lch < '1' || lch > '3') {
+        return false;
+    }
+    const size_t lidx = static_cast<size_t>(lch - '1');
+    const std::string_view field = std::string_view(key_lower).substr(pos + 2u);
+    AuraLayerConfig& layer = profiles[static_cast<size_t>(sidx)].layers[lidx];
+    if (field == "key") {
+        layer.effect_key = parse_u32(val, layer.effect_key);
+        return true;
+    }
+    if (field == "anchor" || field == "bone" || field == "socket") {
+        layer.anchor = parse_aura_anchor(val, layer.anchor);
+        return true;
+    }
+    if (field == "offsetx" || field == "x") {
+        layer.offset_x = parse_f32(val, layer.offset_x);
+        return true;
+    }
+    if (field == "offsety" || field == "y") {
+        layer.offset_y = parse_f32(val, layer.offset_y);
+        return true;
+    }
+    if (field == "offsetz" || field == "z") {
+        layer.offset_z = parse_f32(val, layer.offset_z);
+        return true;
+    }
+    if (field == "scale" || field == "scalepct" || field == "scalepercent") {
+        layer.scale_pct = parse_u32(val, layer.scale_pct);
+        return true;
+    }
+    if (field == "tint" || field == "color" || field == "rgb" || field == "tintrgb") {
+        layer.tint_rgb = parse_aura_tint_hex(val, layer.tint_rgb);
+        return true;
+    }
+    return false;
 }
 
 bool write_file_atomic(const std::wstring& path, const std::string& content) {
@@ -245,6 +329,29 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.witch_wisdom_spell_key > 99999999u) cfg.witch_wisdom_spell_key = 0u;
     if (cfg.witch_goodness_spell_key > 99999999u) cfg.witch_goodness_spell_key = 0u;
     if (cfg.witch_modesty_spell_key > 99999999u) cfg.witch_modesty_spell_key = 0u;
+    if (cfg.witch_ambient_aura_key > 99999999u) cfg.witch_ambient_aura_key = 0u;
+    cfg.witch_ambient_aura_scale = std::clamp(cfg.witch_ambient_aura_scale, 10u, 100u);
+    if (static_cast<uint8_t>(cfg.aura_mode) > static_cast<uint8_t>(AuraMode::CombatOnly)) {
+        cfg.aura_mode = AuraMode::CombatOnly;
+    }
+    cfg.witch_ambient_aura_idle = (cfg.aura_mode == AuraMode::AlwaysOn);
+    cfg.aura_scale_percent = std::clamp(cfg.aura_scale_percent, 25u, 200u);
+    cfg.aura_hand_pulse_ms = std::clamp(cfg.aura_hand_pulse_ms, 350u, 3000u);
+    for (auto& prof : cfg.aura_profiles) {
+        for (auto& layer : prof.layers) {
+            layer = clamp_aura_layer_config(layer);
+        }
+    }
+    {
+        std::vector<uint32_t> cleaned;
+        cleaned.reserve(cfg.aura_blacklisted_keys.size());
+        for (uint32_t k : cfg.aura_blacklisted_keys) {
+            if (k > 0u && k <= 99999999u) {
+                add_unique_aura_blacklist_key(cleaned, k);
+            }
+        }
+        cfg.aura_blacklisted_keys = std::move(cleaned);
+    }
     if (cfg.kiss_duration_seconds < 3u) {
         cfg.kiss_duration_seconds = 3u;
     } else if (cfg.kiss_duration_seconds > 10u) {
@@ -343,7 +450,10 @@ bool apply_hub_toggle_field(SpouseJobsConfig& cfg, int toggle_id) noexcept {
         case 28: cfg.enable_mind_autonomy = !cfg.enable_mind_autonomy; break;
         case 29: cfg.mind_allow_autonomous_combat = !cfg.mind_allow_autonomous_combat; break;
         case 30: cfg.mind_allow_autonomous_affection = !cfg.mind_allow_autonomous_affection; break;
-        case 31: cfg.witch_ambient_aura_idle = !cfg.witch_ambient_aura_idle; break;
+        case 31:
+            cfg.witch_ambient_aura_idle = !cfg.witch_ambient_aura_idle;
+            cfg.aura_mode = cfg.witch_ambient_aura_idle ? AuraMode::AlwaysOn : AuraMode::CombatOnly;
+            break;
         default: return false;
     }
     cfg = clamp_config(cfg);
@@ -401,6 +511,20 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
             cfg.witch_voice_profile = static_cast<WitchVoiceProfile>(next);
             break;
         }
+        case 11: {
+            constexpr int kCount = 3;
+            const int cur = static_cast<int>(cfg.aura_mode);
+            const int next = (cur + sign + kCount) % kCount;
+            cfg.aura_mode = static_cast<AuraMode>(next);
+            cfg.witch_ambient_aura_idle = (cfg.aura_mode == AuraMode::AlwaysOn);
+            break;
+        }
+        case 12:
+            cfg.aura_scale_percent = adjust_u32(cfg.aura_scale_percent, sign * 5, 25u, 200u);
+            break;
+        case 13:
+            cfg.aura_hand_pulse_ms = adjust_u32(cfg.aura_hand_pulse_ms, sign * 100, 350u, 3000u);
+            break;
         default:
             return false;
     }
@@ -448,6 +572,8 @@ bool assign_hub_hotkey_slot(SpouseJobsConfig& cfg, int slot, uint32_t chord) noe
 
 SpouseJobsConfig parse_config_text(const std::string& text) {
     SpouseJobsConfig cfg = default_config();
+    bool saw_explicit_aura_mode = false;
+    bool saw_legacy_aura_idle = false;
     std::istringstream iss(strip_utf8_bom(text));
     std::string line;
     std::string section;
@@ -551,13 +677,35 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
                 else if (v == "modesty" || v == "abyss" || v == "void" || v == "4") cfg.witch_school_override = WitchSchoolOverride::Modesty;
             }
             else if (key == "witchmagicblessingplayer") cfg.witch_magic_blessing_player = parse_bool(val, cfg.witch_magic_blessing_player);
-            else if (key == "witchambientauraidle") cfg.witch_ambient_aura_idle = parse_bool(val, cfg.witch_ambient_aura_idle);
+            else if (key == "witchambientauraidle") {
+                cfg.witch_ambient_aura_idle = parse_bool(val, cfg.witch_ambient_aura_idle);
+                saw_legacy_aura_idle = true;
+            }
+            else if (key == "witchambientaurakey") cfg.witch_ambient_aura_key = parse_u32(val, cfg.witch_ambient_aura_key);
+            else if (key == "witchambientaurascale") cfg.witch_ambient_aura_scale = std::clamp(parse_u32(val, cfg.witch_ambient_aura_scale), 10u, 100u);
+            else if (key == "auramode") {
+                cfg.aura_mode = parse_aura_mode(val, cfg.aura_mode);
+                saw_explicit_aura_mode = true;
+            }
+            else if (key == "aurascalepercent" || key == "aurascale") cfg.aura_scale_percent = parse_u32(val, cfg.aura_scale_percent);
+            else if (key == "aurahandpulsems") cfg.aura_hand_pulse_ms = parse_u32(val, cfg.aura_hand_pulse_ms);
+            else if (key == "aurablacklistedkeys") cfg.aura_blacklisted_keys = parse_u32_csv(val);
+            else if (parse_aura_layer_ini_key(key, val, cfg.aura_profiles)) {}
             else if (key == "witchmagiccooldownseconds") cfg.witch_magic_cooldown_seconds = parse_u32(val, cfg.witch_magic_cooldown_seconds);
             else if (key == "witchdivinepowerpercent" || key == "divinepowerpercent") cfg.witch_divine_power_percent = parse_u32(val, cfg.witch_divine_power_percent);
             else if (key == "witchpowerspellkey") cfg.witch_power_spell_key = parse_u32(val, cfg.witch_power_spell_key);
             else if (key == "witchwisdomspellkey") cfg.witch_wisdom_spell_key = parse_u32(val, cfg.witch_wisdom_spell_key);
             else if (key == "witchgoodnessspellkey") cfg.witch_goodness_spell_key = parse_u32(val, cfg.witch_goodness_spell_key);
             else if (key == "witchmodestyspellkey") cfg.witch_modesty_spell_key = parse_u32(val, cfg.witch_modesty_spell_key);
+        } else if (section == "aura" || section == "auras" || section == "vfx") {
+            if (key == "auramode" || key == "mode") {
+                cfg.aura_mode = parse_aura_mode(val, cfg.aura_mode);
+                saw_explicit_aura_mode = true;
+            }
+            else if (key == "aurascalepercent" || key == "aurascale" || key == "scalepercent") cfg.aura_scale_percent = parse_u32(val, cfg.aura_scale_percent);
+            else if (key == "aurahandpulsems" || key == "handpulsems") cfg.aura_hand_pulse_ms = parse_u32(val, cfg.aura_hand_pulse_ms);
+            else if (key == "aurablacklistedkeys" || key == "blacklistedkeys") cfg.aura_blacklisted_keys = parse_u32_csv(val);
+            else parse_aura_layer_ini_key(key, val, cfg.aura_profiles);
         } else if (section == "mount" || section == "riding") {
             if (key == "enableridetogether") cfg.enable_ride_together = parse_bool(val, cfg.enable_ride_together);
             else if (key == "autoridewithplayer") cfg.auto_ride_with_player = parse_bool(val, cfg.auto_ride_with_player);
@@ -593,6 +741,20 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
         }
     }
 
+    if (!saw_explicit_aura_mode && saw_legacy_aura_idle) {
+        cfg.aura_mode = cfg.witch_ambient_aura_idle ? AuraMode::AlwaysOn : AuraMode::CombatOnly;
+    }
+    // Automatically replace permanently blacklisted legacy/flare/bug keys in loaded profiles with
+    // their verified flare-free default EffectInfo key while preserving user-tuned anchors, offsets, and scales.
+    for (size_t s = 0; s < kAuraSchoolCount; ++s) {
+        const WitchSchool ws = aura_index_to_witch_school(static_cast<int>(s));
+        for (size_t l = 0; l < kAuraLayerCount; ++l) {
+            auto& layer = cfg.aura_profiles[s].layers[l];
+            if (layer.effect_key != 0u && is_builtin_blacklisted_aura_key(layer.effect_key)) {
+                layer.effect_key = default_aura_layer_config(ws, l).effect_key;
+            }
+        }
+    }
     return clamp_config(cfg);
 }
 
@@ -669,8 +831,10 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "WitchSchoolOverride=" << witch_school_override_name(cfg.witch_school_override) << "\n";
     out << "; Grant the Witch's elemental combat blessing to the player when she casts combat magic.\n";
     out << "WitchMagicBlessingPlayer=" << (cfg.witch_magic_blessing_player ? 1 : 0) << "\n";
-    out << "; Enable subtle ambient idle Witch aura outside combat (0 = combat-only by default, 1 = subtle idle glow).\n";
+    out << "; Legacy ambient aura compatibility keys (superseded by the [Aura] section below; preserved on load without overwriting 3-layer keys).\n";
     out << "WitchAmbientAuraIdle=" << (cfg.witch_ambient_aura_idle ? 1 : 0) << "\n";
+    out << "WitchAmbientAuraKey=" << cfg.witch_ambient_aura_key << "\n";
+    out << "WitchAmbientAuraScale=" << cfg.witch_ambient_aura_scale << "\n";
     out << "WitchMagicCooldownSeconds=" << cfg.witch_magic_cooldown_seconds << "\n";
     out << "; Witch spell power, cast speed, AoE, and bonus pulse scaling percentage (100-250).\n";
     out << "WitchDivinePowerPercent=" << cfg.witch_divine_power_percent << "\n";
@@ -679,6 +843,30 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "WitchWisdomSpellKey=" << cfg.witch_wisdom_spell_key << "\n";
     out << "WitchGoodnessSpellKey=" << cfg.witch_goodness_spell_key << "\n";
     out << "WitchModestySpellKey=" << cfg.witch_modesty_spell_key << "\n\n";
+    out << "[Aura]\n";
+    out << "; Per-element 3-layer native visual aura mode: Off, AlwaysOn, or CombatOnly.\n";
+    out << "AuraMode=" << aura_mode_name(cfg.aura_mode) << "\n";
+    out << "; Global scale multiplier percentage (25-200) applied across all 3 aura layers.\n";
+    out << "AuraScalePercent=" << cfg.aura_scale_percent << "\n";
+    out << "; Minimum pulse interval in milliseconds (350-3000) for optional LeftHand/RightHand accents.\n";
+    out << "AuraHandPulseMs=" << cfg.aura_hand_pulse_ms << "\n";
+    out << "; Comma-separated EffectInfo keys blacklisted from the Aura Tuner and runtime aura controller.\n";
+    out << "AuraBlacklistedKeys=" << format_u32_csv(cfg.aura_blacklisted_keys) << "\n";
+    for (int s = 0; s < static_cast<int>(kAuraSchoolCount); ++s) {
+        const char* sp = aura_school_ini_prefix(s);
+        for (size_t l = 0; l < kAuraLayerCount; ++l) {
+            const auto& lc = cfg.aura_profiles[static_cast<size_t>(s)].layers[l];
+            const size_t lnum = l + 1u;
+            out << "Aura" << sp << "L" << lnum << "Key=" << lc.effect_key << "\n";
+            out << "Aura" << sp << "L" << lnum << "Anchor=" << aura_anchor_name(lc.anchor) << "\n";
+            out << "Aura" << sp << "L" << lnum << "OffsetX=" << format_f32_2dp(lc.offset_x) << "\n";
+            out << "Aura" << sp << "L" << lnum << "OffsetY=" << format_f32_2dp(lc.offset_y) << "\n";
+            out << "Aura" << sp << "L" << lnum << "OffsetZ=" << format_f32_2dp(lc.offset_z) << "\n";
+            out << "Aura" << sp << "L" << lnum << "Scale=" << lc.scale_pct << "\n";
+            out << "Aura" << sp << "L" << lnum << "Tint=" << format_aura_tint_hex(lc.tint_rgb) << "\n";
+        }
+    }
+    out << "\n";
     out << "[Mount]\n";
     out << "; Master toggle for Horse and Wyvern co-riding (dynamically adds a passenger seat to single-seat mounts in RAM).\n";
     out << "EnableRideTogether=" << (cfg.enable_ride_together ? 1 : 0) << "\n";

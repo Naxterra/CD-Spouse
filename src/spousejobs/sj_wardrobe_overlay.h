@@ -21,6 +21,7 @@ enum class HubTab : uint8_t {
     Hotkeys = 2,
     Settings = 3,
     Gear = 4,
+    Aura = 5,
 };
 
 enum class GearCategory : uint8_t {
@@ -90,6 +91,10 @@ struct WardrobeUiSnapshot {
     WitchSchool spouse_native_school = WitchSchool::None;
     CompanionLoadoutStats loadout_stats{};
     bool equip_gear_api_ready = false;
+    bool aura_vfx_api_ready = false;
+    bool aura_tuner_preview_active = false;
+    std::array<uint32_t, kAuraLayerCount> aura_live_keys{};
+    std::vector<uint32_t> valid_effect_keys{};
     SpouseOutfitPreset active_preset{};
     std::array<std::string, kWardrobeSlotCount> live_attached_part{};
 };
@@ -106,6 +111,13 @@ struct WardrobeUiCommand {
         ClearHotkeySlot = 7,
         EquipGearItem = 8,
         ClearGearSlot = 9,
+        AuraUpdateLayer = 10,
+        AuraSetPreview = 11,
+        AuraDetachAll = 12,
+        AuraBlacklistKey = 13,
+        AuraSaveToIni = 14,
+        AuraResetLayer = 15,
+        AuraResetSchool = 16,
     };
     Kind kind = Kind::SelectPart;
     WardrobeSlot slot = WardrobeSlot::UpperBody;
@@ -115,6 +127,11 @@ struct WardrobeUiCommand {
     uint8_t gear_cat = 0;
     uint16_t gear_item_idx = kInvalidIndex16;
     uint32_t gear_item_key = 0;
+    uint8_t aura_school_idx = 0;
+    uint8_t aura_layer_idx = 0;
+    bool aura_preview_on = false;
+    bool aura_save_ini = false;
+    AuraLayerConfig aura_layer_cfg{};
     std::string part_name;
 };
 
@@ -152,6 +169,7 @@ private:
     void paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_gear_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_companion_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
+    void paint_aura_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_settings_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     bool ensure_d2d_resources(void* hwnd_ptr);
@@ -175,6 +193,11 @@ private:
     void pick_random_slot_item();
     void apply_toggle_chip(int toggle_id);
     void apply_stepper(int stepper_id, int delta);
+    void emit_aura_layer_update(bool save_ini);
+    void schedule_aura_debounce() noexcept;
+    void flush_aura_debounce_if_due(uint64_t now_ms, bool force = false);
+    void sync_aura_key_input_from_snap();
+    void apply_aura_slider_at_x(int slider_idx, int x);
     void clear_icon_cache() noexcept;
 
     struct HitRect {
@@ -206,6 +229,27 @@ private:
             GearCatTab,
             GearRow,
             BtnClearGearSlot,
+            AuraSchoolTab,
+            AuraLayerTab,
+            AuraCandPrev,
+            AuraCandNext,
+            AuraValidPrev,
+            AuraValidNext,
+            AuraKeyBox,
+            AuraKeyApply,
+            AuraTestToggle,
+            AuraDetachAll,
+            AuraBlacklist,
+            AuraAnchorPrev,
+            AuraAnchorNext,
+            AuraTintPrev,
+            AuraTintNext,
+            AuraSliderBar,
+            AuraSliderMinus,
+            AuraSliderPlus,
+            AuraSaveIni,
+            AuraResetLayer,
+            AuraResetSchool,
         };
         int left = 0;
         int top = 0;
@@ -234,6 +278,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> visible_{false};
     std::atomic<bool> search_focused_atomic_{false};
+    std::atomic<bool> aura_edit_in_progress_{false};
     std::atomic<bool> snapshot_dirty_{false};
     std::atomic<int> active_tab_{static_cast<int>(HubTab::Companion)};
     std::atomic<int> capture_hotkey_slot_{-1};
@@ -248,6 +293,16 @@ private:
     int scroll_offset_ = 0;
     int gear_scroll_offset_ = 0;
     int settings_scroll_ = 0;
+    int aura_school_idx_ = 0;
+    int aura_layer_idx_ = 0;
+    bool aura_preview_on_ = false;
+    bool aura_key_focused_ = false;
+    std::string aura_key_input_;
+    int dragging_aura_slider_ = -1; // 0=X, 1=Y, 2=Z, 3=Scale
+    int aura_slider_left_[4] = {};
+    int aura_slider_right_[4] = {};
+    bool aura_debounce_pending_ = false;
+    uint64_t aura_debounce_due_ms_ = 0u;
     std::string search_query_;
     std::string gear_search_query_;
     bool search_focused_ = false;

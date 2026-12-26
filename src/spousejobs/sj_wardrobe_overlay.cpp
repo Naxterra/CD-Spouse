@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 
@@ -27,7 +28,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
-constexpr int kSettingsItemCount = 43;
+constexpr int kSettingsItemCount = 45;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -337,7 +338,25 @@ void SpouseWardrobeOverlay::set_live_capture_mods(uint32_t mods) noexcept {
 void SpouseWardrobeOverlay::update_snapshot(const WardrobeUiSnapshot& snap) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        bool has_pending_aura_cmd = false;
+        for (const auto& cmd : pending_cmds_) {
+            if (cmd.kind == WardrobeUiCommand::Kind::AuraUpdateLayer ||
+                cmd.kind == WardrobeUiCommand::Kind::AuraBlacklistKey ||
+                cmd.kind == WardrobeUiCommand::Kind::AuraResetLayer ||
+                cmd.kind == WardrobeUiCommand::Kind::AuraResetSchool ||
+                cmd.kind == WardrobeUiCommand::Kind::AuraDetachAll) {
+                has_pending_aura_cmd = true;
+                break;
+            }
+        }
+        const bool keep_local_aura = aura_edit_in_progress_.load(std::memory_order_acquire) || has_pending_aura_cmd;
+        const auto saved_profiles = snap_.config.aura_profiles;
+        const auto saved_blacklist = snap_.config.aura_blacklisted_keys;
         snap_ = snap;
+        if (keep_local_aura) {
+            snap_.config.aura_profiles = saved_profiles;
+            snap_.config.aura_blacklisted_keys = saved_blacklist;
+        }
     }
     snapshot_dirty_.store(true, std::memory_order_release);
     HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
@@ -565,13 +584,21 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                     SetFocus(h);
                     handle_paint();
                 } else {
-                    set_search_focused(false);
-                    hover_hit_idx_ = -1;
-                    if (dragging_scroll_ || dragging_window_) {
+                    const bool was_dragging_aura = (dragging_aura_slider_ >= 0);
+                    dragging_aura_slider_ = -1;
+                    if (dragging_scroll_ || dragging_window_ || was_dragging_aura) {
                         dragging_scroll_ = false;
                         dragging_window_ = false;
                         ReleaseCapture();
                     }
+                    if (was_dragging_aura) {
+                        emit_aura_layer_update(false);
+                    } else {
+                        flush_aura_debounce_if_due(GetTickCount64(), true);
+                    }
+                    aura_key_focused_ = false;
+                    set_search_focused(false);
+                    hover_hit_idx_ = -1;
                     ShowWindow(h, SW_HIDE);
                     HWND ret = reinterpret_cast<HWND>(return_hwnd_);
                     if (ret && IsWindow(ret) && ret != h) {
@@ -605,6 +632,10 @@ void SpouseWardrobeOverlay::run_ui_loop() {
             if (msg.message == WM_CAPTURECHANGED) {
                 dragging_window_ = false;
                 dragging_scroll_ = false;
+                if (dragging_aura_slider_ >= 0) {
+                    dragging_aura_slider_ = -1;
+                    emit_aura_layer_update(false);
+                }
                 continue;
             }
             if (msg.message == WM_MOUSEWHEEL) {
@@ -622,19 +653,29 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                 continue;
             }
             if (msg.message == WM_TIMER && msg.wParam == kTimerGuardId) {
+                const uint64_t now_t_ms = GetTickCount64();
+                flush_aura_debounce_if_due(now_t_ms, false);
                 if (visible_.load(std::memory_order_acquire)) {
                     if (!is_process_foreground()) {
-                        capture_hotkey_slot_.store(-1, std::memory_order_release);
-                        visible_.store(false, std::memory_order_release);
-                        set_search_focused(false);
-                        hover_hit_idx_ = -1;
-                        if (dragging_window_ || dragging_scroll_) {
+                        const bool was_dragging_aura = (dragging_aura_slider_ >= 0);
+                        dragging_aura_slider_ = -1;
+                        if (dragging_window_ || dragging_scroll_ || was_dragging_aura) {
                             dragging_window_ = false;
                             dragging_scroll_ = false;
                             ReleaseCapture();
                         }
+                        if (was_dragging_aura) {
+                            emit_aura_layer_update(false);
+                        } else {
+                            flush_aura_debounce_if_due(now_t_ms, true);
+                        }
+                        capture_hotkey_slot_.store(-1, std::memory_order_release);
+                        visible_.store(false, std::memory_order_release);
+                        aura_key_focused_ = false;
+                        set_search_focused(false);
+                        hover_hit_idx_ = -1;
                         if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-                    } else if (IsWindowVisible(h) && !toast_text_.empty() && GetTickCount64() >= toast_until_ms_) {
+                    } else if (IsWindowVisible(h) && !toast_text_.empty() && now_t_ms >= toast_until_ms_) {
                         toast_text_.clear();
                         handle_paint();
                     }
@@ -794,7 +835,74 @@ void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
 
 void SpouseWardrobeOverlay::set_search_focused(bool focused) noexcept {
     search_focused_ = focused;
-    search_focused_atomic_.store(focused, std::memory_order_release);
+    search_focused_atomic_.store(focused || aura_key_focused_, std::memory_order_release);
+}
+
+void SpouseWardrobeOverlay::sync_aura_key_input_from_snap() {
+    uint32_t k = 0u;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+        const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+        k = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)].effect_key;
+    }
+    aura_key_input_ = std::to_string(k);
+}
+
+void SpouseWardrobeOverlay::emit_aura_layer_update(bool save_ini) {
+    aura_debounce_pending_ = false;
+    aura_debounce_due_ms_ = 0u;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+    WardrobeUiCommand cmd{};
+    cmd.kind = WardrobeUiCommand::Kind::AuraUpdateLayer;
+    cmd.aura_school_idx = static_cast<uint8_t>(s);
+    cmd.aura_layer_idx = static_cast<uint8_t>(l);
+    cmd.aura_save_ini = save_ini;
+    cmd.aura_layer_cfg = clamp_aura_layer_config(
+        snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)]);
+    snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)] = cmd.aura_layer_cfg;
+    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+    aura_edit_in_progress_.store(dragging_aura_slider_ >= 0, std::memory_order_release);
+}
+
+void SpouseWardrobeOverlay::schedule_aura_debounce() noexcept {
+    aura_debounce_pending_ = true;
+    aura_debounce_due_ms_ = GetTickCount64() + 200u;
+    aura_edit_in_progress_.store(true, std::memory_order_release);
+}
+
+void SpouseWardrobeOverlay::flush_aura_debounce_if_due(uint64_t now_ms, bool force) {
+    if (!aura_debounce_pending_) return;
+    if (!force && now_ms < aura_debounce_due_ms_) return;
+    emit_aura_layer_update(false);
+}
+
+void SpouseWardrobeOverlay::apply_aura_slider_at_x(int slider_idx, int x) {
+    if (slider_idx < 0 || slider_idx >= 4) return;
+    const int l_px = aura_slider_left_[slider_idx];
+    const int r_px = aura_slider_right_[slider_idx];
+    if (r_px <= l_px) return;
+    const float t = std::clamp(static_cast<float>(x - l_px) / static_cast<float>(r_px - l_px), 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+    if (slider_idx == 0) {
+        const float v = -1.00f + t * 2.00f;
+        lc.offset_x = std::round(v * 50.0f) / 50.0f;
+    } else if (slider_idx == 1) {
+        const float v = -0.50f + t * 2.00f;
+        lc.offset_y = std::round(v * 50.0f) / 50.0f;
+    } else if (slider_idx == 2) {
+        const float v = -1.00f + t * 2.00f;
+        lc.offset_z = std::round(v * 50.0f) / 50.0f;
+    } else if (slider_idx == 3) {
+        const int v = static_cast<int>(std::round((5.0f + t * 195.0f) / 5.0f)) * 5;
+        lc.scale_pct = static_cast<uint32_t>(std::clamp(v, 5, 200));
+    }
+    lc = clamp_aura_layer_config(lc);
 }
 
 bool SpouseWardrobeOverlay::resolve_item_icon(
@@ -908,6 +1016,13 @@ std::vector<int> SpouseWardrobeOverlay::build_filtered_indices(const std::vector
 
 void SpouseWardrobeOverlay::handle_char(wchar_t ch) {
     const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
+    if (cur_tab == HubTab::Aura && aura_key_focused_) {
+        if (ch >= L'0' && ch <= L'9' && aura_key_input_.size() < 8u) {
+            aura_key_input_.push_back(static_cast<char>(ch));
+            handle_paint();
+        }
+        return;
+    }
     if (!search_focused_ || (cur_tab != HubTab::Wardrobe && cur_tab != HubTab::Gear)) {
         return;
     }
@@ -922,6 +1037,56 @@ void SpouseWardrobeOverlay::handle_char(wchar_t ch) {
 
 void SpouseWardrobeOverlay::handle_keydown(unsigned int vk) {
     const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
+    if (cur_tab == HubTab::Aura && aura_key_focused_) {
+        if (vk == VK_BACK) {
+            if (!aura_key_input_.empty()) {
+                aura_key_input_.pop_back();
+                handle_paint();
+            }
+        } else if (vk == VK_DELETE) {
+            aura_key_input_.clear();
+            handle_paint();
+        } else if (vk == VK_ESCAPE) {
+            aura_key_focused_ = false;
+            search_focused_atomic_.store(search_focused_, std::memory_order_release);
+            sync_aura_key_input_from_snap();
+            handle_paint();
+        } else if (vk == VK_RETURN) {
+            aura_key_focused_ = false;
+            search_focused_atomic_.store(search_focused_, std::memory_order_release);
+            uint32_t parsed_k = 0u;
+            if (!aura_key_input_.empty()) {
+                parsed_k = static_cast<uint32_t>(std::strtoull(aura_key_input_.c_str(), nullptr, 10));
+            }
+            bool blocked = false;
+            bool unknown_key = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (parsed_k != 0u && is_aura_effect_blacklisted(parsed_k, snap_.config.aura_blacklisted_keys)) {
+                    blocked = true;
+                } else if (parsed_k != 0u && !snap_.valid_effect_keys.empty() &&
+                           !std::binary_search(snap_.valid_effect_keys.begin(), snap_.valid_effect_keys.end(), parsed_k)) {
+                    unknown_key = true;
+                } else {
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)].effect_key = parsed_k;
+                }
+            }
+            if (blocked) {
+                show_toast(L"Key is blacklisted - choose another EffectInfo ID", true);
+                sync_aura_key_input_from_snap();
+            } else if (unknown_key) {
+                show_toast(L"Key " + std::to_wstring(parsed_k) + L" not found in EffectInfo table", true);
+                sync_aura_key_input_from_snap();
+            } else {
+                emit_aura_layer_update(false);
+                show_toast(parsed_k == 0u ? L"Disabled aura layer (key 0)" : (L"Applied EffectInfo key " + std::to_wstring(parsed_k)), false);
+            }
+            handle_paint();
+        }
+        return;
+    }
     if (!search_focused_ || (cur_tab != HubTab::Wardrobe && cur_tab != HubTab::Gear)) {
         return;
     }
@@ -1026,6 +1191,12 @@ void SpouseWardrobeOverlay::handle_mouse_move(int x, int y) {
         user_positioned_ = true;
         return;
     }
+    if (dragging_aura_slider_ >= 0) {
+        // Pure visual drag update only: never respawn VFX per frame while dragging; commit on mouse-up.
+        apply_aura_slider_at_x(dragging_aura_slider_, x);
+        handle_paint();
+        return;
+    }
     if (dragging_scroll_) {
         const auto cur_tab = static_cast<HubTab>(active_tab_.load(std::memory_order_acquire));
         const int max_scroll = (cur_tab == HubTab::Wardrobe)
@@ -1055,7 +1226,7 @@ void SpouseWardrobeOverlay::handle_mouse_move(int x, int y) {
         }
     }
     if (new_hover >= 0) {
-        if (hkind == HitRect::Kind::SearchBox) SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+        if (hkind == HitRect::Kind::SearchBox || hkind == HitRect::Kind::AuraKeyBox) SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
         else if (hkind == HitRect::Kind::TitleBar) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         else SetCursor(LoadCursorW(nullptr, IDC_HAND));
     } else {
@@ -1079,6 +1250,13 @@ void SpouseWardrobeOverlay::handle_lbutton_up() {
     if (dragging_window_) {
         dragging_window_ = false;
         ReleaseCapture();
+    }
+    if (dragging_aura_slider_ >= 0) {
+        dragging_aura_slider_ = -1;
+        ReleaseCapture();
+        // Commit detach + re-attach once on slider release.
+        emit_aura_layer_update(false);
+        handle_paint();
     }
     if (dragging_scroll_) {
         dragging_scroll_ = false;
@@ -1114,13 +1292,19 @@ void SpouseWardrobeOverlay::handle_mouse_wheel(int delta) {
 
 void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
     bool hit_search = false;
+    bool hit_aura_key = false;
     for (const auto& hr : hit_rects_) {
         if (x < hr.left || x > hr.right || y < hr.top || y > hr.bottom) continue;
         if (hr.kind == HitRect::Kind::SearchBox) hit_search = true;
+        if (hr.kind == HitRect::Kind::AuraKeyBox) hit_aura_key = true;
         if (hr.kind != HitRect::Kind::HotkeyRow && capture_hotkey_slot_.load(std::memory_order_acquire) >= 0) {
             capture_hotkey_slot_.store(-1, std::memory_order_release);
         }
         if (!hit_search && search_focused_) set_search_focused(false);
+        if (!hit_aura_key && aura_key_focused_) {
+            aura_key_focused_ = false;
+            search_focused_atomic_.store(search_focused_, std::memory_order_release);
+        }
 
         switch (hr.kind) {
             case HitRect::Kind::CloseBtn:
@@ -1482,9 +1666,319 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                 handle_paint();
                 return;
             }
+            case HitRect::Kind::AuraSchoolTab:
+                if (hr.index >= 0 && hr.index < static_cast<int>(kAuraSchoolCount)) {
+                    flush_aura_debounce_if_due(GetTickCount64(), true);
+                    aura_school_idx_ = hr.index;
+                    sync_aura_key_input_from_snap();
+                    if (aura_preview_on_) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::AuraSetPreview;
+                        cmd.aura_preview_on = true;
+                        cmd.aura_school_idx = static_cast<uint8_t>(aura_school_idx_);
+                        cmd.aura_layer_idx = static_cast<uint8_t>(aura_layer_idx_);
+                        if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    }
+                    handle_paint();
+                }
+                return;
+            case HitRect::Kind::AuraLayerTab:
+                if (hr.index >= 0 && hr.index < static_cast<int>(kAuraLayerCount)) {
+                    flush_aura_debounce_if_due(GetTickCount64(), true);
+                    aura_layer_idx_ = hr.index;
+                    sync_aura_key_input_from_snap();
+                    if (aura_preview_on_) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::AuraSetPreview;
+                        cmd.aura_preview_on = true;
+                        cmd.aura_school_idx = static_cast<uint8_t>(aura_school_idx_);
+                        cmd.aura_layer_idx = static_cast<uint8_t>(aura_layer_idx_);
+                        if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    }
+                    handle_paint();
+                }
+                return;
+            case HitRect::Kind::AuraCandPrev:
+            case HitRect::Kind::AuraCandNext: {
+                const int delta = (hr.kind == HitRect::Kind::AuraCandNext) ? 1 : -1;
+                uint32_t next_k = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                    next_k = step_aura_candidate_key(
+                        aura_index_to_witch_school(s), lc.effect_key, delta, snap_.config.aura_blacklisted_keys);
+                    lc.effect_key = next_k;
+                }
+                aura_key_input_ = std::to_string(next_k);
+                emit_aura_layer_update(false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraValidPrev:
+            case HitRect::Kind::AuraValidNext: {
+                const int delta = (hr.kind == HitRect::Kind::AuraValidNext) ? 1 : -1;
+                uint32_t next_k = 0u;
+                bool has_valid = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    has_valid = !snap_.valid_effect_keys.empty();
+                    if (has_valid) {
+                        const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                        const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                        auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                        next_k = step_valid_effect_key(
+                            snap_.valid_effect_keys, lc.effect_key, delta, snap_.config.aura_blacklisted_keys);
+                        lc.effect_key = next_k;
+                    }
+                }
+                if (!has_valid) {
+                    show_toast(L"Load into gameplay world first to index valid EffectInfo keys", true);
+                } else {
+                    aura_key_input_ = std::to_string(next_k);
+                    emit_aura_layer_update(false);
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraKeyBox:
+                aura_key_focused_ = true;
+                search_focused_atomic_.store(true, std::memory_order_release);
+                if (HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire))) {
+                    SetForegroundWindow(h);
+                    SetFocus(h);
+                }
+                handle_paint();
+                return;
+            case HitRect::Kind::AuraKeyApply: {
+                aura_key_focused_ = false;
+                search_focused_atomic_.store(search_focused_, std::memory_order_release);
+                uint32_t parsed_k = 0u;
+                if (!aura_key_input_.empty()) {
+                    parsed_k = static_cast<uint32_t>(std::strtoull(aura_key_input_.c_str(), nullptr, 10));
+                }
+                bool blocked = false;
+                bool unknown_key = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (parsed_k != 0u && is_aura_effect_blacklisted(parsed_k, snap_.config.aura_blacklisted_keys)) {
+                        blocked = true;
+                    } else if (parsed_k != 0u && !snap_.valid_effect_keys.empty() &&
+                               !std::binary_search(snap_.valid_effect_keys.begin(), snap_.valid_effect_keys.end(), parsed_k)) {
+                        unknown_key = true;
+                    } else {
+                        const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                        const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                        snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)].effect_key = parsed_k;
+                    }
+                }
+                if (blocked) {
+                    show_toast(L"EffectInfo key is blacklisted", true);
+                    sync_aura_key_input_from_snap();
+                } else if (unknown_key) {
+                    show_toast(L"Key " + std::to_wstring(parsed_k) + L" not found in EffectInfo table", true);
+                    sync_aura_key_input_from_snap();
+                } else {
+                    emit_aura_layer_update(false);
+                    show_toast(parsed_k == 0u ? L"Layer disabled (key 0)" : (L"Applied EffectInfo key " + std::to_wstring(parsed_k)), false);
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraTestToggle: {
+                flush_aura_debounce_if_due(GetTickCount64(), true);
+                aura_preview_on_ = !aura_preview_on_;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    snap_.aura_tuner_preview_active = aura_preview_on_;
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::AuraSetPreview;
+                    cmd.aura_preview_on = aura_preview_on_;
+                    cmd.aura_school_idx = static_cast<uint8_t>(aura_school_idx_);
+                    cmd.aura_layer_idx = static_cast<uint8_t>(aura_layer_idx_);
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                }
+                show_toast(aura_preview_on_ ? L"Live Test ON (isolated layer preview)" : L"Live Test OFF (normal Aura Mode)", false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraDetachAll: {
+                aura_preview_on_ = false;
+                aura_debounce_pending_ = false;
+                aura_edit_in_progress_.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    snap_.aura_tuner_preview_active = false;
+                    snap_.config.aura_mode = AuraMode::Off;
+                    snap_.config.witch_ambient_aura_idle = false;
+                    snap_.aura_live_keys = {};
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::AuraDetachAll;
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                }
+                show_toast(L"Detached all live aura layers (Aura Mode = Off)", false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraBlacklist: {
+                aura_debounce_pending_ = false;
+                aura_debounce_due_ms_ = 0u;
+                uint32_t bad_k = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                    bad_k = lc.effect_key;
+                    if (bad_k != 0u) {
+                        add_unique_aura_blacklist_key(snap_.config.aura_blacklisted_keys, bad_k);
+                        uint32_t next_k = step_valid_effect_key(
+                            snap_.valid_effect_keys, bad_k, +1, snap_.config.aura_blacklisted_keys);
+                        if (next_k == bad_k) {
+                            next_k = step_aura_candidate_key(
+                                aura_index_to_witch_school(s), bad_k, +1, snap_.config.aura_blacklisted_keys);
+                        }
+                        lc.effect_key = next_k;
+                        WardrobeUiCommand cmd{};
+                        cmd.kind = WardrobeUiCommand::Kind::AuraBlacklistKey;
+                        cmd.aura_school_idx = static_cast<uint8_t>(s);
+                        cmd.aura_layer_idx = static_cast<uint8_t>(l);
+                        cmd.gear_item_key = bad_k;
+                        if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    }
+                    aura_edit_in_progress_.store(dragging_aura_slider_ >= 0, std::memory_order_release);
+                }
+                if (bad_k == 0u) {
+                    show_toast(L"Layer key is 0 - nothing to blacklist", true);
+                } else {
+                    sync_aura_key_input_from_snap();
+                    show_toast(L"Blacklisted & logged key " + std::to_wstring(bad_k), true);
+                }
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraAnchorPrev:
+            case HitRect::Kind::AuraAnchorNext: {
+                const int delta = (hr.kind == HitRect::Kind::AuraAnchorNext) ? 1 : -1;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                    constexpr int kAnchorCount = 6;
+                    const int next_a = (static_cast<int>(lc.anchor) + delta + kAnchorCount) % kAnchorCount;
+                    lc.anchor = static_cast<AuraAnchor>(next_a);
+                }
+                emit_aura_layer_update(false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraTintPrev:
+            case HitRect::Kind::AuraTintNext: {
+                const int delta = (hr.kind == HitRect::Kind::AuraTintNext) ? 1 : -1;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                    lc.tint_rgb = step_aura_tint_preset(lc.tint_rgb, delta);
+                }
+                emit_aura_layer_update(false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraSliderBar: {
+                if (hr.index >= 0 && hr.index < 4) {
+                    dragging_aura_slider_ = hr.index;
+                    aura_edit_in_progress_.store(true, std::memory_order_release);
+                    apply_aura_slider_at_x(hr.index, x);
+                    if (HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire))) {
+                        SetCapture(h);
+                    }
+                    handle_paint();
+                }
+                return;
+            }
+            case HitRect::Kind::AuraSliderMinus:
+            case HitRect::Kind::AuraSliderPlus: {
+                const int sign = (hr.kind == HitRect::Kind::AuraSliderPlus) ? 1 : -1;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    auto& lc = snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)];
+                    if (hr.index == 0) lc.offset_x += sign * 0.02f;
+                    else if (hr.index == 1) lc.offset_y += sign * 0.02f;
+                    else if (hr.index == 2) lc.offset_z += sign * 0.02f;
+                    else if (hr.index == 3) {
+                        const int next_sc = std::clamp(static_cast<int>(lc.scale_pct) + sign * 5, 5, 200);
+                        lc.scale_pct = static_cast<uint32_t>(next_sc);
+                    }
+                    lc = clamp_aura_layer_config(lc);
+                }
+                schedule_aura_debounce();
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraSaveIni: {
+                emit_aura_layer_update(true);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::AuraSaveToIni;
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                }
+                show_toast(L"Saved locked Aura IDs and offsets to NaxSpouseJobs.ini", false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraResetLayer: {
+                aura_debounce_pending_ = false;
+                aura_debounce_due_ms_ = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    const int l = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+                    snap_.config.aura_profiles[static_cast<size_t>(s)].layers[static_cast<size_t>(l)] =
+                        default_aura_layer_config(aura_index_to_witch_school(s), static_cast<size_t>(l));
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::AuraResetLayer;
+                    cmd.aura_school_idx = static_cast<uint8_t>(s);
+                    cmd.aura_layer_idx = static_cast<uint8_t>(l);
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    aura_edit_in_progress_.store(dragging_aura_slider_ >= 0, std::memory_order_release);
+                }
+                sync_aura_key_input_from_snap();
+                show_toast(L"Reset layer to low-anchored default and saved INI", false);
+                handle_paint();
+                return;
+            }
+            case HitRect::Kind::AuraResetSchool: {
+                aura_debounce_pending_ = false;
+                aura_debounce_due_ms_ = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int s = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+                    snap_.config.aura_profiles[static_cast<size_t>(s)] =
+                        default_aura_school_profile(aura_index_to_witch_school(s));
+                    WardrobeUiCommand cmd{};
+                    cmd.kind = WardrobeUiCommand::Kind::AuraResetSchool;
+                    cmd.aura_school_idx = static_cast<uint8_t>(s);
+                    if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+                    aura_edit_in_progress_.store(dragging_aura_slider_ >= 0, std::memory_order_release);
+                }
+                sync_aura_key_input_from_snap();
+                show_toast(L"Reset school aura profile to defaults and saved INI", false);
+                handle_paint();
+                return;
+            }
         }
     }
-    if (search_focused_) {
+    if (search_focused_ || aura_key_focused_) {
+        aura_key_focused_ = false;
         set_search_focused(false);
         handle_paint();
     }
@@ -2038,7 +2532,9 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L"", nullptr},
         {true,  9,  L"Witch Elemental School (Non-Witch)", false, 0, L"", witch_school_override_label(c.witch_school_override)},
         {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L"", nullptr},
-        {false, 31, L"Witch Ambient Idle Aura (Subtle)", c.witch_ambient_aura_idle, 0, L"", nullptr},
+        {true,  11, L"Witch Elemental Aura Mode", false, 0, L"", aura_mode_label(c.aura_mode)},
+        {true,  12, L"Witch Elemental Aura Scale", false, c.aura_scale_percent, L"%", nullptr},
+        {true,  13, L"Aura Hand Accent Pulse Interval", false, c.aura_hand_pulse_ms, L"ms", nullptr},
         {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L"", nullptr},
         {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L"", nullptr},
         {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L"", nullptr},
@@ -2135,6 +2631,398 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
     }
 
     (void)f_small;
+    br->Release();
+}
+
+void SpouseWardrobeOverlay::paint_aura_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot) {
+    auto* rt = reinterpret_cast<ID2D1RenderTarget*>(rt_ptr);
+    ID2D1SolidColorBrush* br = nullptr;
+    if (FAILED(rt->CreateSolidColorBrush(kColText, &br)) || !br) return;
+
+    auto* f_bold  = reinterpret_cast<IDWriteTextFormat*>(tf_bold_);
+    auto* f_norm  = reinterpret_cast<IDWriteTextFormat*>(tf_norm_);
+    auto* f_small = reinterpret_cast<IDWriteTextFormat*>(tf_small_);
+    auto* f_tiny  = reinterpret_cast<IDWriteTextFormat*>(tf_tiny_);
+
+    auto push_hit = [&](const D2D1_RECT_F& rc, HitRect::Kind kind, int idx = 0) {
+        hit_rects_.push_back(HitRect{
+            static_cast<int>(rc.left), static_cast<int>(rc.top),
+            static_cast<int>(rc.right), static_cast<int>(rc.bottom), kind, idx});
+    };
+    auto is_hov = [&]() -> bool { return hover_hit_idx_ == static_cast<int>(hit_rects_.size()); };
+
+    const float x0 = kPad;
+    const float x1 = static_cast<float>(kWinW) - kPad;
+    const float w = x1 - x0;
+    float y = body_top + 4.0f;
+
+    const int sidx = std::clamp(aura_school_idx_, 0, static_cast<int>(kAuraSchoolCount) - 1);
+    const int lidx = std::clamp(aura_layer_idx_, 0, static_cast<int>(kAuraLayerCount) - 1);
+    const WitchSchool sel_school = aura_index_to_witch_school(sidx);
+    const AuraLayerConfig lc = clamp_aura_layer_config(
+        snap.config.aura_profiles[static_cast<size_t>(sidx)].layers[static_cast<size_t>(lidx)]);
+
+    // 1. Top status + global Aura Mode & Scale controls card.
+    {
+        const float ch = 60.0f;
+        const D2D1_RECT_F card = D2D1::RectF(x0, y, x1, y + ch);
+        draw_rrect(rt, br, card, 8.0f, kColPanel, kColBorder, 1.0f);
+
+        const std::wstring eff_school_w = (snap.spouse_native_school != WitchSchool::None)
+            ? utf8_to_wide(witch_school_name(snap.spouse_native_school))
+            : L"None (Set School in Settings)";
+        wchar_t top_line[180]{};
+        swprintf_s(top_line, L"Active School: %ls   |   Live: L1=%u  L2=%u  L3=%u",
+            eff_school_w.c_str(),
+            snap.aura_live_keys[0], snap.aura_live_keys[1], snap.aura_live_keys[2]);
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(x0 + 10.0f, y + 4.0f, x1 - 10.0f, y + 23.0f),
+            top_line, kColGoldBright);
+
+        const float row_y0 = y + 27.0f;
+        const float row_y1 = y + 53.0f;
+        // Left half: Aura Mode stepper (stepper_id = 11)
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, row_y0, x0 + 82.0f, row_y1), L"AURA MODE:", kColMuted);
+        const D2D1_RECT_F m_min = D2D1::RectF(x0 + 84.0f, row_y0 + 2.0f, x0 + 106.0f, row_y1 - 2.0f);
+        const bool h_mm = is_hov();
+        draw_rrect(rt, br, m_min, 4.0f, h_mm ? kColCardHover : kColCard, h_mm ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, m_min, L"-", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(m_min, HitRect::Kind::StepperMinus, 11);
+
+        draw_text_d2d(rt, br, f_bold, D2D1::RectF(x0 + 108.0f, row_y0, x0 + 216.0f, row_y1),
+            aura_mode_label(snap.config.aura_mode),
+            snap.config.aura_mode == AuraMode::Off ? kColMuted : kColGreen, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F m_pls = D2D1::RectF(x0 + 218.0f, row_y0 + 2.0f, x0 + 240.0f, row_y1 - 2.0f);
+        const bool h_mp = is_hov();
+        draw_rrect(rt, br, m_pls, 4.0f, h_mp ? kColCardHover : kColCard, h_mp ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, m_pls, L"+", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(m_pls, HitRect::Kind::StepperPlus, 11);
+
+        // Right half: Global Scale stepper (stepper_id = 12)
+        const float sx0 = x0 + 266.0f;
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(sx0, row_y0, sx0 + 90.0f, row_y1), L"GLOBAL SCALE:", kColMuted);
+        const D2D1_RECT_F s_min = D2D1::RectF(sx0 + 94.0f, row_y0 + 2.0f, sx0 + 116.0f, row_y1 - 2.0f);
+        const bool h_sm = is_hov();
+        draw_rrect(rt, br, s_min, 4.0f, h_sm ? kColCardHover : kColCard, h_sm ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, s_min, L"-", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(s_min, HitRect::Kind::StepperMinus, 12);
+
+        wchar_t sc_buf[24]{};
+        swprintf_s(sc_buf, L"%u%%", snap.config.aura_scale_percent);
+        draw_text_d2d(rt, br, f_bold, D2D1::RectF(sx0 + 118.0f, row_y0, x1 - 34.0f, row_y1),
+            sc_buf, kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F s_pls = D2D1::RectF(x1 - 32.0f, row_y0 + 2.0f, x1 - 10.0f, row_y1 - 2.0f);
+        const bool h_sp = is_hov();
+        draw_rrect(rt, br, s_pls, 4.0f, h_sp ? kColCardHover : kColCard, h_sp ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, s_pls, L"+", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(s_pls, HitRect::Kind::StepperPlus, 12);
+
+        y += ch + 6.0f;
+    }
+
+    // 2. School selector pills (Power | Wisdom | Goodness | Modesty).
+    {
+        const float ph = 28.0f;
+        const float gap = 6.0f;
+        const float pw = (w - gap * 3.0f) / 4.0f;
+        for (int i = 0; i < static_cast<int>(kAuraSchoolCount); ++i) {
+            const D2D1_RECT_F rc = D2D1::RectF(x0 + i * (pw + gap), y, x0 + i * (pw + gap) + pw, y + ph);
+            const bool sel = (i == sidx);
+            const bool hov = is_hov();
+            draw_rrect(rt, br, rc, 6.0f, sel ? kColCardActive : (hov ? kColCardHover : kColCard),
+                sel ? kColGoldBright : (hov ? kColGold : kColBorderDim), sel ? 1.25f : 1.0f);
+            draw_text_d2d(rt, br, sel ? f_bold : f_small, rc, aura_school_short_label(i),
+                sel ? kColGoldBright : kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            push_hit(rc, HitRect::Kind::AuraSchoolTab, i);
+        }
+        y += ph + 6.0f;
+    }
+
+    // 3. Layer selector pills (L1 | L2 | L3).
+    {
+        const float ph = 26.0f;
+        const float gap = 6.0f;
+        const float pw = (w - gap * 2.0f) / 3.0f;
+        for (int i = 0; i < static_cast<int>(kAuraLayerCount); ++i) {
+            const D2D1_RECT_F rc = D2D1::RectF(x0 + i * (pw + gap), y, x0 + i * (pw + gap) + pw, y + ph);
+            const bool sel = (i == lidx);
+            const bool hov = is_hov();
+            draw_rrect(rt, br, rc, 6.0f, sel ? kColCardActive : (hov ? kColCardHover : kColCard),
+                sel ? kColGold : (hov ? kColGoldMuted : kColBorderDim), sel ? 1.25f : 1.0f);
+            draw_text_d2d(rt, br, sel ? f_bold : f_small, rc, aura_layer_short_label(i),
+                sel ? kColGoldBright : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            push_hit(rc, HitRect::Kind::AuraLayerTab, i);
+        }
+        y += ph + 6.0f;
+    }
+
+    // 4. EffectInfo Key Picker Card (Curated cycler + Engine Asset Name + Direct Numeric ID + Prev/Next Valid + Test/Detach/Blacklist).
+    {
+        const float ch = 136.0f;
+        const D2D1_RECT_F card = D2D1::RectF(x0, y, x1, y + ch);
+        draw_rrect(rt, br, card, 8.0f, kColPanel, kColBorder, 1.0f);
+
+        // Row A: Curated Candidate Cycler
+        const float r1y0 = y + 6.0f;
+        const float r1y1 = r1y0 + 26.0f;
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, r1y0, x0 + 82.0f, r1y1), L"CURATED ID:", kColMuted);
+        const D2D1_RECT_F c_prev = D2D1::RectF(x0 + 84.0f, r1y0 + 2.0f, x0 + 112.0f, r1y1 - 2.0f);
+        const bool h_cp = is_hov();
+        draw_rrect(rt, br, c_prev, 5.0f, h_cp ? kColCardHover : kColCard, h_cp ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, c_prev, L"<", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(c_prev, HitRect::Kind::AuraCandPrev);
+
+        const std::wstring cand_lbl = utf8_to_wide(find_aura_candidate_label(sel_school, lc.effect_key));
+        wchar_t cand_txt[160]{};
+        swprintf_s(cand_txt, L"%ls  (%u)", cand_lbl.c_str(), lc.effect_key);
+        const D2D1_RECT_F c_mid = D2D1::RectF(x0 + 116.0f, r1y0 + 2.0f, x1 - 42.0f, r1y1 - 2.0f);
+        draw_rrect(rt, br, c_mid, 5.0f, kColCard, kColBorderDim, 1.0f);
+        draw_text_d2d(rt, br, f_small, c_mid, cand_txt,
+            lc.effect_key == 0u ? kColMuted : kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F c_next = D2D1::RectF(x1 - 38.0f, r1y0 + 2.0f, x1 - 10.0f, r1y1 - 2.0f);
+        const bool h_cn = is_hov();
+        draw_rrect(rt, br, c_next, 5.0f, h_cn ? kColCardHover : kColCard, h_cn ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, c_next, L">", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(c_next, HitRect::Kind::AuraCandNext);
+
+        // Row A2: Verified native EffectInfo engine asset name readout
+        const float r1b_y0 = r1y1 + 2.0f;
+        const float r1b_y1 = r1b_y0 + 15.0f;
+        const char* eng_nm = find_aura_engine_name(lc.effect_key);
+        const std::wstring eng_line = (eng_nm && eng_nm[0] != '\0')
+            ? (L"Asset: " + utf8_to_wide(eng_nm))
+            : (lc.effect_key == 0u ? L"Asset: (layer disabled)" : L"Asset: Custom engine EffectInfo key");
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 84.0f, r1b_y0, x1 - 10.0f, r1b_y1), eng_line, kColMuted);
+
+        // Row B: Direct Numeric Input + Prev/Next Valid EffectInfo Key Stepper
+        const float r2y0 = r1b_y1 + 5.0f;
+        const float r2y1 = r2y0 + 28.0f;
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, r2y0, x0 + 82.0f, r2y1), L"DIRECT KEY:", kColMuted);
+        const D2D1_RECT_F kbox = D2D1::RectF(x0 + 84.0f, r2y0 + 2.0f, x0 + 186.0f, r2y1 - 2.0f);
+        const bool h_kb = is_hov();
+        draw_rrect(rt, br, kbox, 5.0f, kColBg, aura_key_focused_ ? kColGoldBright : (h_kb ? kColGold : kColBorder), 1.0f);
+        const std::wstring key_disp = aura_key_focused_
+            ? (utf8_to_wide(aura_key_input_) + L"|")
+            : utf8_to_wide(aura_key_input_.empty() ? std::to_string(lc.effect_key) : aura_key_input_);
+        draw_text_d2d(rt, br, f_norm, D2D1::RectF(kbox.left + 8.0f, kbox.top, kbox.right - 6.0f, kbox.bottom),
+            key_disp, kColText);
+        push_hit(kbox, HitRect::Kind::AuraKeyBox);
+
+        const D2D1_RECT_F kapp = D2D1::RectF(x0 + 190.0f, r2y0 + 2.0f, x0 + 244.0f, r2y1 - 2.0f);
+        const bool h_ka = is_hov();
+        draw_rrect(rt, br, kapp, 5.0f, h_ka ? kColCardHover : kColCard, h_ka ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, kapp, L"APPLY", kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(kapp, HitRect::Kind::AuraKeyApply);
+
+        const D2D1_RECT_F v_prev = D2D1::RectF(x0 + 256.0f, r2y0 + 2.0f, x0 + 332.0f, r2y1 - 2.0f);
+        const bool h_vp = is_hov();
+        draw_rrect(rt, br, v_prev, 5.0f, h_vp ? kColCardHover : kColCard, h_vp ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, v_prev, L"< PREV VALID", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(v_prev, HitRect::Kind::AuraValidPrev);
+
+        wchar_t valid_pos[40]{};
+        if (snap.valid_effect_keys.empty()) {
+            swprintf_s(valid_pos, L"0 keys");
+        } else {
+            auto it = std::lower_bound(snap.valid_effect_keys.begin(), snap.valid_effect_keys.end(), lc.effect_key);
+            if (it != snap.valid_effect_keys.end() && *it == lc.effect_key) {
+                swprintf_s(valid_pos, L"#%zu/%zu", static_cast<size_t>(it - snap.valid_effect_keys.begin()) + 1u, snap.valid_effect_keys.size());
+            } else {
+                swprintf_s(valid_pos, L"%zu valid", snap.valid_effect_keys.size());
+            }
+        }
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 334.0f, r2y0, x1 - 88.0f, r2y1),
+            valid_pos, kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F v_next = D2D1::RectF(x1 - 86.0f, r2y0 + 2.0f, x1 - 10.0f, r2y1 - 2.0f);
+        const bool h_vn = is_hov();
+        draw_rrect(rt, br, v_next, 5.0f, h_vn ? kColCardHover : kColCard, h_vn ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_tiny, v_next, L"NEXT VALID >", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(v_next, HitRect::Kind::AuraValidNext);
+
+        // Row C: Test ON/OFF, Detach All, Blacklist Key
+        const float r3y0 = r2y1 + 10.0f;
+        const float r3y1 = r3y0 + 32.0f;
+        const float bw = (w - 20.0f - 16.0f) / 3.0f;
+
+        const D2D1_RECT_F b_test = D2D1::RectF(x0 + 10.0f, r3y0, x0 + 10.0f + bw, r3y1);
+        const bool h_bt = is_hov();
+        const bool prev_on = aura_preview_on_;
+        draw_rrect(rt, br, b_test, 6.0f, prev_on ? kColGreenBg : (h_bt ? kColCardHover : kColCard),
+            prev_on ? kColGreen : (h_bt ? kColGold : kColBorder), 1.15f);
+        draw_text_d2d(rt, br, f_bold, b_test, prev_on ? L"Test ON (Isolate)" : L"Test OFF",
+            prev_on ? kColGreen : kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_test, HitRect::Kind::AuraTestToggle);
+
+        const D2D1_RECT_F b_det = D2D1::RectF(b_test.right + 8.0f, r3y0, b_test.right + 8.0f + bw, r3y1);
+        const bool h_bd = is_hov();
+        draw_rrect(rt, br, b_det, 6.0f, h_bd ? kColCardHover : kColCard, h_bd ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, b_det, L"Detach All", kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_det, HitRect::Kind::AuraDetachAll);
+
+        const D2D1_RECT_F b_blk = D2D1::RectF(b_det.right + 8.0f, r3y0, x1 - 10.0f, r3y1);
+        const bool h_bb = is_hov();
+        draw_rrect(rt, br, b_blk, 6.0f, h_bb ? kColCrimsonBg : kColCard, h_bb ? kColCrimson : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, b_blk, L"Blacklist Key", kColCrimson, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_blk, HitRect::Kind::AuraBlacklist);
+
+        y += ch + 6.0f;
+    }
+
+    // 5. Anchor, Color Tint & Transform Sliders Card (applied on release or 200ms debounce, never per-frame).
+    {
+        const float ch = 194.0f;
+        const D2D1_RECT_F card = D2D1::RectF(x0, y, x1, y + ch);
+        draw_rrect(rt, br, card, 8.0f, kColPanel, kColBorder, 1.0f);
+
+        // Row 1: Anchor selector
+        const float ay0 = y + 6.0f;
+        const float ay1 = ay0 + 26.0f;
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, ay0, x0 + 96.0f, ay1), L"ANCHOR / BONE:", kColMuted);
+        const D2D1_RECT_F a_prev = D2D1::RectF(x0 + 100.0f, ay0 + 1.0f, x0 + 128.0f, ay1 - 1.0f);
+        const bool h_ap = is_hov();
+        draw_rrect(rt, br, a_prev, 5.0f, h_ap ? kColCardHover : kColCard, h_ap ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, a_prev, L"<", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(a_prev, HitRect::Kind::AuraAnchorPrev);
+
+        const D2D1_RECT_F a_mid = D2D1::RectF(x0 + 132.0f, ay0 + 1.0f, x1 - 42.0f, ay1 - 1.0f);
+        draw_rrect(rt, br, a_mid, 5.0f, kColCard, kColBorderDim, 1.0f);
+        draw_text_d2d(rt, br, f_small, a_mid, aura_anchor_label(lc.anchor),
+            is_hand_aura_anchor(lc.anchor) ? kColGold : kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F a_next = D2D1::RectF(x1 - 38.0f, ay0 + 1.0f, x1 - 10.0f, ay1 - 1.0f);
+        const bool h_an = is_hov();
+        draw_rrect(rt, br, a_next, 5.0f, h_an ? kColCardHover : kColCard, h_an ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, a_next, L">", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(a_next, HitRect::Kind::AuraAnchorNext);
+
+        // Row 2: Native RGB Color Tint preset cycler with live color swatch
+        const float ty0 = ay1 + 5.0f;
+        const float ty1 = ty0 + 26.0f;
+        draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 10.0f, ty0, x0 + 96.0f, ty1), L"COLOR TINT:", kColMuted);
+        const D2D1_RECT_F t_prev = D2D1::RectF(x0 + 100.0f, ty0 + 1.0f, x0 + 128.0f, ty1 - 1.0f);
+        const bool h_tp = is_hov();
+        draw_rrect(rt, br, t_prev, 5.0f, h_tp ? kColCardHover : kColCard, h_tp ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, t_prev, L"<", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(t_prev, HitRect::Kind::AuraTintPrev);
+
+        const D2D1_RECT_F t_mid = D2D1::RectF(x0 + 132.0f, ty0 + 1.0f, x1 - 42.0f, ty1 - 1.0f);
+        draw_rrect(rt, br, t_mid, 5.0f, kColCard, kColBorderDim, 1.0f);
+        if (lc.tint_rgb != kAuraTintNative) {
+            const float sr = static_cast<float>((lc.tint_rgb >> 16u) & 0xFFu) / 255.0f;
+            const float sg = static_cast<float>((lc.tint_rgb >> 8u) & 0xFFu) / 255.0f;
+            const float sb = static_cast<float>(lc.tint_rgb & 0xFFu) / 255.0f;
+            const D2D1_RECT_F sw_rc = D2D1::RectF(t_mid.left + 8.0f, ty0 + 5.0f, t_mid.left + 24.0f, ty1 - 5.0f);
+            draw_rrect(rt, br, sw_rc, 4.0f, D2D1::ColorF(sr, sg, sb, 1.0f), kColBorder, 1.0f);
+        }
+        const std::wstring tint_lbl = utf8_to_wide(find_aura_tint_label(lc.tint_rgb));
+        const std::wstring tint_hex = utf8_to_wide(format_aura_tint_hex(lc.tint_rgb));
+        const std::wstring tint_txt = (lc.tint_rgb == kAuraTintNative)
+            ? tint_lbl
+            : (tint_lbl + L"  (#" + tint_hex + L")");
+        draw_text_d2d(rt, br, f_small, D2D1::RectF(t_mid.left + 26.0f, ty0 + 1.0f, t_mid.right - 6.0f, ty1 - 1.0f),
+            tint_txt, lc.tint_rgb == kAuraTintNative ? kColMuted : kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F t_next = D2D1::RectF(x1 - 38.0f, ty0 + 1.0f, x1 - 10.0f, ty1 - 1.0f);
+        const bool h_tn = is_hov();
+        draw_rrect(rt, br, t_next, 5.0f, h_tn ? kColCardHover : kColCard, h_tn ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_bold, t_next, L">", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(t_next, HitRect::Kind::AuraTintNext);
+
+        // 4 Draggable Sliders: Side X, Height Y, Depth Z, Layer Scale
+        struct SliderDef {
+            const wchar_t* label;
+            float norm;
+            std::wstring val_str;
+        };
+        wchar_t bx[32]{}, by[48]{}, bz[32]{}, bs[32]{};
+        swprintf_s(bx, L"%+.2fm", static_cast<double>(lc.offset_x));
+        const float eff_y = aura_anchor_base_y(lc.anchor) + lc.offset_y;
+        swprintf_s(by, L"%+.2fm (%.2fm)", static_cast<double>(lc.offset_y), static_cast<double>(eff_y));
+        swprintf_s(bz, L"%+.2fm", static_cast<double>(lc.offset_z));
+        swprintf_s(bs, L"%u%%", lc.scale_pct);
+
+        const SliderDef sliders[4] = {
+            {L"Side X",      std::clamp((lc.offset_x + 1.00f) / 2.00f, 0.0f, 1.0f), bx},
+            {L"Height Y",    std::clamp((lc.offset_y + 0.50f) / 2.00f, 0.0f, 1.0f), by},
+            {L"Depth Z",     std::clamp((lc.offset_z + 1.00f) / 2.00f, 0.0f, 1.0f), bz},
+            {L"Layer Scale", std::clamp((static_cast<float>(lc.scale_pct) - 5.0f) / 195.0f, 0.0f, 1.0f), bs},
+        };
+
+        const float sy_start = ty1 + 6.0f;
+        const float srow_h = 29.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float sy0 = sy_start + i * srow_h;
+            const float sy1 = sy0 + 26.0f;
+            const float cy = (sy0 + sy1) * 0.5f;
+
+            draw_text_d2d(rt, br, f_small, D2D1::RectF(x0 + 10.0f, sy0, x0 + 94.0f, sy1), sliders[i].label, kColText);
+
+            const D2D1_RECT_F s_min = D2D1::RectF(x0 + 96.0f, cy - 11.0f, x0 + 120.0f, cy + 11.0f);
+            const bool h_m = is_hov();
+            draw_rrect(rt, br, s_min, 4.0f, h_m ? kColCardHover : kColCard, h_m ? kColGold : kColBorder, 1.0f);
+            draw_text_d2d(rt, br, f_bold, s_min, L"-", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            push_hit(s_min, HitRect::Kind::AuraSliderMinus, i);
+
+            const float bar_l = x0 + 128.0f;
+            const float bar_r = x1 - 144.0f;
+            aura_slider_left_[i] = static_cast<int>(bar_l);
+            aura_slider_right_[i] = static_cast<int>(bar_r);
+            const D2D1_RECT_F bar_hit = D2D1::RectF(bar_l - 4.0f, sy0, bar_r + 4.0f, sy1);
+            const bool h_bar = is_hov() || (dragging_aura_slider_ == i);
+            const D2D1_RECT_F track = D2D1::RectF(bar_l, cy - 3.0f, bar_r, cy + 3.0f);
+            draw_rrect(rt, br, track, 3.0f, kColSwitchOff, kColBorderDim, 0.75f);
+            const float kx = bar_l + (bar_r - bar_l) * sliders[i].norm;
+            const D2D1_RECT_F fill = D2D1::RectF(bar_l, cy - 3.0f, kx, cy + 3.0f);
+            br->SetColor(h_bar ? kColGoldBright : kColGold);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(fill, 3.0f, 3.0f), br);
+            br->SetColor(h_bar ? kColKnob : kColGoldBright);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 6.5f, 6.5f), br);
+            push_hit(bar_hit, HitRect::Kind::AuraSliderBar, i);
+
+            const D2D1_RECT_F s_pls = D2D1::RectF(bar_r + 8.0f, cy - 11.0f, bar_r + 32.0f, cy + 11.0f);
+            const bool h_p = is_hov();
+            draw_rrect(rt, br, s_pls, 4.0f, h_p ? kColCardHover : kColCard, h_p ? kColGold : kColBorder, 1.0f);
+            draw_text_d2d(rt, br, f_bold, s_pls, L"+", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            push_hit(s_pls, HitRect::Kind::AuraSliderPlus, i);
+
+            draw_text_d2d(rt, br, f_tiny, D2D1::RectF(bar_r + 36.0f, sy0, x1 - 8.0f, sy1),
+                sliders[i].val_str, kColGoldBright, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+
+        y += ch + 8.0f;
+    }
+
+    // 6. Footer Action Row: Save to INI | Reset Layer | Reset School
+    {
+        const float fh = 32.0f;
+        const float f_y0 = std::min(y, body_bot - fh - 2.0f);
+        const float f_y1 = f_y0 + fh;
+        const float save_w = 240.0f;
+        const float rest_w = (w - save_w - 16.0f) * 0.5f;
+
+        const D2D1_RECT_F b_save = D2D1::RectF(x0, f_y0, x0 + save_w, f_y1);
+        const bool h_sv = is_hov();
+        draw_rrect(rt, br, b_save, 6.0f, h_sv ? kColCardHover : kColCardActive,
+            h_sv ? kColGoldBright : kColGold, 1.25f);
+        draw_text_d2d(rt, br, f_bold, b_save, L"Save Locked IDs to INI", kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_save, HitRect::Kind::AuraSaveIni);
+
+        const D2D1_RECT_F b_rl = D2D1::RectF(b_save.right + 8.0f, f_y0, b_save.right + 8.0f + rest_w, f_y1);
+        const bool h_rl = is_hov();
+        draw_rrect(rt, br, b_rl, 6.0f, h_rl ? kColCardHover : kColCard, h_rl ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_small, b_rl, L"Reset Layer", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_rl, HitRect::Kind::AuraResetLayer);
+
+        const D2D1_RECT_F b_rs = D2D1::RectF(b_rl.right + 8.0f, f_y0, x1, f_y1);
+        const bool h_rs = is_hov();
+        draw_rrect(rt, br, b_rs, 6.0f, h_rs ? kColCardHover : kColCard, h_rs ? kColGold : kColBorder, 1.0f);
+        draw_text_d2d(rt, br, f_small, b_rs, L"Reset School", kColText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        push_hit(b_rs, HitRect::Kind::AuraResetSchool);
+    }
+
     br->Release();
 }
 
@@ -2542,7 +3430,7 @@ void SpouseWardrobeOverlay::handle_paint() {
             sel ? kColGoldBright : (hov ? kColText : kColMuted), DWRITE_TEXT_ALIGNMENT_CENTER);
         if (sel) {
             br->SetColor(kColGoldBright);
-            rt->DrawLine(D2D1::Point2F(tr.left + 10.0f, tab_y1 - 1.0f), D2D1::Point2F(tr.right - 10.0f, tab_y1 - 1.0f), br, 2.0f);
+            rt->DrawLine(D2D1::Point2F(tr.left + 8.0f, tab_y1 - 1.0f), D2D1::Point2F(tr.right - 8.0f, tab_y1 - 1.0f), br, 2.0f);
         }
         push_hit(tr, HitRect::Kind::NavTab, navs[i].id);
     }
@@ -2572,7 +3460,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.3.6", menu_hk.c_str());
+        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.3.8", menu_hk.c_str());
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }

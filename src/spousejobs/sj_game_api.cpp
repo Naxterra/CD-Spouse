@@ -1550,6 +1550,8 @@ struct AtomicWitchLiveHandsBox {
 
 AtomicWitchLiveHandsBox g_witch_live_hands_box{};
 std::atomic_flag g_witch_live_hands_writer_lock = ATOMIC_FLAG_INIT;
+std::atomic<bool> g_aura_wants_live_hands{false};
+std::atomic<uint64_t> g_aura_last_hand_publish_ms{0u};
 
 void write_witch_live_hands_snapshot(const WitchLiveHandsSnapshot& src) noexcept {
     int spins = 0;
@@ -1590,10 +1592,13 @@ bool read_witch_live_hands_snapshot(WitchLiveHandsSnapshot& out) noexcept {
 using FnGetEffectInfoByIdx = const void*(__fastcall*)(void* effect_info_mgr, uint16_t effect_idx);
 using FnEffectDescCtor = void(__fastcall*)(void* desc_1e8);
 using FnEffectDescInitFromInfo = void(__fastcall*)(void* desc_1e8, uint64_t unused_rdx, const void* eff_data, const void* eff_info);
+using FnApplyEffectModifyParam = void(__fastcall*)(void* effect_core_plus_88, const void* modify_param_94, const char* emitter_name);
+using FnInternIndexedString = void(__fastcall*)(uint32_t* out_sym, const char* text, uint32_t flag1, uint32_t flag2);
+using FnEffectInstSetMatParam = void(__fastcall*)(void* effect_scene_inst, const uint32_t* param_name_sym, const void* mat_param_38);
 using FnEffectDescSetTransform = void(__fastcall*)(void* desc_1e8, const float* world_pos3, const float* world_rot4, const float* scale3, const float* origin_pos3);
 using FnEffectDescDtor = void(__fastcall*)(void* desc_1e8);
 using FnClientAddEffectEntry = void(__fastcall*)(void* effect_ctrl, void* add_req_210);
-using FnClientRemoveEffect = void(__fastcall*)(void* effect_ctrl, const uint32_t* effect_key, uint32_t tag_id, uint8_t immediate);
+using FnClientRemoveEffect = void(__fastcall*)(void* effect_ctrl, const uint32_t* effect_key, uint32_t tag_id, uint8_t graceful_fade);
 using FnEffectVecGrow50 = void(__fastcall*)(void* effect_ctrl_plus_50, uint32_t cur_cnt);
 using FnEffectDescMoveCtor = void(__fastcall*)(void* dst_1e8, void* src_1e8);
 
@@ -1696,108 +1701,15 @@ bool seh_lookup_effect_info_idx_by_key(
     }
 }
 
-bool seh_ascii_contains_ci(const char* hay, size_t max_len, const char* needle) noexcept {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = 0;
-    while (needle[nlen] != '\0') ++nlen;
-    size_t hlen = 0;
-    while (hlen < max_len && hay[hlen] != '\0') {
-        const unsigned char c = static_cast<unsigned char>(hay[hlen]);
-        if (c < 0x20u || c > 0x7Eu) return false;
-        ++hlen;
-    }
-    if (hlen < nlen || hlen == max_len) return false;
-    for (size_t i = 0; i + nlen <= hlen; ++i) {
-        size_t j = 0;
-        for (; j < nlen; ++j) {
-            char a = hay[i + j];
-            char b = needle[j];
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-            if (a != b) break;
-        }
-        if (j == nlen) return true;
-    }
-    return false;
-}
-
-struct EffectInfoDumpSample {
-    uint32_t key = 0u;
-    uint16_t idx = 0u;
-    uint64_t info_q[6] = {};
-    uint64_t data_q[5] = {};
-};
-
-bool seh_probe_effect_str_match(
-    const uint8_t* base,
-    size_t off,
-    uint32_t key,
-    uint32_t& out_idle_red,
-    uint32_t& out_char_aura,
-    uint32_t& out_crimson1) noexcept {
-    __try {
-        if (!is_valid_ptr(base)) return false;
-        const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(base + off);
-        if (!is_valid_ptr(p)) return false;
-        const char* cands[2] = {
-            reinterpret_cast<const char*>(p),
-            reinterpret_cast<const char*>(p + 8u)
-        };
-        for (int c = 0; c < 2; ++c) {
-            if (out_crimson1 == 0u && seh_ascii_contains_ci(cands[c], 160u, "crimson1")) {
-                out_crimson1 = key;
-                return true;
-            }
-            if (out_char_aura == 0u && seh_ascii_contains_ci(cands[c], 160u, "char_aura")) {
-                out_char_aura = key;
-                return true;
-            }
-            if (out_idle_red == 0u && seh_ascii_contains_ci(cands[c], 160u, "idle_red")) {
-                out_idle_red = key;
-                return true;
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void seh_dump_effect_info_sample(
-    const uint8_t* eff_info,
-    uint32_t key,
-    uint16_t idx,
-    EffectInfoDumpSample& out_sample) noexcept {
-    __try {
-        out_sample.key = key;
-        out_sample.idx = idx;
-        for (size_t i = 0; i < 6u; ++i) {
-            out_sample.info_q[i] = *reinterpret_cast<const uint64_t*>(eff_info + i * 8u);
-        }
-        const auto* eff_data = *reinterpret_cast<const uint8_t* const*>(eff_info + 0x10);
-        if (is_valid_ptr(eff_data)) {
-            for (size_t i = 0; i < 5u; ++i) {
-                out_sample.data_q[i] = *reinterpret_cast<const uint64_t*>(eff_data + i * 8u);
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void seh_resolve_ambient_aura_effect_keys(
+// Pure POD SEH scanner collecting all valid, non-empty EffectInfo keys from (*g_effect_info_mgr).
+// Kept free of C++ unwinding objects to satisfy MSVC C2712 under /EHsc.
+void seh_scan_valid_effect_info_keys_pod(
     const ResolvedSpouseSymbols& syms,
-    uint32_t& out_idle_red,
-    uint32_t& out_char_aura,
-    uint32_t& out_crimson1,
-    uint32_t& out_scanned,
-    EffectInfoDumpSample out_samples[3],
-    uint32_t& out_sample_cnt) noexcept {
-    out_idle_red = 0u;
-    out_char_aura = 0u;
-    out_crimson1 = 0u;
-    out_scanned = 0u;
-    out_sample_cnt = 0u;
-    if (!syms.g_effect_info_mgr || !syms.fn_get_effect_info_by_idx) {
+    uint32_t* out_keys,
+    size_t max_keys,
+    size_t& out_count) noexcept {
+    out_count = 0u;
+    if (!syms.g_effect_info_mgr || !syms.fn_get_effect_info_by_idx || !out_keys || max_keys == 0u) {
         return;
     }
     __try {
@@ -1811,18 +1723,15 @@ void seh_resolve_ambient_aura_effect_keys(
         if (!is_valid_ptr(buckets) || !is_valid_ptr(nodes)) return;
 
         const uint32_t b_limit = (bucket_cnt < 65536u) ? bucket_cnt : 65536u;
-        const size_t info_offs[6] = {0x00u, 0x08u, 0x20u, 0x28u, 0x30u, 0x38u};
-        const size_t data_offs[6] = {0x00u, 0x08u, 0x10u, 0x18u, 0x20u, 0x28u};
-        for (uint32_t b = 0u; b < b_limit; ++b) {
+        for (uint32_t b = 0u; b < b_limit && out_count < max_keys; ++b) {
             const uint8_t* bucket = buckets + (static_cast<size_t>(b) << 8);
             const uint32_t n = *reinterpret_cast<const uint32_t*>(bucket);
             if (n == 0u || n > 30u) continue;
-            for (uint32_t i = 0u; i < n; ++i) {
+            for (uint32_t i = 0u; i < n && out_count < max_keys; ++i) {
                 const uint32_t key = *reinterpret_cast<const uint32_t*>(bucket + 8u + static_cast<size_t>(i) * 8u);
                 const uint32_t node_idx = *reinterpret_cast<const uint32_t*>(bucket + 12u + static_cast<size_t>(i) * 8u);
                 if (key == 0u || node_idx >= 1048576u) continue;
-                // Permanently blacklist chaotic/noisy IDs (1001054 cube confetti, 1001353 Hexe crows+puddle, 1001368/1001369 orbs)
-                if (key == 1001054u || key == 1001353u || key == 1001368u || key == 1001369u) continue;
+                if (is_builtin_blacklisted_aura_key(key)) continue;
                 const uint8_t* node = nodes[node_idx];
                 if (!is_valid_ptr(node) || *reinterpret_cast<const uint32_t*>(node + 4u) != key) continue;
                 const uint16_t idx = *reinterpret_cast<const uint16_t*>(node + 8u);
@@ -1830,23 +1739,10 @@ void seh_resolve_ambient_aura_effect_keys(
                 const auto* eff_info = reinterpret_cast<const uint8_t*>(
                     reinterpret_cast<FnGetEffectInfoByIdx>(syms.fn_get_effect_info_by_idx)(eff_mgr_v, idx));
                 if (!is_valid_ptr(eff_info)) continue;
-                ++out_scanned;
-                if (out_sample_cnt < 3u) {
-                    seh_dump_effect_info_sample(eff_info, key, idx, out_samples[out_sample_cnt]);
-                    ++out_sample_cnt;
-                }
-                for (int k = 0; k < 6; ++k) {
-                    seh_probe_effect_str_match(eff_info, info_offs[k], key, out_idle_red, out_char_aura, out_crimson1);
-                }
-                const auto* eff_data = *reinterpret_cast<const uint8_t* const*>(eff_info + 0x10);
-                if (is_valid_ptr(eff_data)) {
-                    for (int k = 0; k < 6; ++k) {
-                        seh_probe_effect_str_match(eff_data, data_offs[k], key, out_idle_red, out_char_aura, out_crimson1);
-                    }
-                }
-                if (out_crimson1 != 0u && out_char_aura != 0u && out_idle_red != 0u) {
-                    return;
-                }
+                const uint32_t data_cnt = *reinterpret_cast<const uint32_t*>(eff_info + 0x18);
+                const void* eff_data = *reinterpret_cast<const void* const*>(eff_info + 0x10);
+                if (data_cnt == 0u || !is_valid_ptr(eff_data)) continue;
+                out_keys[out_count++] = key;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1941,6 +1837,516 @@ bool seh_push_effect_desc_to_ctrl_50_locked(
     return pushed;
 }
 
+// Native 0x38-byte MaterialParameterColor / MaterialParameterFloat stack structs passed to
+// EffectSceneInstance::vt[+0x308] (verified at CrimsonDesert.exe 0x006DA0ED..0x006DA28E).
+// Setting _targetBaseColor, _targetEmissiveColor (0xFFRRGGBB) and _targetColorLerpRatio (1.0f)
+// overrides the shader's baked temperature color spline with any arbitrary RGB hue at full brightness.
+struct alignas(8) NativeMaterialParamColor {
+    uintptr_t vtable = 0;
+    uint64_t ref_neg1 = 0xFFFFFFFFFFFFFFFFull;
+    uint64_t pad10 = 0;
+    uint16_t id18 = 0xFFFFu;
+    uint8_t flags1a = 0;
+    uint8_t pad1b[5]{};
+    uint64_t pad20 = 0;
+    uint32_t name_sym = 0;
+    uint32_t pad2c = 0;
+    uint32_t argb = 0xFFFFFFFFu;
+    uint32_t extra34 = 0xFFFFFFFFu;
+};
+static_assert(sizeof(NativeMaterialParamColor) == 0x38, "NativeMaterialParamColor must be 0x38 bytes");
+
+struct alignas(8) NativeMaterialParamFloat {
+    uintptr_t vtable = 0;
+    uint64_t ref_neg1 = 0xFFFFFFFFFFFFFFFFull;
+    uint64_t pad10 = 0;
+    uint16_t id18 = 0xFFFFu;
+    uint8_t flags1a = 0;
+    uint8_t pad1b[5]{};
+    uint64_t pad20 = 0;
+    uint32_t name_sym = 0;
+    uint32_t pad2c = 0;
+    float value = 0.0f;
+    float pad34 = 0.0f;
+};
+static_assert(sizeof(NativeMaterialParamFloat) == 0x38, "NativeMaterialParamFloat must be 0x38 bytes");
+
+struct EffectCtrlLockGuard {
+    void* lock_ptr = nullptr;
+    uint8_t priority_flag = 0;
+    uint8_t pad[7] = {};
+};
+
+bool seh_try_acquire_effect_ctrl_write_lock(
+    const ResolvedSpouseSymbols& syms,
+    const void* effect_ctrl,
+    EffectCtrlLockGuard& out_guard) noexcept {
+    out_guard = EffectCtrlLockGuard{};
+    if (!is_valid_ptr(effect_ctrl) || syms.fn_actor_write_lock == 0u || syms.fn_actor_write_unlock == 0u ||
+        syms.code_base == 0u || syms.code_size == 0u) {
+        return false;
+    }
+    const auto* eff_actor = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<const uint8_t*>(effect_ctrl) + 8u);
+    if (!is_valid_ptr(eff_actor)) return false;
+    void* actor_lock = *reinterpret_cast<void* const*>(eff_actor + 8u);
+    if (!is_valid_ptr(actor_lock)) return false;
+    const auto* lock_vt = *reinterpret_cast<const uintptr_t* const*>(actor_lock);
+    if (!is_valid_ptr(lock_vt) ||
+        lock_vt[3] < syms.code_base || lock_vt[3] >= syms.code_base + syms.code_size ||
+        lock_vt[4] < syms.code_base || lock_vt[4] >= syms.code_base + syms.code_size ||
+        lock_vt[6] < syms.code_base || lock_vt[6] >= syms.code_base + syms.code_size ||
+        lock_vt[8] < syms.code_base || lock_vt[8] >= syms.code_base + syms.code_size) {
+        return false;
+    }
+    reinterpret_cast<FnActorWriteLock>(syms.fn_actor_write_lock)(&out_guard, actor_lock, 1u);
+    return out_guard.lock_ptr != nullptr;
+}
+
+bool seh_ensure_effect_target_color_syms(ResolvedSpouseSymbols& syms) noexcept {
+    if (!syms.can_override_effect_target_color()) return false;
+    if (syms.target_color_syms_interned) return true;
+    __try {
+        auto fn = reinterpret_cast<FnInternIndexedString>(syms.fn_intern_indexed_string);
+        uint32_t sb = 0, se = 0, sl = 0;
+        fn(&sb, "_targetBaseColor", 1u, 0x2FFFFu);
+        fn(&se, "_targetEmissiveColor", 1u, 0x2FFFFu);
+        fn(&sl, "_targetColorLerpRatio", 1u, 0x2FFFFu);
+        if (sb != 0u && se != 0u && sl != 0u) {
+            syms.sym_target_base_color = sb;
+            syms.sym_target_emissive_color = se;
+            syms.sym_target_color_lerp_ratio = sl;
+            syms.target_color_syms_interned = true;
+            return true;
+        }
+        syms.target_color_syms_failed = true;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        syms.target_color_syms_failed = true;
+        return false;
+    }
+}
+
+uint64_t seh_probe_client_effect_inst_sig(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* host_client_actor,
+    uint32_t effect_key) noexcept {
+    if (!is_valid_ptr(host_client_actor) || effect_key == 0u) return 0u;
+    EffectCtrlLockGuard wguard{};
+    uint64_t sig = 0u;
+    __try {
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(host_client_actor + 0x68);
+        if (!is_valid_ptr(scene_comp)) return 0u;
+        const auto* effect_ctrl = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x60);
+        if (!is_valid_ptr(effect_ctrl)) return 0u;
+        if (!seh_try_acquire_effect_ctrl_write_lock(syms, effect_ctrl, wguard)) return 0u;
+        __try {
+            const auto* arr = *reinterpret_cast<const uint8_t* const*>(effect_ctrl + 0x90);
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x98);
+            const uint32_t cap = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x9C);
+            if (!is_valid_ptr(arr) || cnt == 0u || cnt > cap || cnt > 256u) return 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint8_t* entry = arr + static_cast<size_t>(i) * 0x258u;
+                if (*reinterpret_cast<const uint32_t*>(entry + 0x00) != effect_key) continue;
+                const auto* handles = *reinterpret_cast<const uint8_t* const*>(entry + 0x200);
+                const uint32_t hcnt = *reinterpret_cast<const uint32_t*>(entry + 0x208);
+                const uint32_t hcap = *reinterpret_cast<const uint32_t*>(entry + 0x20C);
+                if (!is_valid_ptr(handles) || hcnt == 0u || hcnt > hcap || hcnt > 64u) continue;
+                for (uint32_t h = 0u; h < hcnt; ++h) {
+                    const auto* p10 = *reinterpret_cast<const uint8_t* const*>(handles + static_cast<size_t>(h) * 0x18u + 0x10u);
+                    if (!is_valid_ptr(p10)) continue;
+                    const auto* obj = *reinterpret_cast<const uint8_t* const*>(p10 + 0x08u);
+                    if (!is_valid_ptr(obj) || obj[0x15u] != 0u) continue;
+                    const uint8_t* inst = obj - 0x28u;
+                    if (!is_valid_ptr(inst) || inst[0x5Cu] == 0u) continue;
+                    const void* core = *reinterpret_cast<void* const*>(inst + 0x250u);
+                    if (!is_valid_ptr(core)) continue;
+                    sig ^= (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(inst)) * 0x9E3779B97F4A7C15ull) + (h + 1u);
+                    if (sig == 0u) sig = 1u;
+                }
+            }
+        } __finally {
+            if (wguard.lock_ptr) {
+                reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&wguard);
+                wguard.lock_ptr = nullptr;
+            }
+        }
+        return sig;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+struct SavedEmitterTempColor {
+    uintptr_t render_data = 0;
+    uint32_t orig_6e8 = 0xFFu;
+    uint32_t orig_6ec = 0xFFFFFFFFu;
+    float orig_348[3]{}; // +0x348 EmitterRenderData::_color (float3)
+    float orig_368[3]{}; // +0x368 EmitterRenderData::_emissiveColor (float3)
+};
+constexpr size_t kMaxSavedEmitterTempColors = 32u;
+SavedEmitterTempColor g_saved_emitter_temp_colors[kMaxSavedEmitterTempColors]{};
+size_t g_saved_emitter_temp_color_count = 0u;
+
+void reset_saved_emitter_temp_colors() noexcept {
+    g_saved_emitter_temp_color_count = 0u;
+    for (auto& s : g_saved_emitter_temp_colors) {
+        s = SavedEmitterTempColor{};
+    }
+}
+
+SavedEmitterTempColor* find_or_record_emitter_temp_color(
+    uint8_t* render_data,
+    uint32_t cur_6e8,
+    uint32_t cur_6ec) noexcept {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(render_data);
+    for (size_t i = 0u; i < g_saved_emitter_temp_color_count; ++i) {
+        if (g_saved_emitter_temp_colors[i].render_data == key) {
+            return &g_saved_emitter_temp_colors[i];
+        }
+    }
+    if (g_saved_emitter_temp_color_count < kMaxSavedEmitterTempColors) {
+        auto& dst = g_saved_emitter_temp_colors[g_saved_emitter_temp_color_count++];
+        dst.render_data = key;
+        dst.orig_6e8 = cur_6e8;
+        dst.orig_6ec = cur_6ec;
+        std::memcpy(dst.orig_348, render_data + 0x348u, sizeof(dst.orig_348));
+        std::memcpy(dst.orig_368, render_data + 0x368u, sizeof(dst.orig_368));
+        return &dst;
+    }
+    return nullptr;
+}
+
+bool seh_apply_client_effect_target_color(
+    ResolvedSpouseSymbols& syms,
+    const uint8_t* host_client_actor,
+    uint32_t effect_key,
+    uint32_t tint_rgb,
+    uint32_t* out_applied_count = nullptr,
+    uint64_t* out_inst_sig = nullptr,
+    uint32_t* out_temp_emitters = nullptr,
+    uint32_t* out_orig_6e8 = nullptr,
+    uint32_t* out_orig_6ec = nullptr) noexcept {
+    if (out_applied_count) *out_applied_count = 0u;
+    if (out_inst_sig) *out_inst_sig = 0u;
+    if (out_temp_emitters) *out_temp_emitters = 0u;
+    if (out_orig_6e8) *out_orig_6e8 = 0xFFu;
+    if (out_orig_6ec) *out_orig_6ec = 0u;
+    if (!seh_ensure_effect_target_color_syms(syms) || !is_valid_ptr(host_client_actor) || effect_key == 0u) {
+        return false;
+    }
+    EffectCtrlLockGuard wguard{};
+    uint32_t applied = 0u;
+    uint32_t temp_emitters = 0u;
+    uint32_t first_orig_6e8 = 0xFFu;
+    uint32_t first_orig_6ec = 0u;
+    uint64_t sig = 0u;
+    __try {
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(host_client_actor + 0x68);
+        if (!is_valid_ptr(scene_comp)) return false;
+        const auto* effect_ctrl = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x60);
+        if (!is_valid_ptr(effect_ctrl)) return false;
+        if (!seh_try_acquire_effect_ctrl_write_lock(syms, effect_ctrl, wguard)) return false;
+        __try {
+            const auto* arr = *reinterpret_cast<const uint8_t* const*>(effect_ctrl + 0x90);
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x98);
+            const uint32_t cap = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x9C);
+            if (!is_valid_ptr(arr) || cnt == 0u || cnt > cap || cnt > 256u) return false;
+
+            const bool use_tint = (tint_rgb != kAuraTintNative);
+            const uint32_t argb = use_tint ? (0xFF000000u | (tint_rgb & 0x00FFFFFFu)) : 0xFFFFFFFFu;
+
+            NativeMaterialParamColor p_base{};
+            p_base.vtable = syms.vt_material_param_color;
+            p_base.name_sym = syms.sym_target_base_color;
+            p_base.argb = argb;
+
+            NativeMaterialParamColor p_emi{};
+            p_emi.vtable = syms.vt_material_param_color;
+            p_emi.name_sym = syms.sym_target_emissive_color;
+            p_emi.argb = argb;
+
+            NativeMaterialParamFloat p_lerp{};
+            p_lerp.vtable = syms.vt_material_param_float;
+            p_lerp.name_sym = 0u;
+            p_lerp.value = use_tint ? 1.0f : 0.0f;
+
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint8_t* entry = arr + static_cast<size_t>(i) * 0x258u;
+                if (*reinterpret_cast<const uint32_t*>(entry + 0x00) != effect_key) continue;
+                const auto* handles = *reinterpret_cast<const uint8_t* const*>(entry + 0x200);
+                const uint32_t hcnt = *reinterpret_cast<const uint32_t*>(entry + 0x208);
+                const uint32_t hcap = *reinterpret_cast<const uint32_t*>(entry + 0x20C);
+                if (!is_valid_ptr(handles) || hcnt == 0u || hcnt > hcap || hcnt > 64u) continue;
+                for (uint32_t h = 0u; h < hcnt; ++h) {
+                    const auto* p10 = *reinterpret_cast<const uint8_t* const*>(handles + static_cast<size_t>(h) * 0x18u + 0x10u);
+                    if (!is_valid_ptr(p10)) continue;
+                    const auto* obj = *reinterpret_cast<const uint8_t* const*>(p10 + 0x08u);
+                    if (!is_valid_ptr(obj) || obj[0x15u] != 0u) continue;
+                    auto* inst = const_cast<uint8_t*>(obj - 0x28u);
+                    if (!is_valid_ptr(inst) || inst[0x5Cu] == 0u) continue;
+                    const auto* core = *reinterpret_cast<const uint8_t* const*>(inst + 0x250u);
+                    if (!is_valid_ptr(core)) continue;
+                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(inst);
+                    const uintptr_t vt_va = reinterpret_cast<uintptr_t>(vt);
+                    if (!is_valid_ptr(vt) || vt_va < syms.module_base ||
+                        vt_va + 0x310u > syms.module_base + syms.image_size) {
+                        continue;
+                    }
+                    const uintptr_t fn308_va = vt[0x308u / sizeof(uintptr_t)];
+                    if (fn308_va < syms.code_base || fn308_va >= syms.code_base + syms.code_size) continue;
+                    auto fn308 = reinterpret_cast<FnEffectInstSetMatParam>(fn308_va);
+                    if (use_tint) {
+                        fn308(inst, &syms.sym_target_base_color, &p_base);
+                        fn308(inst, &syms.sym_target_emissive_color, &p_emi);
+                    }
+                    fn308(inst, &syms.sym_target_color_lerp_ratio, &p_lerp);
+
+                    // Verified in CrimsonDesert.exe 0x033DFD22..0x033DFE12, 0x03463FC7..0x03463FD2,
+                    // 0x0346545F..0x03465473, and 0x034657A4..0x03465929:
+                    // EffectCore + 0x2B8 is the 0x310-byte EmitterInstance array (count at +0x2C0).
+                    // Each emitter's render_data = *(e + 0x40) - 0x28 stores _color (float3) at +0x348,
+                    // _emissiveColor (float3) at +0x368, cached _temperatureColorSpline index at +0x6E8
+                    // (0xFF disables the baked spline), and _temperatureColor ARGB at +0x6EC, all
+                    // uploaded directly to the GPU shader constant buffer every frame.
+                    const auto* emitters = *reinterpret_cast<const uint8_t* const*>(core + 0x2B8u);
+                    const uint32_t ecount = *reinterpret_cast<const uint32_t*>(core + 0x2C0u);
+                    if (is_valid_ptr(emitters) && ecount > 0u && ecount <= 32u) {
+                        for (uint32_t ei = 0u; ei < ecount; ++ei) {
+                            const uint8_t* em = emitters + static_cast<size_t>(ei) * 0x310u;
+                            auto* raw40 = *reinterpret_cast<uint8_t* const*>(em + 0x40u);
+                            if (!is_valid_ptr(raw40)) continue;
+                            uint8_t* render_data = raw40 - 0x28u;
+                            if (!is_valid_ptr(render_data)) continue;
+                            auto* p_spline = reinterpret_cast<uint32_t*>(render_data + 0x6E8u);
+                            auto* p_temp_col = reinterpret_cast<uint32_t*>(render_data + 0x6ECu);
+                            const uint32_t cur_6e8 = *p_spline;
+                            const uint32_t cur_6ec = *p_temp_col;
+                            if (auto* saved = find_or_record_emitter_temp_color(render_data, cur_6e8, cur_6ec)) {
+                                if (temp_emitters == 0u) {
+                                    first_orig_6e8 = saved->orig_6e8;
+                                    first_orig_6ec = saved->orig_6ec;
+                                }
+                                auto* p_348 = reinterpret_cast<float*>(render_data + 0x348u);
+                                auto* p_368 = reinterpret_cast<float*>(render_data + 0x368u);
+                                if (use_tint) {
+                                    const auto srgb_to_lin = [](uint32_t ch) noexcept -> float {
+                                        const float s = static_cast<float>(ch & 0xFFu) / 255.0f;
+                                        return std::pow(s, 2.2f);
+                                    };
+                                    const float rf = srgb_to_lin(tint_rgb >> 16u);
+                                    const float gf = srgb_to_lin(tint_rgb >> 8u);
+                                    const float bf = srgb_to_lin(tint_rgb);
+                                    const float c_peak = std::max({saved->orig_348[0], saved->orig_348[1], saved->orig_348[2]});
+                                    const float e_peak = std::max({saved->orig_368[0], saved->orig_368[1], saved->orig_368[2]});
+                                    if (c_peak > 0.001f) {
+                                        p_348[0] = rf * c_peak;
+                                        p_348[1] = gf * c_peak;
+                                        p_348[2] = bf * c_peak;
+                                    } else {
+                                        std::memcpy(p_348, saved->orig_348, sizeof(saved->orig_348));
+                                    }
+                                    if (e_peak > 0.001f) {
+                                        p_368[0] = rf * e_peak;
+                                        p_368[1] = gf * e_peak;
+                                        p_368[2] = bf * e_peak;
+                                    } else if (c_peak <= 0.001f) {
+                                        p_368[0] = rf;
+                                        p_368[1] = gf;
+                                        p_368[2] = bf;
+                                    } else {
+                                        std::memcpy(p_368, saved->orig_368, sizeof(saved->orig_368));
+                                    }
+                                    *p_spline = 0xFFu;
+                                    *p_temp_col = argb;
+                                } else {
+                                    std::memcpy(p_348, saved->orig_348, sizeof(saved->orig_348));
+                                    std::memcpy(p_368, saved->orig_368, sizeof(saved->orig_368));
+                                    *p_spline = saved->orig_6e8;
+                                    *p_temp_col = saved->orig_6ec;
+                                }
+                                ++temp_emitters;
+                            }
+                        }
+                    }
+
+                    ++applied;
+                    sig ^= (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(inst)) * 0x9E3779B97F4A7C15ull) + (h + 1u);
+                    if (sig == 0u) sig = 1u;
+                }
+            }
+        } __finally {
+            if (wguard.lock_ptr) {
+                reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&wguard);
+                wguard.lock_ptr = nullptr;
+            }
+        }
+        if (out_applied_count) *out_applied_count = applied;
+        if (out_inst_sig) *out_inst_sig = sig;
+        if (out_temp_emitters) *out_temp_emitters = temp_emitters;
+        if (out_orig_6e8) *out_orig_6e8 = first_orig_6e8;
+        if (out_orig_6ec) *out_orig_6ec = first_orig_6ec;
+        return applied > 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Read-only snapshot of one attached effect's per-emitter color state, used to verify that a
+// tint written by seh_apply_client_effect_target_color is still present on the live EmitterRenderData
+// (the engine re-reads +0x6E8/+0x6EC from the material in 0x033DF050 when the emitter render data is dirtied).
+struct EffectColorProbeEmitter {
+    uintptr_t render_data = 0;
+    uint32_t v6e4 = 0;
+    uint32_t v6e8 = 0;
+    uint32_t v6ec = 0;
+    uint8_t v6f3 = 0;
+    uint8_t v6f4 = 0;
+    float col[3]{};
+    float emi[3]{};
+    float col_mul = 0.0f;
+    float emi_mul = 0.0f;
+};
+struct EffectColorProbeResult {
+    static constexpr size_t kMaxEmitters = 8u;
+    static constexpr size_t kMaxKeys = 24u;
+    uint32_t ctrl_entry_count = 0u;
+    uint32_t key_entries = 0u;
+    uint32_t handles = 0u;
+    uint32_t insts = 0u;
+    uint32_t emitters_total = 0u;
+    uint32_t reverted = 0u;
+    size_t emitter_cnt = 0u;
+    EffectColorProbeEmitter em[kMaxEmitters]{};
+    size_t key_cnt = 0u;
+    uint32_t keys[kMaxKeys]{};
+    uint32_t key_handles[kMaxKeys]{};
+};
+
+bool seh_probe_client_effect_color_state(
+    const ResolvedSpouseSymbols& syms,
+    const uint8_t* host_client_actor,
+    uint32_t effect_key,
+    uint32_t tint_rgb,
+    EffectColorProbeResult& out) noexcept {
+    out = EffectColorProbeResult{};
+    if (!is_valid_ptr(host_client_actor) || effect_key == 0u) return false;
+    const bool use_tint = (tint_rgb != kAuraTintNative);
+    const uint32_t argb = use_tint ? (0xFF000000u | (tint_rgb & 0x00FFFFFFu)) : 0xFFFFFFFFu;
+    EffectCtrlLockGuard wguard{};
+    __try {
+        const auto* scene_comp = *reinterpret_cast<const uint8_t* const*>(host_client_actor + 0x68);
+        if (!is_valid_ptr(scene_comp)) return false;
+        const auto* effect_ctrl = *reinterpret_cast<const uint8_t* const*>(scene_comp + 0x60);
+        if (!is_valid_ptr(effect_ctrl)) return false;
+        if (!seh_try_acquire_effect_ctrl_write_lock(syms, effect_ctrl, wguard)) return false;
+        __try {
+            const auto* arr = *reinterpret_cast<const uint8_t* const*>(effect_ctrl + 0x90);
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x98);
+            const uint32_t cap = *reinterpret_cast<const uint32_t*>(effect_ctrl + 0x9C);
+            if (!is_valid_ptr(arr) || cnt == 0u || cnt > cap || cnt > 256u) return false;
+            out.ctrl_entry_count = cnt;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint8_t* entry = arr + static_cast<size_t>(i) * 0x258u;
+                const uint32_t key = *reinterpret_cast<const uint32_t*>(entry + 0x00);
+                const auto* handles = *reinterpret_cast<const uint8_t* const*>(entry + 0x200);
+                const uint32_t hcnt = *reinterpret_cast<const uint32_t*>(entry + 0x208);
+                const uint32_t hcap = *reinterpret_cast<const uint32_t*>(entry + 0x20C);
+                if (out.key_cnt < EffectColorProbeResult::kMaxKeys) {
+                    out.keys[out.key_cnt] = key;
+                    out.key_handles[out.key_cnt] = hcnt;
+                    ++out.key_cnt;
+                }
+                if (key != effect_key) continue;
+                ++out.key_entries;
+                if (!is_valid_ptr(handles) || hcnt == 0u || hcnt > hcap || hcnt > 64u) continue;
+                for (uint32_t h = 0u; h < hcnt; ++h) {
+                    ++out.handles;
+                    const auto* p10 = *reinterpret_cast<const uint8_t* const*>(handles + static_cast<size_t>(h) * 0x18u + 0x10u);
+                    if (!is_valid_ptr(p10)) continue;
+                    const auto* obj = *reinterpret_cast<const uint8_t* const*>(p10 + 0x08u);
+                    if (!is_valid_ptr(obj) || obj[0x15u] != 0u) continue;
+                    const uint8_t* inst = obj - 0x28u;
+                    if (!is_valid_ptr(inst) || inst[0x5Cu] == 0u) continue;
+                    const auto* core = *reinterpret_cast<const uint8_t* const*>(inst + 0x250u);
+                    if (!is_valid_ptr(core)) continue;
+                    ++out.insts;
+                    const auto* emitters = *reinterpret_cast<const uint8_t* const*>(core + 0x2B8u);
+                    const uint32_t ecount = *reinterpret_cast<const uint32_t*>(core + 0x2C0u);
+                    if (!is_valid_ptr(emitters) || ecount == 0u || ecount > 32u) continue;
+                    for (uint32_t ei = 0u; ei < ecount; ++ei) {
+                        const uint8_t* em = emitters + static_cast<size_t>(ei) * 0x310u;
+                        const auto* raw40 = *reinterpret_cast<const uint8_t* const*>(em + 0x40u);
+                        if (!is_valid_ptr(raw40)) continue;
+                        const uint8_t* rd = raw40 - 0x28u;
+                        if (!is_valid_ptr(rd)) continue;
+                        ++out.emitters_total;
+                        const uint32_t v6e8 = *reinterpret_cast<const uint32_t*>(rd + 0x6E8u);
+                        const uint32_t v6ec = *reinterpret_cast<const uint32_t*>(rd + 0x6ECu);
+                        if (use_tint && (v6e8 != 0xFFu || v6ec != argb)) {
+                            ++out.reverted;
+                        }
+                        if (out.emitter_cnt < EffectColorProbeResult::kMaxEmitters) {
+                            auto& d = out.em[out.emitter_cnt++];
+                            d.render_data = reinterpret_cast<uintptr_t>(rd);
+                            d.v6e4 = *reinterpret_cast<const uint32_t*>(rd + 0x6E4u);
+                            d.v6e8 = v6e8;
+                            d.v6ec = v6ec;
+                            d.v6f3 = rd[0x6F3u];
+                            d.v6f4 = rd[0x6F4u];
+                            std::memcpy(d.col, rd + 0x348u, sizeof(d.col));
+                            std::memcpy(d.emi, rd + 0x368u, sizeof(d.emi));
+                            d.col_mul = *reinterpret_cast<const float*>(rd + 0x360u);
+                            d.emi_mul = *reinterpret_cast<const float*>(rd + 0x374u);
+                        }
+                    }
+                }
+            }
+        } __finally {
+            if (wguard.lock_ptr) {
+                reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&wguard);
+                wguard.lock_ptr = nullptr;
+            }
+        }
+        return out.key_entries > 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void log_effect_color_probe(const char* tag, uint32_t effect_key, uint32_t tint_rgb, const EffectColorProbeResult& r) noexcept {
+    try {
+        auto& log = nax::Logger::instance();
+        const std::string tint_hex = format_aura_tint_hex(tint_rgb);
+        std::string keys;
+        for (size_t k = 0u; k < r.key_cnt; ++k) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%s%u(h%u)", k ? "," : "", r.keys[k], r.key_handles[k]);
+            keys += b;
+        }
+        log.info("AuraTintProbe[%s]: key=%u tint=%s ctrlEntries=%u keyEntries=%u handles=%u insts=%u emitters=%u reverted=%u allKeys=[%s].",
+            tag, effect_key, tint_hex.c_str(), r.ctrl_entry_count, r.key_entries, r.handles, r.insts,
+            r.emitters_total, r.reverted, keys.c_str());
+        for (size_t e = 0u; e < r.emitter_cnt; ++e) {
+            const auto& d = r.em[e];
+            log.info("AuraTintProbe[%s]:   em%zu rd=0x%llX 6e4=0x%X 6e8=0x%X 6ec=0x%08X 6f3=0x%02X 6f4=0x%02X col=(%.3f,%.3f,%.3f)x%.3f emi=(%.3f,%.3f,%.3f)x%.3f.",
+                tag, e, static_cast<unsigned long long>(d.render_data), d.v6e4, d.v6e8, d.v6ec, d.v6f3, d.v6f4,
+                d.col[0], d.col[1], d.col[2], d.col_mul, d.emi[0], d.emi[1], d.emi[2], d.emi_mul);
+        }
+    } catch (...) {
+    }
+}
+
+// Native 0x94-byte EffectModifyParam struct passed to fn_apply_effect_modify_param (0x00C6EDC0).
+// Verified from 0x00C6F0C1..0x00C6F23D and 0x027A75F9..0x027A7624:
+// +0x0C float[3] Color (0..1 RGB, flag 0x90 bit 1 = 0x02)
+// +0x18 float[3] EmissiveColor (0..1 RGB, flag 0x90 bit 2 = 0x04)
+// +0x58 float    Opacity (flag 0x90 bit 4 = 0x10)
+struct alignas(4) NativeEffectModifyParam {
+    uint8_t raw[0x94]{};
+};
+static_assert(sizeof(NativeEffectModifyParam) == 0x94, "NativeEffectModifyParam must be 0x94 bytes");
+
 bool seh_spawn_client_world_effect(
     const ResolvedSpouseSymbols& syms,
     const uint8_t* host_client_actor,
@@ -1951,7 +2357,8 @@ bool seh_spawn_client_world_effect(
     float uniform_scale,
     bool free_world_space,
     uint8_t* out_fail_stage = nullptr,
-    uint16_t* out_eff_idx = nullptr) noexcept {
+    uint16_t* out_eff_idx = nullptr,
+    uint32_t tint_rgb = kAuraTintNative) noexcept {
     (void)tag_id;
     if (out_fail_stage) *out_fail_stage = 0u;
     if (out_eff_idx) *out_eff_idx = kInvalidIndex16;
@@ -2004,12 +2411,36 @@ bool seh_spawn_client_world_effect(
             return false;
         }
 
-        alignas(16) uint8_t desc[0x1E8]{};
+        // Use keyed FnClientAddEffectEntry (add_req[0x210], desc at +0x18) for actor-attached effects
+        // so FnClientRemoveEffect(&effect_key, 0, 0) can destroy them immediately on toggle OFF or key swap.
+        const bool use_keyed_add = (!free_world_space && syms.fn_client_add_effect_entry != 0u);
+        alignas(16) uint8_t add_req[0x210]{};
+        uint8_t* desc = use_keyed_add ? (add_req + 0x18) : add_req;
         reinterpret_cast<FnEffectDescCtor>(syms.fn_effect_desc_ctor)(desc);
         bool ok = false;
         __try {
             reinterpret_cast<FnEffectDescInitFromInfo>(syms.fn_effect_desc_init_from_info)(
                 desc, 0ull, eff_data, eff_info);
+            // Apply native multiplicative Color + EmissiveColor tint via ApplyEffectModifyParam (0x00C6EDC0)
+            // at spawn time, verified visually on 1000905 (Soul Knight pulsing body aura).
+            if (tint_rgb != kAuraTintNative && syms.fn_apply_effect_modify_param != 0u) {
+                NativeEffectModifyParam mparam{};
+                const float r = static_cast<float>((tint_rgb >> 16u) & 0xFFu) / 255.0f;
+                const float g = static_cast<float>((tint_rgb >> 8u) & 0xFFu) / 255.0f;
+                const float b = static_cast<float>(tint_rgb & 0xFFu) / 255.0f;
+                auto* col = reinterpret_cast<float*>(mparam.raw + 0x0Cu);
+                col[0] = r;
+                col[1] = g;
+                col[2] = b;
+                auto* emi = reinterpret_cast<float*>(mparam.raw + 0x18u);
+                emi[0] = r;
+                emi[1] = g;
+                emi[2] = b;
+                mparam.raw[0x90u] = 0x06u; // bit1=Color, bit2=EmissiveColor
+                const char* empty_emitter = syms.g_effect_empty_emitter_name ? syms.g_effect_empty_emitter_name : "";
+                reinterpret_cast<FnApplyEffectModifyParam>(syms.fn_apply_effect_modify_param)(
+                    desc + 0x88u, mparam.raw, empty_emitter);
+            }
             // Verified at 0x0080A72E..0x0080A7D5: free world-space mode flags (desc+0x43=1, desc+0x38=3)
             // MUST be set BEFORE FnEffectDescSetTransform, and arg2 (rdx) is the local offset ({0,0,0})
             // while arg5 ([rsp+0x20]) is the world-space position (sector*1000 + pos) so coords are not doubled.
@@ -2017,7 +2448,7 @@ bool seh_spawn_client_world_effect(
                 desc[0x43] = 1u;
                 desc[0x38] = 3u;
             }
-            const float sc = (std::isfinite(uniform_scale) && uniform_scale > 0.1f && uniform_scale < 5.0f)
+            const float sc = (std::isfinite(uniform_scale) && uniform_scale >= 0.04f && uniform_scale <= 5.0f)
                 ? uniform_scale
                 : 1.0f;
             const float zero_offset[3] = {0.0f, 0.0f, 0.0f};
@@ -2027,7 +2458,22 @@ bool seh_spawn_client_world_effect(
             desc[0x198] |= 4u;
             desc[0x1E4] = reinterpret_cast<const uint8_t*>(eff_data)[0x128];
 
-            ok = seh_push_effect_desc_to_ctrl_50_locked(syms, effect_ctrl, desc, out_fail_stage);
+            if (use_keyed_add) {
+                // Match native caller initialization at 0x0075CFCE..0x0075D09B:
+                // +0x0C..0x17 float3(1,1,1), +0x200 = 0, +0x201 = 0x05.
+                *reinterpret_cast<uint32_t*>(add_req + 0x00) = effect_key;
+                *reinterpret_cast<uint32_t*>(add_req + 0x04) = 0u;
+                auto* add_scale = reinterpret_cast<float*>(add_req + 0x0Cu);
+                add_scale[0] = 1.0f;
+                add_scale[1] = 1.0f;
+                add_scale[2] = 1.0f;
+                add_req[0x200] = 0u;
+                add_req[0x201] = 0x05u;
+                reinterpret_cast<FnClientAddEffectEntry>(syms.fn_client_add_effect_entry)(effect_ctrl, add_req);
+                ok = true;
+            } else {
+                ok = seh_push_effect_desc_to_ctrl_50_locked(syms, effect_ctrl, desc, out_fail_stage);
+            }
         } __finally {
             reinterpret_cast<FnEffectDescDtor>(syms.fn_effect_desc_dtor)(desc);
         }
@@ -2053,8 +2499,33 @@ bool seh_remove_client_effect(
         void* effect_ctrl = *reinterpret_cast<void* const*>(scene_comp + 0x60);
         if (!is_valid_ptr(effect_ctrl)) return false;
         uint32_t key_copy = effect_key;
-        // Engine spawns via EffectDesc with sub_id=0 and removes via xor r8d, r8d (r8d=0, r9b=1) in witch_client_vfx_dtor_remove.
-        reinterpret_cast<FnClientRemoveEffect>(syms.fn_client_remove_effect)(effect_ctrl, &key_copy, 0u, 1u);
+        // Verified in CrimsonDesert.exe callers (0x00682262, 0x006823A8, 0x005D2F27):
+        // r9b=0 requests immediate removal; additionally zero entry+0x220 (delayed expiry timestamp)
+        // on matching pending-removal entries in effect_ctrl+0xA0 under the owner actor write lock
+        // (verified in 0x005EF650 -> 0x005D82E0) so EffectSceneManager::vt[+0xA0] destroys the
+        // EffectInstance on the very next frame without concurrent vector races.
+        reinterpret_cast<FnClientRemoveEffect>(syms.fn_client_remove_effect)(effect_ctrl, &key_copy, 0u, 0u);
+        EffectCtrlLockGuard wguard{};
+        if (seh_try_acquire_effect_ctrl_write_lock(syms, effect_ctrl, wguard)) {
+            __try {
+                auto* pend_arr = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(effect_ctrl) + 0xA0);
+                const uint32_t pend_cnt = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(effect_ctrl) + 0xA8);
+                const uint32_t pend_cap = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(effect_ctrl) + 0xAC);
+                if (is_valid_ptr(pend_arr) && pend_cnt > 0u && pend_cnt <= pend_cap && pend_cnt <= 256u) {
+                    for (uint32_t i = 0u; i < pend_cnt; ++i) {
+                        uint8_t* pe = pend_arr + static_cast<size_t>(i) * 0x258u;
+                        if (*reinterpret_cast<const uint32_t*>(pe + 0x00) == effect_key) {
+                            *reinterpret_cast<uint64_t*>(pe + 0x220) = 0ull;
+                        }
+                    }
+                }
+            } __finally {
+                if (wguard.lock_ptr) {
+                    reinterpret_cast<FnActorWriteUnlock>(syms.fn_actor_write_unlock)(&wguard);
+                    wguard.lock_ptr = nullptr;
+                }
+            }
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -7564,7 +8035,8 @@ uint8_t seh_suppress_or_restore_civilian_fear_detect(
     uint32_t /*self_player_key*/,
     bool suppress_fear,
     uint16_t calm_detect_idx,
-    uint32_t cmd_session_epoch) noexcept {
+    uint32_t cmd_session_epoch,
+    bool in_active_combat = false) noexcept {
     if (!spouse_actor || spouse_actor_key == 0 || !syms.fn_actor_write_lock || !syms.fn_actor_write_unlock) {
         return 0u;
     }
@@ -7965,18 +8437,13 @@ uint8_t seh_suppress_or_restore_civilian_fear_detect(
         (static_cast<uint64_t>(diag_b40) << 56);
     g_observed_spouse_detect_diag.store(packed_diag, std::memory_order_relaxed);
 
-    const bool in_civilian_panic_state =
-        fdiag.valid && (
-            fdiag.ai_s1_hash == 0x7F71DC2Cu ||
-            fdiag.ai_s1_hash == 0x4EA7F942u ||
-            fdiag.ai_s1_hash == 0xCFFF126Bu ||
-            fdiag.ai_s1_hash == 0x2FAC22ECu ||
-            fdiag.ai_s1_hash == 0xBA7DA7C7u ||
-            fdiag.ai_s1_hash == 0xB587081Cu ||
-            fdiag.ai_s1_hash == 0xFD1310D9u ||
-            fdiag.ai_s1_hash == 0x0C38CD70u);
-    if (detect_target_comp && syms.fn_clear_detect_target != 0 &&
-        (is_fear_or_runaway_detect_reaction(cur_reaction) || in_civilian_panic_state || sp_act_flag == 2u)) {
+    const CivilianFearRecoveryDecision fear_dec = evaluate_civilian_fear_recovery(
+        is_fear_or_runaway_detect_reaction(cur_reaction),
+        fdiag.valid,
+        fdiag.ai_s1_hash,
+        sp_act_flag,
+        in_active_combat);
+    if (detect_target_comp && syms.fn_clear_detect_target != 0 && fear_dec.clear_detect_target) {
         __try {
             // Engine reset sequence verified at 0x023DBD13..0x023DBD3E:
             // ClearDetectTarget(detect_target_comp, 5) followed by original vt[+0x150](0, 0.0f, 0, 0, 0.0f) to reset gauge.
@@ -7997,7 +8464,7 @@ uint8_t seh_suppress_or_restore_civilian_fear_detect(
         }
     }
 
-    if (sp_act_flag == 2u || in_civilian_panic_state) {
+    if (fear_dec.send_calm_follow) {
         flags |= 4u;
     }
 
@@ -9924,9 +10391,10 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                         fb.status = 1;
                                     } else {
                                         const bool want_suppress_fear = (cmd.suppress_civilian_fear != 0);
+                                        const bool in_active_combat = (enemy_cnt > 0u || spouse_own_cnt > 0u);
                                         const uint8_t fear_flags = seh_suppress_or_restore_civilian_fear_detect(
                                             syms, spouse_actor, spawned_key, self_key, want_suppress_fear,
-                                            cmd.calm_detect_reaction_idx, cmd.session_epoch);
+                                            cmd.calm_detect_reaction_idx, cmd.session_epoch, in_active_combat);
                                         if (want_suppress_fear) {
                                             fb.extra_flags |= 8u;
                                         }
@@ -13481,6 +13949,30 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             syms_.fn_get_effect_info_by_idx = fn_get_eff;
             syms_.fn_effect_desc_init_from_info = fn_init;
             syms_.fn_effect_desc_set_transform = fn_set_xf;
+
+            // Resolve native fn_apply_effect_modify_param (0x00C6EDC0) and empty emitter string from EffectDescInitFromInfo.
+            // Verified at fn_init + 0x368: 4C 8D 05 ?? ?? ?? ?? 48 8D 53 04 48 8D 8F 88 00 00 00 E8 ?? ?? ?? ??
+            const size_t init_off = static_cast<size_t>(fn_init - code_va);
+            if (init_off + 0x3A0u <= code_sec.size) {
+                static constexpr uint8_t kLeaR8Rip[3] = {0x4Cu, 0x8Du, 0x05u};
+                for (size_t off = init_off + 0x330u; off + 0x17u <= init_off + 0x3A0u; ++off) {
+                    if (code_bytes[off + 0x00] == 0x4Cu && code_bytes[off + 0x01] == 0x8Du && code_bytes[off + 0x02] == 0x05u &&
+                        code_bytes[off + 0x07] == 0x48u && code_bytes[off + 0x08] == 0x8Du && code_bytes[off + 0x09] == 0x53u && code_bytes[off + 0x0A] == 0x04u &&
+                        code_bytes[off + 0x0B] == 0x48u && code_bytes[off + 0x0C] == 0x8Du && code_bytes[off + 0x0D] == 0x8Fu &&
+                        code_bytes[off + 0x0E] == 0x88u && code_bytes[off + 0x0F] == 0x00u && code_bytes[off + 0x10] == 0x00u && code_bytes[off + 0x11] == 0x00u &&
+                        code_bytes[off + 0x12] == 0xE8u) {
+                        uintptr_t empty_va = 0, fn_mod = 0;
+                        if (seh_resolve_rip_checked(code_bytes + off, code_va + off, kLeaR8Rip, 3, 3, 7, empty_va) &&
+                            seh_resolve_rip_checked(code_bytes + off + 0x12u, code_va + off + 0x12u, kCallOp, 1, 1, 5, fn_mod) &&
+                            is_in_module(empty_va, module_base, image_size) &&
+                            is_in_range(fn_mod, code_va, code_sec.size)) {
+                            syms_.g_effect_empty_emitter_name = reinterpret_cast<const char*>(empty_va);
+                            syms_.fn_apply_effect_modify_param = fn_mod;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     if (find_unique_pat("witch_client_vfx_add",
@@ -13506,6 +13998,38 @@ bool SpouseJobsBridge::initialize(uintptr_t module_base) {
             is_in_range(fn_rem, code_va, code_sec.size)) {
             syms_.fn_effect_desc_dtor = fn_dtor;
             syms_.fn_client_remove_effect = fn_rem;
+        }
+    }
+    if (find_unique_pat("effect_target_color_intern",
+            "41 B9 FF FF 02 00 41 B8 01 00 00 00 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "90 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+            "C7 85 20 01 00 00 F1 87 05 FF C7 44 24 60 00 14 FF FF",
+            hit) && hit + 0x1F <= code_sec.size) {
+        uintptr_t fn_intern = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x1A, code_va + hit + 0x1A, kCallOp, 1, 1, 5, fn_intern) &&
+            is_in_range(fn_intern, code_va, code_sec.size)) {
+            syms_.fn_intern_indexed_string = fn_intern;
+        }
+    }
+    if (find_unique_pat("effect_mat_param_color_vt",
+            "44 89 45 A0 48 8D 15 ?? ?? ?? ?? 48 89 54 24 78 89 5D A8 89 45 AC "
+            "48 8D 1D ?? ?? ?? ?? 48 89 5D B0",
+            hit) && hit + 0x0B <= code_sec.size) {
+        uintptr_t vt_col = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x04, code_va + hit + 0x04, kLeaRdxRip, 3, 3, 7, vt_col) &&
+            is_in_module(vt_col, module_base, image_size)) {
+            syms_.vt_material_param_color = vt_col;
+        }
+    }
+    if (find_unique_pat("effect_mat_param_float_vt",
+            "4C 89 7D 08 44 89 7D 10 4C 8D 35 ?? ?? ?? ?? 4C 89 75 E8 "
+            "C5 FA 11 75 18 C5 7A 11 45 1C",
+            hit) && hit + 0x0F <= code_sec.size) {
+        static constexpr uint8_t kLeaR14Rip[3] = {0x4Cu, 0x8Du, 0x35u};
+        uintptr_t vt_flt = 0;
+        if (seh_resolve_rip_checked(code_bytes + hit + 0x08, code_va + hit + 0x08, kLeaR14Rip, 3, 3, 7, vt_flt) &&
+            is_in_module(vt_flt, module_base, image_size)) {
+            syms_.vt_material_param_float = vt_flt;
         }
     }
     if (find_unique_pat("witch_client_vfx_push50",
@@ -13846,6 +14370,11 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     last_witch_magic_attempt_ms_ = 0;
     last_witch_heal_ms_ = 0;
     last_witch_buff_ms_ = 0;
+    aura_rt_ = AuraRuntimeState{};
+    aura_tuner_preview_active_ = false;
+    romance_hug_suppress_until_ms_ = 0u;
+    wardrobe_swap_suppress_until_ms_ = 0u;
+    g_aura_wants_live_hands.store(false, std::memory_order_release);
     clear_witch_combat_anim_state();
     g_observed_primary_enemy_key.store(0u, std::memory_order_relaxed);
     mind_hold_back_until_ms_ = 0;
@@ -18241,12 +18770,342 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
     }
 }
 
+void SpouseJobsBridge::ensure_valid_effect_keys_scanned() noexcept {
+    if (valid_effect_keys_scanned_ || !syms_.can_spawn_client_vfx()) {
+        return;
+    }
+    try {
+        std::vector<uint32_t> tmp(8192u, 0u);
+        size_t cnt = 0u;
+        seh_scan_valid_effect_info_keys_pod(syms_, tmp.data(), tmp.size(), cnt);
+        if (cnt == 0u) {
+            return;
+        }
+        tmp.resize(cnt);
+        std::sort(tmp.begin(), tmp.end());
+        tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
+        valid_effect_keys_ = std::move(tmp);
+        valid_effect_keys_scanned_ = true;
+        nax::Logger::instance().info(
+            "AuraVfx: indexed %zu valid native EffectInfo keys (min=%u, max=%u).",
+            valid_effect_keys_.size(),
+            valid_effect_keys_.front(),
+            valid_effect_keys_.back());
+    } catch (...) {
+    }
+}
+
+void SpouseJobsBridge::detach_all_witch_auras(const uint8_t* spouse_client) noexcept {
+    const uint32_t host_key = aura_rt_.host_actor_key;
+    const uint8_t* host = spouse_client;
+    if (!host && host_key != 0u && !g_server_shutdown.load(std::memory_order_acquire) && syms_.can_spawn_client_vfx()) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.actor_mgr) {
+            host = seh_find_any_client_actor_by_key(ps.actor_mgr, ps.self_player, ps.self_actor_key, host_key);
+        }
+    }
+    if (host && syms_.can_spawn_client_vfx()) {
+        uint32_t removed[kAuraLayerCount]{};
+        size_t rem_cnt = 0u;
+        for (size_t i = 0; i < kAuraLayerCount; ++i) {
+            if (!aura_rt_.attached[i].attached || aura_rt_.attached[i].effect_key == 0u) continue;
+            const uint32_t k = aura_rt_.attached[i].effect_key;
+            bool dup = false;
+            for (size_t r = 0; r < rem_cnt; ++r) {
+                if (removed[r] == k) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seh_remove_client_effect(syms_, host, k, 0u);
+                removed[rem_cnt++] = k;
+            }
+        }
+    }
+    for (auto& a : aura_rt_.attached) {
+        a = AuraAttachedLayerState{};
+    }
+    aura_rt_.applied_tint_sig.fill(0u);
+    aura_rt_.applied_tint_rgb.fill(kAuraTintNative);
+    reset_saved_emitter_temp_colors();
+    aura_rt_.host_actor_key = 0u;
+    aura_rt_.last_hand_pulse_ms.fill(0u);
+    if (!g_server_shutdown.load(std::memory_order_acquire) && syms_.can_spawn_client_vfx()) {
+        RawPlayerState ps{};
+        if (seh_read_player_state(syms_, ps) && ps.ready && ps.actor_mgr) {
+            cleanup_expired_client_vfx(
+                ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key, GetTickCount64(), true);
+        }
+    }
+}
+
+void SpouseJobsBridge::update_witch_aura_tick(const SpouseJobsConfig& cfg, uint64_t now_ms) noexcept {
+    if (g_server_shutdown.load(std::memory_order_acquire) || !syms_.can_spawn_client_vfx()) {
+        return;
+    }
+    last_cfg_witch_school_override_ = cfg.witch_school_override;
+
+    RawPlayerState ps{};
+    if (!seh_read_player_state(syms_, ps) || !ps.ready || !ps.actor_mgr || !ps.self_comps) {
+        g_aura_wants_live_hands.store(false, std::memory_order_release);
+        return;
+    }
+    ensure_valid_effect_keys_scanned();
+
+    const auto* misc_comp = seh_read_misc_comp_ptr(ps.self_comps);
+    bool married = false;
+    uint32_t npc_id = 0u;
+    uint32_t spouse_actor_key = 0u;
+    const bool has_spouse_key = misc_comp &&
+        seh_query_active_spouse_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player),
+            misc_comp, ps.self_char_idx, married, npc_id, spouse_actor_key) &&
+        married && spouse_actor_key != 0u;
+
+    const uint8_t* spouse_client = has_spouse_key
+        ? seh_find_any_client_actor_by_key(
+            ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key, spouse_actor_key)
+        : nullptr;
+
+    uint16_t sp_char_idx = kInvalidIndex16;
+    const WitchSchool effective_school = (spouse_client && seh_read_client_actor_char_idx(spouse_client, sp_char_idx))
+        ? lookup_effective_witch_school(sp_char_idx, cfg)
+        : WitchSchool::None;
+
+    // Stationary idle detection (for Layer 3 GroundSigil / optional hand accent safety).
+    EngineWorldPosition sp_wpos{};
+    bool has_sp_wpos = false;
+    bool is_stationary_idle = false;
+    if (spouse_client && seh_read_actor_world_pos_locked(syms_, spouse_client, sp_wpos)) {
+        has_sp_wpos = true;
+        const float wx = static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x;
+        const float wy = sp_wpos.y;
+        const float wz = static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z;
+        if (!aura_rt_.has_motion_sample || aura_rt_.motion_actor_key != spouse_actor_key) {
+            aura_rt_.has_motion_sample = true;
+            aura_rt_.motion_actor_key = spouse_actor_key;
+            aura_rt_.last_x = wx;
+            aura_rt_.last_y = wy;
+            aura_rt_.last_z = wz;
+            aura_rt_.last_motion_ms = now_ms;
+            aura_rt_.stationary_since_ms = now_ms;
+        } else if (now_ms > aura_rt_.last_motion_ms) {
+            const float dt_s = static_cast<float>(now_ms - aura_rt_.last_motion_ms) * 0.001f;
+            const float dx = wx - aura_rt_.last_x;
+            const float dz = wz - aura_rt_.last_z;
+            const float speed_mps = (dt_s > 1e-3f) ? (std::sqrt(dx * dx + dz * dz) / dt_s) : 0.0f;
+            aura_rt_.last_x = wx;
+            aura_rt_.last_y = wy;
+            aura_rt_.last_z = wz;
+            aura_rt_.last_motion_ms = now_ms;
+            if (speed_mps > 0.18f) {
+                aura_rt_.stationary_since_ms = now_ms;
+            }
+        }
+        is_stationary_idle = (now_ms >= aura_rt_.stationary_since_ms && (now_ms - aura_rt_.stationary_since_ms) >= 350u);
+    } else {
+        aura_rt_.has_motion_sample = false;
+        aura_rt_.motion_actor_key = 0u;
+    }
+
+    uint32_t live_sp_veh_key = 0u;
+    const bool suppressed_riding =
+        (spouse_mounted_vehicle_key_ != 0u) ||
+        (spouse_client != nullptr && seh_read_actor_riding_vehicle(spouse_client, live_sp_veh_key) && live_sp_veh_key != 0u);
+    const bool suppressed_romance =
+        is_lip_kiss_active() ||
+        (romance_hug_suppress_until_ms_ != 0u && now_ms < romance_hug_suppress_until_ms_);
+    const bool suppressed_wardrobe =
+        (wardrobe_swap_suppress_until_ms_ != 0u && now_ms < wardrobe_swap_suppress_until_ms_);
+
+    const uint64_t obs_ms = g_observed_enemy_count_ms.load(std::memory_order_relaxed);
+    const bool combat_fresh = (obs_ms != 0 && now_ms >= obs_ms && (now_ms - obs_ms) <= 6000u);
+    const bool has_live_enemies = combat_fresh && (g_observed_enemy_count.load(std::memory_order_relaxed) > 0u);
+    bool jealous_flare = false;
+    if (cfg.enable_companion_mind && last_mind_spouse_char_idx_ != kInvalidIndex16) {
+        std::lock_guard<std::mutex> lock(mind_mutex_);
+        if (const auto* st = mind_engine_.find(last_mind_spouse_char_idx_)) {
+            jealous_flare = (st->jealousy >= 0.40f);
+        }
+    }
+
+    AuraEvalInput in{};
+    in.mod_enabled = cfg.enabled;
+    in.mode = cfg.aura_mode;
+    in.effective_school = effective_school;
+    in.spouse_present = (spouse_client != nullptr && spouse_actor_key != 0u);
+    in.in_combat = has_live_enemies || jealous_flare;
+    in.is_casting = active_witch_spell_.active;
+    in.is_stationary_idle = is_stationary_idle;
+    in.suppressed_cutscene = cutscene_suppressed_;
+    in.suppressed_riding = suppressed_riding;
+    in.suppressed_romance = suppressed_romance;
+    in.suppressed_wardrobe = suppressed_wardrobe;
+    in.tuner_preview_active = aura_tuner_preview_active_;
+    in.tuner_school = aura_tuner_school_;
+    in.tuner_layer_idx = aura_tuner_layer_idx_;
+    in.global_scale_pct = cfg.aura_scale_percent;
+    in.profiles = cfg.aura_profiles;
+    in.extra_blacklist = cfg.aura_blacklisted_keys;
+
+    const AuraLayerPlan plan = evaluate_aura_layer_plan(in);
+
+    // Request live IPoseModifier hand bone snapshots whenever any active/configured layer uses LeftHand/RightHand.
+    bool wants_hands = false;
+    if (in.spouse_present && !plan.suppressed) {
+        for (size_t li = 0u; li < kAuraLayerCount; ++li) {
+            if (plan.layers[li].want_active && plan.layers[li].is_hand_oneshot) {
+                wants_hands = true;
+                break;
+            }
+        }
+        if (!wants_hands && aura_tuner_preview_active_ && aura_tuner_layer_idx_ < kAuraLayerCount) {
+            const int ts = witch_school_to_aura_index(aura_tuner_school_);
+            if (ts >= 0 && is_hand_aura_anchor(cfg.aura_profiles[static_cast<size_t>(ts)].layers[aura_tuner_layer_idx_].anchor)) {
+                wants_hands = true;
+            }
+        } else if (!wants_hands && cfg.aura_mode != AuraMode::Off) {
+            const int es = witch_school_to_aura_index(effective_school);
+            if (es >= 0) {
+                for (size_t li = 0u; li < kAuraLayerCount; ++li) {
+                    const auto& lc = cfg.aura_profiles[static_cast<size_t>(es)].layers[li];
+                    if (lc.effect_key != 0u && is_hand_aura_anchor(lc.anchor)) {
+                        wants_hands = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    g_aura_wants_live_hands.store(wants_hands, std::memory_order_release);
+
+    const uint32_t desired_host = in.spouse_present ? spouse_actor_key : 0u;
+    // Always re-attach on tint/school changes so spawn-time ApplyEffectModifyParam updates immediately.
+    const AuraSyncOps ops = compute_aura_sync_ops(
+        aura_rt_.host_actor_key, desired_host, aura_rt_.attached, plan, false);
+
+    // Step 1: Detach all removed/changed keys BEFORE spawning replacements (with shared-key re-attach guard).
+    // When host_changed is true and the previous host is still alive in actor_mgr, detach its attached keys
+    // so no aura VFX remain orphaned on the previous spouse actor.
+    if (ops.host_changed && aura_rt_.host_actor_key != 0u && ps.actor_mgr != nullptr) {
+        if (const uint8_t* old_host = seh_find_any_client_actor_by_key(
+                ps.actor_mgr, ps.self_player, ps.self_actor_key, aura_rt_.host_actor_key)) {
+            uint32_t old_removed[kAuraLayerCount]{};
+            size_t old_rem_cnt = 0u;
+            for (size_t i = 0u; i < kAuraLayerCount; ++i) {
+                if (!aura_rt_.attached[i].attached || aura_rt_.attached[i].effect_key == 0u) continue;
+                const uint32_t k = aura_rt_.attached[i].effect_key;
+                bool dup = false;
+                for (size_t r = 0u; r < old_rem_cnt; ++r) {
+                    if (old_removed[r] == k) { dup = true; break; }
+                }
+                if (!dup) {
+                    seh_remove_client_effect(syms_, old_host, k, 0u);
+                    old_removed[old_rem_cnt++] = k;
+                }
+            }
+        }
+    } else if (!ops.host_changed && spouse_client != nullptr) {
+        for (size_t r = 0u; r < ops.remove_count; ++r) {
+            seh_remove_client_effect(syms_, spouse_client, ops.remove_keys[r], 0u);
+        }
+    }
+    for (size_t i = 0u; i < kAuraLayerCount; ++i) {
+        if (ops.detach_state_layer[i]) {
+            aura_rt_.attached[i] = AuraAttachedLayerState{};
+            aura_rt_.applied_tint_sig[i] = 0u;
+            aura_rt_.applied_tint_rgb[i] = kAuraTintNative;
+        }
+    }
+    if (ops.host_changed || desired_host == 0u) {
+        aura_rt_.host_actor_key = desired_host;
+        aura_rt_.applied_tint_sig.fill(0u);
+        aura_rt_.applied_tint_rgb.fill(kAuraTintNative);
+    }
+
+    // Step 2: Attach / re-attach actor-attached layers cleanly via FnClientAddEffectEntry,
+    // and apply native EffectSceneInstance target-color replacement live in-place whenever
+    // a new EffectSceneInstance finishes streaming in or the user changes COLOR TINT.
+    if (spouse_client != nullptr && desired_host != 0u) {
+        static constexpr float kIdentityQuat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        bool any_attached_now = false;
+        for (size_t i = 0u; i < kAuraLayerCount; ++i) {
+            if (ops.attach_layer[i]) {
+                const auto& des = plan.layers[i];
+                const float local_off[3] = {des.offset_x, des.offset_y, des.offset_z};
+                const uint32_t tag = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+                if (seh_spawn_client_world_effect(
+                        syms_, spouse_client, des.effect_key, tag, local_off, kIdentityQuat, des.effective_scale, false,
+                        nullptr, nullptr, des.tint_rgb)) {
+                    aura_rt_.attached[i].attached = true;
+                    aura_rt_.attached[i].effect_key = des.effect_key;
+                    aura_rt_.attached[i].anchor = des.anchor;
+                    aura_rt_.attached[i].offset_x = des.offset_x;
+                    aura_rt_.attached[i].offset_y = des.offset_y;
+                    aura_rt_.attached[i].offset_z = des.offset_z;
+                    aura_rt_.attached[i].effective_scale = des.effective_scale;
+                    aura_rt_.attached[i].tint_rgb = des.tint_rgb;
+                    aura_rt_.applied_tint_sig[i] = 0u;
+                    aura_rt_.applied_tint_rgb[i] = kAuraTintNative;
+                }
+            } else if (ops.update_tint_layer[i] && aura_rt_.attached[i].attached) {
+                aura_rt_.attached[i].tint_rgb = plan.layers[i].tint_rgb;
+                aura_rt_.applied_tint_sig[i] = 0u;
+            }
+            if (aura_rt_.attached[i].attached) {
+                any_attached_now = true;
+            }
+        }
+        aura_rt_.host_actor_key = any_attached_now ? desired_host : 0u;
+
+        // Step 3: Optional rate-limited one-shot hand accent (LeftHand / RightHand via g_witch_live_hands_box).
+        // Strictly rate-limited by cfg.aura_hand_pulse_ms and gated to casting or stationary idle so
+        // continuous keys never leave stacked particles in mid-air.
+        for (size_t i = 0u; i < kAuraLayerCount; ++i) {
+            const auto& des = plan.layers[i];
+            if (!des.want_active || !des.is_hand_oneshot || des.effect_key == 0u || !has_sp_wpos) continue;
+            const uint64_t interval_ms = static_cast<uint64_t>(std::clamp(cfg.aura_hand_pulse_ms, 350u, 3000u));
+            if (aura_rt_.last_hand_pulse_ms[i] != 0u && now_ms >= aura_rt_.last_hand_pulse_ms[i] &&
+                (now_ms - aura_rt_.last_hand_pulse_ms[i]) < interval_ms) {
+                continue;
+            }
+            WitchLiveHandsSnapshot hs{};
+            if (!read_witch_live_hands_snapshot(hs) || !hs.valid) continue;
+            const bool fresh = (hs.updated_ms >= now_ms)
+                ? ((hs.updated_ms - now_ms) <= 350u)
+                : ((now_ms - hs.updated_ms) <= 400u);
+            if (!fresh) continue;
+            const Vec3 rel = (des.anchor == AuraAnchor::LeftHand) ? hs.l_hand_rel : hs.r_hand_rel;
+            if (!std::isfinite(rel.x) || !std::isfinite(rel.y) || !std::isfinite(rel.z) ||
+                std::fabs(rel.x) > 2.0f || rel.y < 0.1f || rel.y > 2.6f || std::fabs(rel.z) > 2.0f) {
+                continue;
+            }
+            const float wpos[3] = {
+                static_cast<float>(sp_wpos.sector_x) * 1000.0f + sp_wpos.x + rel.x + des.offset_x,
+                sp_wpos.y + rel.y + des.offset_y,
+                static_cast<float>(sp_wpos.sector_z) * 1000.0f + sp_wpos.z + rel.z + des.offset_z,
+            };
+            const uint32_t tag = 0x4E430000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
+            if (seh_spawn_client_world_effect(
+                    syms_, spouse_client, des.effect_key, tag, wpos, kIdentityQuat, des.effective_scale, true,
+                    nullptr, nullptr, des.tint_rgb)) {
+                const uint64_t exp_ms = now_ms + std::min<uint64_t>(interval_ms + 250u, 1500u);
+                track_client_vfx_entry(
+                    ps.actor_mgr, reinterpret_cast<const uint8_t*>(ps.self_player), ps.self_actor_key,
+                    spouse_actor_key, des.effect_key, tag, exp_ms);
+                aura_rt_.last_hand_pulse_ms[i] = now_ms;
+            }
+        }
+    }
+}
+
 void SpouseJobsBridge::update_witch_spell_vfx_tick(const SpouseJobsConfig& cfg, uint64_t now_ms) {
     if (g_server_shutdown.load(std::memory_order_acquire)) {
         return;
     }
     if (last_witch_ai_tick_ms_ == 0u || (now_ms >= last_witch_ai_tick_ms_ && (now_ms - last_witch_ai_tick_ms_) >= 50u)) {
         last_witch_ai_tick_ms_ = now_ms;
+        update_witch_aura_tick(cfg, now_ms);
         step_witch_ranged_ai_fast(cfg, now_ms);
     }
     if (!syms_.can_spawn_client_vfx()) {
@@ -18281,8 +19140,7 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         !cfg.enabled || !cfg.enable_spouse_combat || !cfg.enable_witch_combat_magic ||
         cutscene_suppressed_ ||
         (!syms_.fn_apply_self_skill && !syms_.fn_add_passive_skill_buff);
-    if (witch_ai_disabled && ambient_aura_tag_ == 0u && ambient_aura_wisp_tag_ == 0u &&
-        ambient_aura_mote_tag_ == 0u && !witch_combat_stance_active_ &&
+    if (witch_ai_disabled && !witch_combat_stance_active_ &&
         witch_ranged_ai_.phase == WitchRangedAiPhase::Idle) {
         return;
     }
@@ -18311,25 +19169,6 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             ? lookup_effective_witch_school(sp_char_idx, cfg)
             : WitchSchool::None;
     if (witch_ai_disabled || school == WitchSchool::None) {
-        if (spouse_client != nullptr && syms_.can_spawn_client_vfx()) {
-            if (ambient_aura_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
-                ambient_aura_tag_ = 0u;
-                ambient_aura_eff_key_ = 0u;
-            }
-            if (ambient_aura_wisp_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_wisp_key_, ambient_aura_wisp_tag_);
-                ambient_aura_wisp_tag_ = 0u;
-                ambient_aura_wisp_key_ = 0u;
-            }
-            if (ambient_aura_mote_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_mote_key_, ambient_aura_mote_tag_);
-                ambient_aura_mote_tag_ = 0u;
-                ambient_aura_mote_key_ = 0u;
-            }
-            ambient_aura_host_key_ = 0u;
-            ambient_aura_in_combat_ = false;
-        }
         if (witch_combat_stance_active_ || witch_ranged_ai_.phase != WitchRangedAiPhase::Idle ||
             witch_anim_workflow_.mode != WitchAnimMode::Relaxed) {
             clear_witch_combat_anim_state();
@@ -18351,107 +19190,6 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         witch_offense_casts_in_fight_ = 0u;
     }
     const CompanionLoadoutStats lstats = compute_companion_loadout_stats(cfg, school);
-    // Persistent, strictly silent SINGLE-EMITTER ambient Witch aura (separate from combat attack spells):
-    // - Permanently blacklists 1001054 (cube confetti), 1001353 (Hexe crows + purple puddle), 1001368/1001369 (orbs), and 1000097.
-    // - Resolves ONLY ONE native silent crimson effect: cdfx_charactereffect_01a__crimson1 (primary) or
-    //   fx_abyss_artifact_enforce_a__char_aura (secondary), placed low at the hem (y=0.25m, z=-0.08m, scale=0.14).
-    // - If EffectInfo does not expose .pae names as ASCII strings at runtime, leaves the ambient emitter cleanly OFF
-    //   and dumps the first 3 EffectInfo entry struct fields to NaxSpouseJobs.log for deterministic resolution.
-    if (syms_.can_spawn_client_vfx() && spouse_client != nullptr) {
-        static bool s_ambient_keys_resolved = false;
-        static uint32_t s_key_idle_red = 0u;
-        static uint32_t s_key_char_aura = 0u;
-        static uint32_t s_key_crimson1 = 0u;
-        if (!s_ambient_keys_resolved) {
-            s_ambient_keys_resolved = true;
-            uint32_t scanned = 0u;
-            EffectInfoDumpSample samples[3]{};
-            uint32_t sample_cnt = 0u;
-            seh_resolve_ambient_aura_effect_keys(
-                syms_, s_key_idle_red, s_key_char_aura, s_key_crimson1, scanned, samples, sample_cnt);
-            const uint32_t chosen_key = (s_key_crimson1 != 0u) ? s_key_crimson1 : s_key_char_aura;
-            nax::Logger::instance().info(
-                "AmbientAuraVfx resolved (scanned=%u): crimson1=%u char_aura=%u idle_red=%u -> active=%u (clean OFF if 0; 1001054/1001353 blacklisted).",
-                scanned, s_key_crimson1, s_key_char_aura, s_key_idle_red, chosen_key);
-            if (chosen_key == 0u) {
-                for (uint32_t si = 0u; si < sample_cnt; ++si) {
-                    const auto& s = samples[si];
-                    nax::Logger::instance().info(
-                        "EffectInfoDump[%u]: key=%u idx=%u info=[0x%llX,0x%llX,0x%llX,0x%llX,0x%llX,0x%llX] data=[0x%llX,0x%llX,0x%llX,0x%llX,0x%llX]",
-                        si, s.key, static_cast<unsigned>(s.idx),
-                        static_cast<unsigned long long>(s.info_q[0]), static_cast<unsigned long long>(s.info_q[1]),
-                        static_cast<unsigned long long>(s.info_q[2]), static_cast<unsigned long long>(s.info_q[3]),
-                        static_cast<unsigned long long>(s.info_q[4]), static_cast<unsigned long long>(s.info_q[5]),
-                        static_cast<unsigned long long>(s.data_q[0]), static_cast<unsigned long long>(s.data_q[1]),
-                        static_cast<unsigned long long>(s.data_q[2]), static_cast<unsigned long long>(s.data_q[3]),
-                        static_cast<unsigned long long>(s.data_q[4]));
-                }
-            }
-        }
-
-        auto select_school_fallback_aura_key = [](LoadoutWardKind ward) noexcept -> uint32_t {
-            // Verified continuous looping (_switch) character aura EffectInfo keys from effectinfo.staticinfoheader.
-            // Avoid 1002397 (fx_aura_cast_d_absor_black1_nomesh_switch), which emits an opaque 4m pitch-black cloud.
-            switch (ward) {
-                case LoadoutWardKind::FlameWard: return 1000170u; // cdfx_cs_burn_abyss_002a_lkh_switch_01 (crimson abyssal smoke aura)
-                case LoadoutWardKind::FrostWard: return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
-                case LoadoutWardKind::StormAura: return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
-                case LoadoutWardKind::VoidWard:  return 1000905u; // pafx_soulknight_aura_switch_02 (subtle ethereal looping body aura)
-                case LoadoutWardKind::None: break;
-            }
-            return 0u;
-        };
-        const uint32_t resolved_key = (s_key_crimson1 != 0u) ? s_key_crimson1 : s_key_char_aura;
-        const uint32_t single_key = (resolved_key != 0u)
-            ? resolved_key
-            : select_school_fallback_aura_key(lstats.active_ward);
-        const bool in_combat_aura = has_live_enemies || active_witch_spell_.active;
-        const bool want_aura = (single_key != 0u) && cfg.enabled && !cutscene_suppressed_ && !is_lip_kiss_active() &&
-            lstats.active_ward != LoadoutWardKind::None &&
-            (cfg.witch_ambient_aura_idle || in_combat_aura);
-        auto clear_layered_aura = [&]() {
-            if (ambient_aura_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_eff_key_, ambient_aura_tag_);
-                ambient_aura_tag_ = 0u;
-                ambient_aura_eff_key_ = 0u;
-            }
-            if (ambient_aura_wisp_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_wisp_key_, ambient_aura_wisp_tag_);
-                ambient_aura_wisp_tag_ = 0u;
-                ambient_aura_wisp_key_ = 0u;
-            }
-            if (ambient_aura_mote_tag_ != 0u) {
-                seh_remove_client_effect(syms_, spouse_client, ambient_aura_mote_key_, ambient_aura_mote_tag_);
-                ambient_aura_mote_tag_ = 0u;
-                ambient_aura_mote_key_ = 0u;
-            }
-            ambient_aura_host_key_ = 0u;
-            ambient_aura_in_combat_ = false;
-        };
-        if (!want_aura) {
-            clear_layered_aura();
-        } else {
-            const bool need_reattach = (ambient_aura_tag_ == 0u) ||
-                (ambient_aura_eff_key_ != single_key) ||
-                (ambient_aura_host_key_ != spouse_actor_key) ||
-                (ambient_aura_in_combat_ != in_combat_aura);
-            if (need_reattach) {
-                clear_layered_aura();
-                const float hem_off[3] = {0.0f, 0.75f, -0.02f};
-                const float local_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                const float aura_scale = in_combat_aura ? 0.55f : 0.32f;
-                const uint32_t t_hem = 0x4E420000u | (((witch_vfx_tag_seq_++) % 0xFFFFu) + 1u);
-                if (seh_spawn_client_world_effect(
-                        syms_, spouse_client, single_key, t_hem, hem_off, local_rot, aura_scale, false, nullptr, nullptr)) {
-                    ambient_aura_tag_ = t_hem;
-                    ambient_aura_eff_key_ = single_key;
-                }
-                ambient_aura_host_key_ = spouse_actor_key;
-                ambient_aura_in_combat_ = in_combat_aura;
-                ambient_aura_last_pulse_ms_ = now_ms;
-            }
-        }
-    }
     const uint64_t cd_ms = static_cast<uint64_t>(lstats.effective_cooldown_ms);
     const bool cast_cd_ready = (last_witch_magic_ms_ == 0 ||
         (now_ms >= last_witch_magic_ms_ && (now_ms - last_witch_magic_ms_) >= cd_ms));
@@ -21400,6 +22138,10 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                         }
                         break;
                     }
+                }
+                if (aff_ev == BanterEvent::AffectionHug) {
+                    romance_hug_suppress_until_ms_ = now_ms + 5500u;
+                    detach_all_witch_auras(nullptr);
                 }
                 try {
                     if (cfg.enable_companion_mind) {
@@ -24610,6 +25352,10 @@ bool SpouseJobsBridge::apply_wardrobe_slot_to_part_mgr(
         return true;
     }
 
+    // Suppress and detach live aura layers during Wardrobe mesh swaps so no stale particles linger.
+    wardrobe_swap_suppress_until_ms_ = GetTickCount64() + 800u;
+    detach_all_witch_auras(nullptr);
+
     uint32_t exc_code = 0;
     uintptr_t exc_rva = 0;
     bool tls_ok = false;
@@ -24912,6 +25658,12 @@ void SpouseJobsBridge::publish_wardrobe_snapshot(const SpouseJobsConfig& cfg, bo
         : WitchSchool::None;
     snap.spouse_native_school = native_school_snap;
     snap.loadout_stats = compute_companion_loadout_stats(cfg, native_school_snap);
+    snap.aura_vfx_api_ready = syms_.can_spawn_client_vfx();
+    snap.aura_tuner_preview_active = aura_tuner_preview_active_;
+    for (size_t li = 0u; li < kAuraLayerCount; ++li) {
+        snap.aura_live_keys[li] = aura_rt_.attached[li].attached ? aura_rt_.attached[li].effect_key : 0u;
+    }
+    snap.valid_effect_keys = valid_effect_keys_;
     snap.spouse_following = spouse_following_;
     snap.spouse_has_shop = false;
     snap.spouse_is_witch = false;
@@ -25024,16 +25776,95 @@ void SpouseJobsBridge::update_wardrobe(
     bool snapshot_needs_push = wardrobe_outfits_dirty_for_ui_;
     wardrobe_outfits_dirty_for_ui_ = false;
 
+    bool aura_needs_immediate_sync = false;
     for (const auto& cmd : all_cmds) {
         if (cmd.kind == WardrobeUiCommand::Kind::ToggleConfigField) {
             if (apply_hub_toggle_field(cfg, cmd.field_id)) {
                 out_config_changed = true;
                 snapshot_needs_push = true;
+                if (cmd.field_id == 0 || cmd.field_id == 31) {
+                    aura_needs_immediate_sync = true;
+                }
             }
         } else if (cmd.kind == WardrobeUiCommand::Kind::StepConfigField) {
             if (apply_hub_step_field(cfg, cmd.field_id, cmd.step_delta)) {
                 out_config_changed = true;
                 snapshot_needs_push = true;
+                if (cmd.field_id == 9 || cmd.field_id == 11 || cmd.field_id == 12 || cmd.field_id == 13) {
+                    aura_needs_immediate_sync = true;
+                }
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraUpdateLayer) {
+            if (cmd.aura_school_idx < kAuraSchoolCount && cmd.aura_layer_idx < kAuraLayerCount) {
+                cfg.aura_profiles[cmd.aura_school_idx].layers[cmd.aura_layer_idx] =
+                    clamp_aura_layer_config(cmd.aura_layer_cfg);
+                if (cmd.aura_save_ini) {
+                    out_config_changed = true;
+                }
+                snapshot_needs_push = true;
+                aura_needs_immediate_sync = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraSetPreview) {
+            aura_tuner_preview_active_ = cmd.aura_preview_on;
+            aura_tuner_school_ = aura_index_to_witch_school(cmd.aura_school_idx);
+            if (aura_tuner_school_ == WitchSchool::None) aura_tuner_school_ = WitchSchool::Power;
+            aura_tuner_layer_idx_ = (cmd.aura_layer_idx < kAuraLayerCount) ? cmd.aura_layer_idx : 0u;
+            snapshot_needs_push = true;
+            aura_needs_immediate_sync = true;
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraDetachAll) {
+            aura_tuner_preview_active_ = false;
+            if (cfg.aura_mode != AuraMode::Off) {
+                cfg.aura_mode = AuraMode::Off;
+                cfg.witch_ambient_aura_idle = false;
+                out_config_changed = true;
+            }
+            detach_all_witch_auras(nullptr);
+            snapshot_needs_push = true;
+            aura_needs_immediate_sync = true;
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraBlacklistKey) {
+            const uint32_t bad_key = cmd.gear_item_key;
+            if (bad_key != 0u) {
+                add_unique_aura_blacklist_key(cfg.aura_blacklisted_keys, bad_key);
+                detach_all_witch_auras(nullptr);
+                if (cmd.aura_school_idx < kAuraSchoolCount && cmd.aura_layer_idx < kAuraLayerCount) {
+                    auto& lc = cfg.aura_profiles[cmd.aura_school_idx].layers[cmd.aura_layer_idx];
+                    if (lc.effect_key == bad_key) {
+                        uint32_t next_k = step_valid_effect_key(
+                            valid_effect_keys_, bad_key, +1, cfg.aura_blacklisted_keys);
+                        if (next_k == bad_key) {
+                            next_k = step_aura_candidate_key(
+                                aura_index_to_witch_school(cmd.aura_school_idx), bad_key, +1, cfg.aura_blacklisted_keys);
+                        }
+                        lc.effect_key = next_k;
+                    }
+                }
+                nax::Logger::instance().info(
+                    "AuraTuner: blacklisted EffectInfo key %u and detached active preview layers.",
+                    bad_key);
+                out_config_changed = true;
+                snapshot_needs_push = true;
+                aura_needs_immediate_sync = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraSaveToIni) {
+            out_config_changed = true;
+            snapshot_needs_push = true;
+            aura_needs_immediate_sync = true;
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraResetLayer) {
+            if (cmd.aura_school_idx < kAuraSchoolCount && cmd.aura_layer_idx < kAuraLayerCount) {
+                const WitchSchool ws = aura_index_to_witch_school(cmd.aura_school_idx);
+                cfg.aura_profiles[cmd.aura_school_idx].layers[cmd.aura_layer_idx] =
+                    default_aura_layer_config(ws, cmd.aura_layer_idx);
+                out_config_changed = true;
+                snapshot_needs_push = true;
+                aura_needs_immediate_sync = true;
+            }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::AuraResetSchool) {
+            if (cmd.aura_school_idx < kAuraSchoolCount) {
+                const WitchSchool ws = aura_index_to_witch_school(cmd.aura_school_idx);
+                cfg.aura_profiles[cmd.aura_school_idx] = default_aura_school_profile(ws);
+                out_config_changed = true;
+                snapshot_needs_push = true;
+                aura_needs_immediate_sync = true;
             }
         } else if (cmd.kind == WardrobeUiCommand::Kind::ClearHotkeySlot) {
             if (assign_hub_hotkey_slot(cfg, cmd.field_id, 0u)) {
@@ -25065,6 +25896,10 @@ void SpouseJobsBridge::update_wardrobe(
         } else {
             wardrobe_cmds.push_back(cmd);
         }
+    }
+
+    if (aura_needs_immediate_sync) {
+        update_witch_aura_tick(cfg, now_ms);
     }
 
     if (!cfg.enabled || !cfg.enable_spouse_wardrobe || !syms_.can_customize_spouse_wardrobe()) {
@@ -26249,6 +27084,27 @@ void seh_publish_and_apply_kiss_pose(
                         hs.mid_hand_rel = vec_scale(vec_add(l_rel, r_rel), 0.5f);
                         write_witch_live_hands_snapshot(hs);
                     }
+                } else if (g_aura_wants_live_hands.load(std::memory_order_relaxed)) {
+                    const uint64_t last_pub = g_aura_last_hand_publish_ms.load(std::memory_order_relaxed);
+                    if (last_pub == 0u || (now_cp_ms >= last_pub && (now_cp_ms - last_pub) >= 50u)) {
+                        const int32_t idx_lhd = bc.find_bone(bone_hash::kLHand);
+                        const int32_t idx_rhd = bc.find_bone(bone_hash::kRHand);
+                        Mat4 lhd_post{}, rhd_post{};
+                        const Vec3 feet_w = mat4_translation(bc.world_mat);
+                        if (idx_lhd >= 0 && idx_rhd >= 0 &&
+                            bc.read_world(idx_lhd, lhd_post) && bc.read_world(idx_rhd, rhd_post)) {
+                            const Vec3 l_rel = vec_sub(mat4_translation(lhd_post), feet_w);
+                            const Vec3 r_rel = vec_sub(mat4_translation(rhd_post), feet_w);
+                            WitchLiveHandsSnapshot hs{};
+                            hs.valid = true;
+                            hs.updated_ms = now_cp_ms;
+                            hs.l_hand_rel = l_rel;
+                            hs.r_hand_rel = r_rel;
+                            hs.mid_hand_rel = vec_scale(vec_add(l_rel, r_rel), 0.5f);
+                            write_witch_live_hands_snapshot(hs);
+                            g_aura_last_hand_publish_ms.store(now_cp_ms, std::memory_order_relaxed);
+                        }
+                    }
                 }
             }
             return;
@@ -27039,7 +27895,8 @@ void SpouseJobsBridge::start_lip_kiss_sequence(
     float duration_sec,
     float head_tilt_deg,
     uint64_t now_ms) noexcept {
-    // Immediately clear any lingering Witch combat VFX or spell pose when starting a kiss.
+    // Immediately clear any lingering Witch combat VFX, aura layers, or spell pose when starting a kiss.
+    detach_all_witch_auras(nullptr);
     {
         RawPlayerState ps_k{};
         if (seh_read_player_state(syms_, ps_k) && ps_k.ready && ps_k.actor_mgr) {
@@ -27270,9 +28127,10 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
         cfg.enable_custom_voice_packs && cfg.custom_voice_volume_percent > 0u;
     const bool need_witch_cast_pose = cfg.enable_spouse_combat && cfg.enable_witch_combat_magic &&
         cfg.spouse_combat_mode == SpouseCombatMode::Fight;
+    const bool need_hand_aura_pose = g_aura_wants_live_hands.load(std::memory_order_relaxed);
     const bool need_pose_hooks = cfg.enabled && !cutscene_suppressed_ &&
         (cfg.enable_real_lip_kiss || (cfg.enable_companion_mind && cfg.enable_mind_expressions) ||
-         need_voice_lip_sync || need_witch_cast_pose) &&
+         need_voice_lip_sync || need_witch_cast_pose || need_hand_aura_pose) &&
         syms_.can_run_real_lip_kiss();
     if (!need_pose_hooks) {
         if (kiss_ui_was_active_ || is_lip_kiss_active() || has_any_active_pose_hook()) {
@@ -27817,6 +28675,9 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
         // Never post server actor commands during uiMode == 5 Logout: racing fn_server_actor_despawn or party leave
         // against ServerPlayer::logout deadlocks game shutdown. Restore static CharacterInfo mirrors locally only.
         force_abort_witch_combat_swap(false, 0u);
+        aura_rt_ = AuraRuntimeState{};
+        aura_tuner_preview_active_ = false;
+        g_aura_wants_live_hands.store(false, std::memory_order_release);
         nax::Logger::instance().info(
             "Logout transition detected (uiMode=5, prev=%u): disarmed vtable hooks and released native anims for clean exit.",
             static_cast<unsigned>(prev_ui_mode));
@@ -27827,6 +28688,9 @@ void SpouseJobsBridge::update_cutscene_suppression(uint64_t now_ms) noexcept {
 
     if (q.suppressed && !cutscene_suppressed_) {
         cutscene_suppressed_ = true;
+        if (q.ui_mode != 5u) {
+            detach_all_witch_auras(nullptr);
+        }
         banter_overlay_.clear();
         spouse_voice_player().stop();
         pending_summon_banter_ = false;
