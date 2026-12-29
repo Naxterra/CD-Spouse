@@ -1038,9 +1038,10 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
             break;
 
         case WitchSchool::Goodness: // Bari: Wind / Storm
+            // Avoid infinite looping fx_tornado_cast_a_tornado7 (1002057) which sticks to Bari and follows the player indefinitely.
             out.conjure_key = 1001990u;           // fx_windarrow_casting_charge
-            out.conjure_secondary_key = 1002057u; // fx_tornado_cast_a_tornado7
-            out.projectile_key = 1002057u;        // fx_tornado_cast_a_tornado7
+            out.conjure_secondary_key = 1001080u; // fx_tornado_exp_c_wind1 (finite wind burst)
+            out.projectile_key = 1001990u;        // fx_windarrow_casting_charge (finite wind gust)
             out.impact_key = 1001080u;            // fx_tornado_exp_c_wind1
             out.impact_secondary_key = 1001294u;  // fx_tornado_exp_b_karanda1_pc
             out.conjure_scale = 1.35f;

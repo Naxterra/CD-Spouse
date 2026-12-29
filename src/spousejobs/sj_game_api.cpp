@@ -15971,6 +15971,8 @@ void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig&
     uint8_t* group_ptr = nullptr;
     uint16_t kiss_idx = kInvalidIndex16;
     uint8_t* kiss_ptr = nullptr;
+    uint16_t hug_idx = kInvalidIndex16;
+    uint8_t* hug_ptr = nullptr;
     const uint32_t ii_limit = std::min<uint32_t>(ii_view.count, 0xFFFEu);
     for (uint32_t i = 0; i < ii_limit; ++i) {
         uint32_t ikey = 0;
@@ -15985,15 +15987,18 @@ void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig&
                 group_idx = static_cast<uint16_t>(i);
                 group_ptr = ip;
             }
-        } else if (kiss_idx == kInvalidIndex16) {
+        } else if (kiss_idx == kInvalidIndex16 || hug_idx == kInvalidIndex16) {
             std::string low = iname;
             for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             if (low == "cheekkiss") {
                 kiss_idx = static_cast<uint16_t>(i);
                 kiss_ptr = ip;
+            } else if (low == "hug") {
+                hug_idx = static_cast<uint16_t>(i);
+                hug_ptr = ip;
             }
         }
-        if (group_idx != kInvalidIndex16 && kiss_idx != kInvalidIndex16) {
+        if (group_idx != kInvalidIndex16 && kiss_idx != kInvalidIndex16 && hug_idx != kInvalidIndex16) {
             break;
         }
     }
@@ -16067,43 +16072,42 @@ void SpouseJobsBridge::reconcile_radial_kiss_interaction(const SpouseJobsConfig&
         }
     }
 
-    // 2. Bypass ONLY CheckBuffTag condition(s) on CheekKiss (never bypassing CheckMaritalState / HasLivingTogether,
-    // so Kiss remains exclusively available on confirmed married spouses and never appears on unmarried NPCs).
-    if (kiss_ptr && kiss_idx != kInvalidIndex16) {
+    // 2. Bypass ONLY CheckBuffTag condition(s) on CheekKiss and Hug (never bypassing CheckMaritalState / HasLivingTogether,
+    // so Kiss and Hug remain exclusively available on confirmed married spouses and work outside the house while following).
+    auto bypass_romance_buff_tag_conds = [&](uint8_t* inter_ptr, uint16_t inter_idx, const char* inter_name, bool log_all) {
+        if (!inter_ptr || inter_idx == kInvalidIndex16) return;
         uint8_t** cond_ptrs = nullptr;
         uint32_t cond_cnt = 0;
-        if (seh_read_interaction_info_conds(kiss_ptr, cond_ptrs, cond_cnt)) {
-            size_t bypassed = 0;
-            for (uint32_t c = 0; c < cond_cnt; ++c) {
-                uint8_t* ce = seh_read_ptr_elem(cond_ptrs, c);
-                if (!ce) continue;
-                const std::string desc = describe_condition_entry(syms_, ce);
-                if (!logged_cheekkiss_conds_) {
+        if (!seh_read_interaction_info_conds(inter_ptr, cond_ptrs, cond_cnt)) return;
+        for (uint32_t c = 0; c < cond_cnt; ++c) {
+            uint8_t* ce = seh_read_ptr_elem(cond_ptrs, c);
+            if (!ce) continue;
+            const std::string desc = describe_condition_entry(syms_, ce);
+            if (log_all && !logged_cheekkiss_conds_) {
+                nax::Logger::instance().info(
+                    "RadialKiss: %s (idx=%u) cond[%u] = '%s'",
+                    inter_name, static_cast<unsigned>(inter_idx), c, desc.c_str());
+            }
+            std::string low = desc;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const bool is_buff_tag = (low.find("checkbufftag") != std::string::npos || low.find("bufftag") != std::string::npos);
+            const bool is_marital = (low.find("marital") != std::string::npos ||
+                                     low.find("livingtogether") != std::string::npos ||
+                                     low.find("spouse") != std::string::npos ||
+                                     low.find("wedding") != std::string::npos ||
+                                     low.find("marriage") != std::string::npos);
+            if (is_buff_tag && !is_marital) {
+                if (record_and_bypass_condition(ce)) {
                     nax::Logger::instance().info(
-                        "RadialKiss: CheekKiss (idx=%u) cond[%u] = '%s'",
-                        static_cast<unsigned>(kiss_idx), c, desc.c_str());
-                }
-                std::string low = desc;
-                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                const bool is_buff_tag = (low.find("checkbufftag") != std::string::npos || low.find("bufftag") != std::string::npos);
-                const bool is_marital = (low.find("marital") != std::string::npos ||
-                                         low.find("livingtogether") != std::string::npos ||
-                                         low.find("spouse") != std::string::npos ||
-                                         low.find("wedding") != std::string::npos ||
-                                         low.find("marriage") != std::string::npos);
-                if (is_buff_tag && !is_marital) {
-                    if (record_and_bypass_condition(ce)) {
-                        ++bypassed;
-                        nax::Logger::instance().info(
-                            "RadialKiss: bypassed CheckBuffTag cond #%u (%s) on CheekKiss (idx=%u) so Kiss shows in spouse radial menu.",
-                            c, desc.c_str(), static_cast<unsigned>(kiss_idx));
-                    }
+                        "RadialKiss: bypassed CheckBuffTag cond #%u (%s) on %s (idx=%u) so it works while following.",
+                        c, desc.c_str(), inter_name, static_cast<unsigned>(inter_idx));
                 }
             }
-            logged_cheekkiss_conds_ = true;
-            (void)bypassed;
         }
-    }
+    };
+    bypass_romance_buff_tag_conds(kiss_ptr, kiss_idx, "CheekKiss", true);
+    bypass_romance_buff_tag_conds(hug_ptr, hug_idx, "Hug", false);
+    logged_cheekkiss_conds_ = true;
 }
 
 namespace {
@@ -20694,12 +20698,15 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
     // (especially when engaging a mob pack), warp her instantly beside Kliff via ServerMovementActorComponent::teleportWithYaw.
     if (syms_.can_summon_spouse() && spouse_following_) {
         uint32_t player_veh_key_warp = 0u;
-        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key_warp);
+        if (ps.control_player && ps.control_player != ps.self_player) {
+            seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.control_player), player_veh_key_warp);
+        }
+        if (player_veh_key_warp == 0u) {
+            seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key_warp);
+        }
 
         float dist_to_player_m = 0.0f;
         bool have_spouse_pos = false;
-        bool prox_scanned = false;
-        bool found_in_prox = false;
         if (spouse_client != nullptr) {
             // Prefer the engine's authoritative proximity list distance first; it is immune to
             // ClientMovementActorComponent + 0xB4 sector_x/sector_z desyncs (e.g. 9.8km/11.3km readings
@@ -20714,7 +20721,6 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                         const auto* entries = *reinterpret_cast<const uint8_t* const*>(prox_list + syms_.prox_entries_off);
                         const uint32_t pcnt = *reinterpret_cast<const uint32_t*>(prox_list + syms_.prox_count_off);
                         if (entries && pcnt > 0u && pcnt <= 16384u) {
-                            prox_scanned = true;
                             for (uint32_t pi = 0u; pi < pcnt; ++pi) {
                                 const uint8_t* pe = entries + static_cast<size_t>(pi) * 0x28u;
                                 const auto* pactor = *reinterpret_cast<const uint8_t* const*>(pe + 0x08);
@@ -20724,7 +20730,6 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                                     if (std::isfinite(dsq) && dsq >= 0.0f) {
                                         dist_to_player_m = std::sqrt(dsq);
                                         have_spouse_pos = std::isfinite(dist_to_player_m);
-                                        found_in_prox = have_spouse_pos;
                                     }
                                     break;
                                 }
@@ -20760,15 +20765,15 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             }
         }
 
-        // Only treat a loaded spouse_client as outside the local bubble when we lack a valid <=1000m distance
-        // (prox_list only covers a smaller ~30m radius, so a loaded spouse at 32-150m still has a valid distance!).
+        // Preserve the true loaded state (spouse_client != nullptr) so evaluate_spouse_catchup_warp's
+        // >1000m sector-desync guard protects loaded client actors instead of misclassifying a post-warp
+        // ClientMovementActorComponent +0xB4 sector desync (e.g. 1569.7m) as an unloaded fast-travel actor.
         const bool have_valid_local_dist = have_spouse_pos && dist_to_player_m >= 0.0f && dist_to_player_m <= 1000.0f;
-        const bool spouse_in_local_bubble = (spouse_client != nullptr) && ((!prox_scanned || found_in_prox) || have_valid_local_dist);
 
         SpouseCatchUpWarpInput win{};
         win.spouse_following = spouse_following_;
         win.spouse_spawned = (spouse_actor_key != 0u);
-        win.spouse_client_loaded = spouse_in_local_bubble;
+        win.spouse_client_loaded = (spouse_client != nullptr);
         win.player_mounted = (player_veh_key_warp != 0u);
         win.cutscene_suppressed = cutscene_suppressed_;
         win.kiss_active = is_lip_kiss_active();
@@ -20938,7 +20943,12 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             return;
         }
         uint32_t player_veh_key = 0;
-        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+        if (ps.control_player && ps.control_player != ps.self_player) {
+            seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.control_player), player_veh_key);
+        }
+        if (player_veh_key == 0u) {
+            seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+        }
 
         uint32_t spouse_veh_key = 0;
         if (spouse_client) {
@@ -23231,9 +23241,27 @@ bool seh_probe_other_female_near_player(
         const auto* actor_mgr = *reinterpret_cast<const uint8_t* const*>(gc + 0x30);
         if (!actor_mgr) return false;
         const auto* sp = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x50);
+        const auto* su = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x58);
         if (!sp) return false;
         const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
         if (self_key == 0) return false;
+        // Also exclude the currently controlled protagonist (Damiane / Oongka / Kliff at (actor_mgr+0x58)->+0xD8)
+        // by pointer, actor_key, and CharacterInfo index so a spouse never gets jealous of Damiane herself.
+        const uint8_t* ctrl = nullptr;
+        uint32_t ctrl_key = 0u;
+        uint16_t ctrl_char_idx = kInvalidIndex16;
+        if (is_valid_ptr(su)) {
+            const auto* cand = *reinterpret_cast<const uint8_t* const*>(su + 0xD8);
+            if (is_valid_ptr(cand)) {
+                ctrl = cand;
+                ctrl_key = *reinterpret_cast<const uint32_t*>(cand + 0x60);
+                const auto* c_comps = *reinterpret_cast<const uint8_t* const*>(cand + 0x68);
+                const auto* c_status = is_valid_ptr(c_comps) ? *reinterpret_cast<const uint8_t* const*>(c_comps + 0x20) : nullptr;
+                if (is_valid_ptr(c_status)) {
+                    ctrl_char_idx = *reinterpret_cast<const uint16_t*>(c_status + 0x30);
+                }
+            }
+        }
         const auto* prox_holder = *reinterpret_cast<const uint8_t* const*>(gc + 0xC8);
         if (!prox_holder) return false;
         const auto* prox_list = *reinterpret_cast<const uint8_t* const*>(prox_holder);
@@ -23253,9 +23281,9 @@ bool seh_probe_other_female_near_player(
             const float dist_sq = *reinterpret_cast<const float*>(pe + 0x20);
             if (!(dist_sq >= 0.0f)) continue;
             if (dist_sq > max_dist_sq) break;
-            if (!actor || actor == sp) continue;
+            if (!actor || actor == sp || (ctrl && actor == ctrl)) continue;
             const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
-            if (akey == 0 || akey == self_key || akey == spouse_actor_key) continue;
+            if (akey == 0 || akey == self_key || (ctrl_key != 0u && akey == ctrl_key) || akey == spouse_actor_key) continue;
             const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
             const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
             if (!info || !comps) continue;
@@ -23264,7 +23292,7 @@ bool seh_probe_other_female_near_player(
             const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
             if (!status_comp || status_comp[0x293] != 0) continue;
             const uint16_t cidx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
-            if (cidx >= char_cnt) continue;
+            if (cidx >= char_cnt || (ctrl_char_idx != kInvalidIndex16 && cidx == ctrl_char_idx)) continue;
             const auto* ci = *reinterpret_cast<const uint8_t* const*>(
                 char_arr + static_cast<size_t>(cidx) * 0x30u + 0x20u);
             if (!ci) continue;

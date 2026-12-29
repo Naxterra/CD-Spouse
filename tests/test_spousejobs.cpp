@@ -2232,6 +2232,12 @@ TEST_CASE(witch_spell_vfx_keys_and_four_stage_timing_cover_all_schools) {
     REQUIRE(heal.conjure_key == 1000578u);
     REQUIRE(heal.impact_key == 1000523u);
 
+    // Bari (Goodness) must never use the infinite looping tornado cast effect (1002057).
+    const auto bari_s = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Goodness, nax::sj::WitchSpellKind::SingleTarget, 0u);
+    const auto bari_a = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Goodness, nax::sj::WitchSpellKind::AoE, 1u);
+    REQUIRE(bari_s.conjure_key != 1002057u && bari_s.conjure_secondary_key != 1002057u && bari_s.projectile_key != 1002057u);
+    REQUIRE(bari_a.conjure_key != 1002057u && bari_a.conjure_secondary_key != 1002057u && bari_a.projectile_key != 1002057u);
+
     // 2. Travel duration clamps cleanly for degenerate, close, mid, and far ranges.
     REQUIRE(nax::sj::compute_witch_spell_travel_ms(-5.0f) == 320u);
     REQUIRE(nax::sj::compute_witch_spell_travel_ms(2.0f) == 280u);

@@ -196,7 +196,7 @@ std::string build_hub_lang_template_ini() {
     out << "tab_loadout=Loadout\n";
     out << "tab_settings=Settings\n";
     out << "tab_hotkeys=Hotkeys\n";
-    out << "footer_legend=[{0}] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.4.0\n\n";
+    out << "footer_legend=[{0}] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.4.1\n\n";
 
     out << "[Companion]\n";
     out << "mind_autonomy_on=Autonomous mind active\n";
@@ -400,7 +400,7 @@ std::string builtin_german_lang_ini_text() {
         "tab_loadout=Ausrüstung\n"
         "tab_settings=Einstellungen\n"
         "tab_hotkeys=Tasten\n"
-        "footer_legend=[{0}] Umschalten   |   [ESC] Schließen   |   Kopfzeile ziehen   |   Nax-SpouseJobs v2.4.0\n"
+        "footer_legend=[{0}] Umschalten   |   [ESC] Schließen   |   Kopfzeile ziehen   |   Nax-SpouseJobs v2.4.1\n"
         "mind_autonomy_on=Autonomer Geist aktiv\n"
         "mind_autonomy_off=Reaktiver Geist aktiv (Autonomie pausiert)\n"
         "mind_last_choice=Letzte Entscheidung: {0}\n"
@@ -594,7 +594,7 @@ std::string external_chinese_lang_ini_text() {
         "tab_loadout=配装\n"
         "tab_settings=设置\n"
         "tab_hotkeys=快捷键\n"
-        "footer_legend=[{0}] 开关面板   |   [ESC] 关闭   |   拖动标题栏移动   |   Nax-SpouseJobs v2.4.0\n"
+        "footer_legend=[{0}] 开关面板   |   [ESC] 关闭   |   拖动标题栏移动   |   Nax-SpouseJobs v2.4.1\n"
         "mind_autonomy_on=自主心智已激活\n"
         "mind_autonomy_off=被动心智模式（自主决策已暂停）\n"
         "mind_last_choice=上次决策：{0}\n"

@@ -2,6 +2,15 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.1] - 2026-12-29
+
+### Fixed
+- Fixed Witch spouses getting jealous of Damiane herself when playing as Damiane by excluding the active control protagonist (`(actor_mgr + 0x58)->+0xD8`, actor key, and `CharacterInfo` index) from `seh_probe_other_female_near_player`.
+- Fixed Bari's (`Goodness`) tornado spell effect lingering indefinitely and following the player after combat by replacing the looping `fx_tornado_cast_a_tornado7` (`1002057`) cast/projectile key with finite wind effects (`1001990` and `1001080`).
+- Fixed `AutoCatchUp` misclassifying a loaded post-warp spouse actor with a `>1000m` client sector-desync reading (such as `1569.7m`) as `loaded=0`, eliminating repeated post-warp catch-up stutter loops.
+- Fixed `Hug` (`idx=23`) failing its `CheckBuffTag` condition outside the house while following by applying the same reversible `CheckBuffTag`-only bypass already used on `CheekKiss` (preserving marital checks).
+- Updated player vehicle detection in `AutoRideWithPlayer` and `AutoCatchUp` to check the active control protagonist (`ps.control_player`) first so Oongka and Damiane mount detection works cleanly.
+
 ## [2.4.0] - 2026-12-29
 
 ### Added

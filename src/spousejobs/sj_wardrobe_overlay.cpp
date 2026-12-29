@@ -3704,7 +3704,7 @@ void SpouseWardrobeOverlay::handle_paint() {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
         const std::wstring footer_str = lang_.format1(
             "footer_legend",
-            L"[{0}] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.4.0",
+            L"[{0}] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.4.1",
             menu_hk);
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
             footer_str, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
