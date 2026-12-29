@@ -3974,12 +3974,58 @@ struct RawPlayerState {
     bool ready = false;
     bool is_loading = false;
     const uint8_t* self_player = nullptr;
+    const uint8_t* control_player = nullptr;
     const uint8_t* self_comps = nullptr;
     const uint8_t* actor_mgr = nullptr;
     uint32_t self_actor_key = 0;
     uint32_t self_session_id = 0;
     uint16_t self_char_idx = kInvalidIndex16;
 };
+
+// Tracks the currently controlled playable protagonist's CharacterInfo index (Kliff, Damiane, or Oongka)
+// so server-side callbacks without a command payload (such as 0x0B3D DoStepReq) stay synchronized.
+std::atomic<uint16_t> g_active_playable_char_idx{kInvalidIndex16};
+
+uint16_t seh_read_server_active_char_idx(const uint8_t* sp) noexcept {
+    __try {
+        if (sp) {
+            // Verified at 0x141A58A4D / 0x140A27FDB: player + 0xA0 points to UserSession, and +0xD8
+            // holds the currently controlled playable character actor (Kliff, Damiane, or Oongka).
+            const auto* user_session = *reinterpret_cast<const uint8_t* const*>(sp + 0xA0);
+            if (is_valid_ptr(user_session)) {
+                const auto* ctrl = *reinterpret_cast<const uint8_t* const*>(user_session + 0xD8);
+                if (is_valid_ptr(ctrl)) {
+                    const auto* c_comps = *reinterpret_cast<const uint8_t* const*>(ctrl + 0x68);
+                    if (is_valid_ptr(c_comps)) {
+                        const auto* c_status = *reinterpret_cast<const uint8_t* const*>(c_comps + 0x20);
+                        if (is_valid_ptr(c_status)) {
+                            const uint16_t cidx = *reinterpret_cast<const uint16_t*>(c_status + 0x30);
+                            if (cidx != kInvalidIndex16) {
+                                return cidx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    const uint16_t cached = g_active_playable_char_idx.load(std::memory_order_acquire);
+    if (cached != kInvalidIndex16) {
+        return cached;
+    }
+    __try {
+        if (sp) {
+            const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            const auto* status_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x20) : nullptr;
+            if (status_comp) {
+                return *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return kInvalidIndex16;
+}
 
 bool seh_read_player_state(const ResolvedSpouseSymbols& syms, RawPlayerState& out) noexcept {
     out = RawPlayerState{};
@@ -4017,10 +4063,34 @@ bool seh_read_player_state(const ResolvedSpouseSymbols& syms, RawPlayerState& ou
         const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
         if (self_key == 0) return false;
 
+        // Verified at 0x140A27EF0 and 0x141206C87: actor_mgr+0x50 owns misc_comp (+0x168) for all
+        // playable characters, while (actor_mgr+0x58)->+0xD8 is the currently controlled protagonist
+        // (Kliff, Damiane, or Oongka) whose status_comp+0x30 holds the active LivingTogether char_idx.
+        const uint8_t* ctrl = nullptr;
+        if (is_valid_ptr(su)) {
+            const auto* cand = *reinterpret_cast<const uint8_t* const*>(su + 0xD8);
+            if (is_valid_ptr(cand)) {
+                const auto* c_comps = *reinterpret_cast<const uint8_t* const*>(cand + 0x68);
+                if (is_valid_ptr(c_comps)) {
+                    ctrl = cand;
+                }
+            }
+        }
+        if (!ctrl) {
+            ctrl = sp;
+        }
+
         uint16_t self_char_idx = kInvalidIndex16;
-        const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
-        if (status_comp) {
-            self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        const auto* ctrl_comps = *reinterpret_cast<const uint8_t* const*>(ctrl + 0x68);
+        const auto* ctrl_status = ctrl_comps ? *reinterpret_cast<const uint8_t* const*>(ctrl_comps + 0x20) : nullptr;
+        if (is_valid_ptr(ctrl_status)) {
+            self_char_idx = *reinterpret_cast<const uint16_t*>(ctrl_status + 0x30);
+        }
+        if (self_char_idx == kInvalidIndex16) {
+            const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
+            if (status_comp) {
+                self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+            }
         }
 
         uint32_t user_key = 0;
@@ -4031,11 +4101,15 @@ bool seh_read_player_state(const ResolvedSpouseSymbols& syms, RawPlayerState& ou
 
         out.ready = true;
         out.self_player = sp;
+        out.control_player = ctrl;
         out.self_comps = comps;
         out.actor_mgr = actor_mgr;
         out.self_actor_key = self_key;
         out.self_session_id = (user_key != 0) ? user_key : client_sess;
         out.self_char_idx = self_char_idx;
+        if (self_char_idx != kInvalidIndex16) {
+            g_active_playable_char_idx.store(self_char_idx, std::memory_order_release);
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out = RawPlayerState{};
@@ -11474,7 +11548,9 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
         if (!status_comp || !misc_comp) {
             return;
         }
-        const uint16_t self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        const uint16_t self_char_idx = (cmd.self_char_idx != kInvalidIndex16)
+            ? cmd.self_char_idx
+            : seh_read_server_active_char_idx(sp);
         bool married = false;
         uint32_t npc_id = 0;
         if (!seh_query_active_spouse_locked(syms, sp, misc_comp, self_char_idx, married, npc_id, spouse_spawned_key) ||
@@ -12235,7 +12311,7 @@ void seh_try_apply_affection_buff_from_dostep(const ResolvedSpouseSymbols& syms,
         if (!status_comp || !misc_comp) {
             return;
         }
-        const uint16_t self_char_idx = *reinterpret_cast<const uint16_t*>(status_comp + 0x30);
+        const uint16_t self_char_idx = seh_read_server_active_char_idx(sp);
         bool married = false;
         uint32_t spouse_npc_id = 0;
         uint32_t spawned_key = 0;
@@ -14290,6 +14366,8 @@ void SpouseJobsBridge::notify_shutdown() noexcept {
 void SpouseJobsBridge::reset_world_session_state() noexcept {
     banter_overlay_.clear();
     wardrobe_overlay_.set_visible(false);
+    g_active_playable_char_idx.store(kInvalidIndex16, std::memory_order_release);
+    last_active_player_char_idx_ = kInvalidIndex16;
     g_server_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_spouse_shop_server_bridge_wanted.store(false, std::memory_order_release);
     g_spouse_shop_server_bridge_target_key.store(0u, std::memory_order_release);
@@ -18273,6 +18351,7 @@ bool SpouseJobsBridge::dispatch_witch_spell_server_hit(
     cmd.seq = seq;
     cmd.session_epoch = g_server_session_epoch.load(std::memory_order_acquire);
     cmd.cmd_kind = static_cast<uint8_t>(ServerCmdKind::CastWitchMagic);
+    cmd.self_char_idx = g_active_playable_char_idx.load(std::memory_order_acquire);
     cmd.witch_offense_skill_idx = cast.offense_skill_idx;
     cmd.witch_blessing_skill_idx = cast.blessing_skill_idx;
     cmd.witch_offense_skill_key = cast.offense_skill_key;
@@ -23134,6 +23213,7 @@ namespace {
 
 struct LiveMarriedSpouseInfo {
     const void* self_player = nullptr;
+    const void* control_player = nullptr;
     const void* spouse_actor = nullptr;
     uint32_t spouse_actor_key = 0;
     uint16_t spouse_char_idx = kInvalidIndex16;
@@ -23258,6 +23338,7 @@ bool seh_find_live_married_spouse(
             }
 
             out.self_player = ps.self_player;
+            out.control_player = ps.control_player;
             out.spouse_actor = actor;
             out.spouse_actor_key = akey;
             out.spouse_char_idx = cidx;
@@ -23410,24 +23491,12 @@ bool get_file_mtime_local(const std::wstring& path, FILETIME& out_ft) noexcept {
     return true;
 }
 
-std::string format_speaker_display_name(const std::string& raw_char_name, bool is_witch_spouse) {
-    if (raw_char_name.empty()) {
-        return is_witch_spouse ? "Witch Spouse" : "Spouse";
-    }
-    if (is_witch_spouse) {
-        const WitchSchool ws = classify_witch_school(raw_char_name, "");
-        if (ws == WitchSchool::Power) return "Areciel";
-        if (ws == WitchSchool::Wisdom) return "Elowen";
-        if (ws == WitchSchool::Goodness) return "Bari";
-        if (ws == WitchSchool::Modesty) return "Lyseleah";
-    }
-    // If the engine name is an internal identifier with underscores (e.g. Npc_Hernand_Witch_01),
-    // show a clean readable speaker title instead of raw asset tokens.
-    if (raw_char_name.find('_') != std::string::npos) {
-        return is_witch_spouse ? "Wife (Witch)" : "Wife";
-    }
-    return raw_char_name;
-}
+bool seh_read_char_gender_and_name(
+    const ResolvedSpouseSymbols& syms,
+    uint16_t char_idx,
+    NpcGender& out_gender,
+    char* out_name,
+    size_t out_name_cap) noexcept;
 
 } // namespace
 
@@ -23606,6 +23675,13 @@ bool SpouseJobsBridge::fire_spouse_banter(
         raw_name = catalog_[cit->second].char_name;
         is_witch = catalog_[cit->second].is_witch_store;
     }
+    NpcGender spouse_gender = NpcGender::Unknown;
+    char spouse_cname[160] = {};
+    seh_read_char_gender_and_name(syms_, spouse.spouse_char_idx, spouse_gender, spouse_cname, sizeof(spouse_cname));
+    const std::string speaker_display_name = (wardrobe_last_spouse_char_idx_ == spouse.spouse_char_idx && !wardrobe_last_spouse_name_.empty())
+        ? wardrobe_last_spouse_name_
+        : std::string(spouse_cname);
+    const std::string speaker_label = format_spouse_speaker_name(raw_name, speaker_display_name, spouse_gender, is_witch);
     const bool effective_witch_banter = effective_witch_banter_enabled(is_witch, cfg.witch_voice_profile);
     const wchar_t* forced_voice_folder = witch_voice_profile_folder(cfg.witch_voice_profile);
 
@@ -23684,13 +23760,13 @@ bool SpouseJobsBridge::fire_spouse_banter(
                         voiced_sel.text, cfg.banter_subtitle_duration_seconds);
                     const uint32_t dur_ms = std::clamp<uint32_t>(
                         std::max<uint32_t>(reading_ms, custom_wav_ms + 750u), 2500u, 20000u);
-                    const std::string speaker = format_speaker_display_name(raw_name, is_witch);
                     banter_overlay_.show_line(
-                        speaker,
+                        speaker_label,
                         voiced_sel.text,
                         dur_ms,
                         static_cast<uint8_t>(cfg.banter_subtitle_opacity),
-                        cfg.banter_subtitle_bottom_offset_px);
+                        cfg.banter_subtitle_bottom_offset_px,
+                        cfg.ui_scale_percent);
                     showed_custom = true;
                 }
             }
@@ -23733,13 +23809,13 @@ bool SpouseJobsBridge::fire_spouse_banter(
         if (sel.valid) {
             const uint32_t dur_ms = BanterScheduler::compute_display_duration_ms(
                 sel.text, cfg.banter_subtitle_duration_seconds);
-            const std::string speaker = format_speaker_display_name(raw_name, is_witch);
             banter_overlay_.show_line(
-                speaker,
+                speaker_label,
                 sel.text,
                 dur_ms,
                 static_cast<uint8_t>(cfg.banter_subtitle_opacity),
-                cfg.banter_subtitle_bottom_offset_px);
+                cfg.banter_subtitle_bottom_offset_px,
+                cfg.ui_scale_percent);
             showed_custom = true;
         }
     }
@@ -24705,6 +24781,9 @@ void SpouseJobsBridge::init_wardrobe(const std::wstring& outfits_ini_path) {
             wardrobe_outfits_.by_char_idx.size());
     } else {
         nax::Logger::instance().info("Wardrobe ready: no saved NaxSpouseOutfits.ini yet (will be created on first change).");
+    }
+    if (!wardrobe_ini_path_.empty()) {
+        wardrobe_overlay_.set_lang_dir(derive_hub_lang_dir_from_ini_path(wardrobe_ini_path_));
     }
     wardrobe_overlay_.start();
 }
@@ -25786,6 +25865,13 @@ void SpouseJobsBridge::update_wardrobe(
                     aura_needs_immediate_sync = true;
                 }
             }
+        } else if (cmd.kind == WardrobeUiCommand::Kind::SetLanguageCode) {
+            const std::string norm = normalize_language_code(cmd.part_name);
+            if (!norm.empty() && norm != cfg.language_code) {
+                cfg.language_code = norm;
+                out_config_changed = true;
+                snapshot_needs_push = true;
+            }
         } else if (cmd.kind == WardrobeUiCommand::Kind::StepConfigField) {
             if (apply_hub_step_field(cfg, cmd.field_id, cmd.step_delta)) {
                 out_config_changed = true;
@@ -25926,6 +26012,28 @@ void SpouseJobsBridge::update_wardrobe(
     if (wardrobe_outfits_dirty_for_ui_) {
         snapshot_needs_push = true;
         wardrobe_outfits_dirty_for_ui_ = false;
+    }
+
+    // 0. Detect protagonist switches (Kliff <-> Damiane <-> Oongka) and clear stale spouse UI tracking
+    // so the Hub immediately switches to the active protagonist's spouse.
+    {
+        RawPlayerState ps_chk{};
+        if (seh_read_player_state(syms_, ps_chk) && ps_chk.ready && ps_chk.self_char_idx != kInvalidIndex16) {
+            if (last_active_player_char_idx_ != kInvalidIndex16 &&
+                last_active_player_char_idx_ != ps_chk.self_char_idx) {
+                nax::Logger::instance().info(
+                    "SpouseJobs: active protagonist switched (charIdx %u -> %u); refreshing spouse state.",
+                    static_cast<unsigned>(last_active_player_char_idx_),
+                    static_cast<unsigned>(ps_chk.self_char_idx));
+                wardrobe_last_spouse_actor_key_ = 0;
+                wardrobe_last_spouse_char_idx_ = kInvalidIndex16;
+                wardrobe_last_spouse_name_.clear();
+                for (auto& s : wardrobe_last_live_parts_) s.clear();
+                spouse_following_ = false;
+                snapshot_needs_push = true;
+            }
+            last_active_player_char_idx_ = ps_chk.self_char_idx;
+        }
     }
 
     // 1. Locate nearby spawned married spouse (up to 60m via proximity list, with direct actor_mgr fallback
@@ -28148,7 +28256,8 @@ void SpouseJobsBridge::update_lip_kiss(const SpouseJobsConfig& cfg, uint64_t now
             void* player_pm = nullptr;
             void* spouse_pm = nullptr;
             PoseAttachDiag diag_p{}, diag_s{};
-            if (seh_resolve_actor_pose_mod_mgr(syms_, live.self_player, player_pm)) {
+            const void* kiss_player_actor = live.control_player ? live.control_player : live.self_player;
+            if (seh_resolve_actor_pose_mod_mgr(syms_, kiss_player_actor, player_pm)) {
                 if (seh_attach_actor_pose_hooks(syms_, true, player_pm, &diag_p) && !diag_p.already_attached) {
                     nax::Logger::instance().info(
                         "RealLipKiss: attached player PoseModifier hooks (pm=%p installed=%u primarySlot=%u vt=0x%llX).",

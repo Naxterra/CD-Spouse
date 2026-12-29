@@ -2,6 +2,7 @@
 #include "sj_config.h"
 #include "sj_icon_loader.h"
 #include "sj_kiss.h"
+#include "sj_lang.h"
 #include "sj_loadout.h"
 #include "sj_model.h"
 #include "sj_voice_player.h"
@@ -805,7 +806,7 @@ TEST_CASE(hub_delta_commands_toggle_step_and_hotkey_assign_preserve_concurrent_s
     REQUIRE(nax::sj::apply_hub_step_field(cfg, 0, -1));
     REQUIRE(cfg.banter_cooldown_seconds == orig_banter_cd);
     REQUIRE(!nax::sj::apply_hub_step_field(cfg, 0, 0));
-    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 14, +1));
+    REQUIRE(!nax::sj::apply_hub_step_field(cfg, 15, +1));
 
     // Optional slot cannot steal ToggleMenu's active chord (default Ctrl+F2 or custom Alt+F8).
     const uint32_t ctrl_f2 = nax::sj::parse_hotkey_value("Ctrl+F2", 0);
@@ -3633,6 +3634,114 @@ TEST_CASE(civilian_fear_recovery_never_spams_calm_follow_when_peaceful_out_of_co
     REQUIRE(strict_cower.clear_detect_target && strict_cower.send_calm_follow);
 }
 
+TEST_CASE(format_spouse_speaker_name_respects_gender_display_name_and_witch_names) {
+    // Canonical Witches always resolve to their proper names.
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHW_Unique_Witch_Wisdom_Store", "Elowen (Wisdom Witch)", nax::sj::NpcGender::Female, true) == "Elowen");
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHW_Unique_Witch_Power_Store", "", nax::sj::NpcGender::Female, true) == "Areciel");
+
+    // Non-Witch male spouse with a cleaned display name uses the spouse's display name (never "Wife").
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Island_Merchant_01", "NHM_Island_Merchant_Store", nax::sj::NpcGender::Male, false) == "Island Merchant");
+
+    // Non-Witch male spouse with only raw internal underscore token falls back to "Husband", never "Wife".
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Generic_01", "", nax::sj::NpcGender::Male, false) == "Husband");
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Generic_01", "Married Spouse", nax::sj::NpcGender::Male, false) == "Husband");
+
+    // Female and unknown gender fallbacks stay accurate.
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHW_Generic_01", "", nax::sj::NpcGender::Female, false) == "Wife");
+    REQUIRE(nax::sj::format_spouse_speaker_name("NPC_Generic_01", "", nax::sj::NpcGender::Unknown, false) == "Spouse");
+}
+
+TEST_CASE(compute_effective_ui_scale_handles_auto_dldsr_4k_and_manual_clamping) {
+    // Auto at 1080p @ 96 DPI stays 1.0x.
+    REQUIRE(std::fabs(nax::sj::compute_effective_ui_scale(0u, 96, 1080) - 1.0f) < 1e-3f);
+
+    // Auto on 2K (1440p) @ 96 DPI scales up gently (~1.167x).
+    const float sc_1440 = nax::sj::compute_effective_ui_scale(0u, 96, 1440);
+    REQUIRE(sc_1440 > 1.10f && sc_1440 < 1.25f);
+
+    // Auto on 2K + 2.25x DLDSR (2160p) @ 96 DPI scales up to 1.50x so Hub text is clearly readable.
+    const float sc_2160 = nax::sj::compute_effective_ui_scale(0u, 96, 2160);
+    REQUIRE(std::fabs(sc_2160 - 1.50f) < 1e-3f);
+
+    // Manual override honors exact percentage and clamps into [75%, 200%].
+    REQUIRE(std::fabs(nax::sj::compute_effective_ui_scale(150u, 96, 1080) - 1.50f) < 1e-3f);
+    REQUIRE(std::fabs(nax::sj::compute_effective_ui_scale(40u, 96, 1080) - 0.75f) < 1e-3f);
+    REQUIRE(std::fabs(nax::sj::compute_effective_ui_scale(300u, 96, 1080) - 2.00f) < 1e-3f);
+}
+
+TEST_CASE(config_ui_scale_percent_round_trips_and_steps_cleanly) {
+    auto cfg = nax::sj::default_config();
+    REQUIRE(cfg.ui_scale_percent == 0u);
+
+    // Stepping forward from Auto (0) hits 75%, then 85%, then 100%, and stepping backward wraps to 200%.
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 14, +1));
+    REQUIRE(cfg.ui_scale_percent == 75u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 14, +1));
+    REQUIRE(cfg.ui_scale_percent == 85u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 14, -1));
+    REQUIRE(cfg.ui_scale_percent == 75u);
+    REQUIRE(nax::sj::apply_hub_step_field(cfg, 14, -1));
+    REQUIRE(cfg.ui_scale_percent == 0u);
+
+    cfg.ui_scale_percent = 140u;
+    const std::string ini = nax::sj::serialize_config(cfg);
+    REQUIRE(ini.find("UiScalePercent=140") != std::string::npos);
+    const auto parsed = nax::sj::parse_config_text(ini);
+    REQUIRE(parsed.ui_scale_percent == 140u);
+
+    const auto parsed_auto = nax::sj::parse_config_text("[General]\nUiScalePercent=Auto\n");
+    REQUIRE(parsed_auto.ui_scale_percent == 0u);
+}
+
+TEST_CASE(hub_lang_table_parses_utf8_bom_cjk_placeholders_and_falls_back_cleanly) {
+    nax::sj::HubLangTable tbl{};
+    const std::string bom_ini =
+        "\xEF\xBB\xBF"
+        "; comment line\n"
+        "[Header]\n"
+        "Tab_Companion = \xE4\xBC\xB4\xE4\xBE\xA3\n" // 伴侣 (UTF-8)
+        "set_auto_pct = \xE8\x87\xAA\xE5\x8A\xA8 ({0}%)\n" // 自动 ({0}%)
+        "empty_key =   \n";
+    tbl.parse_utf8_text(bom_ini);
+
+    REQUIRE(std::wstring(tbl.tr("tab_companion", L"Companion")) == L"\u4F34\u4FA3");
+    REQUIRE(tbl.format1("set_auto_pct", L"Auto ({0}%)", L"150") == L"\u81EA\u52A8 (150%)");
+    // Empty and missing keys always fall back to English cleanly.
+    REQUIRE(std::wstring(tbl.tr("empty_key", L"Fallback")) == L"Fallback");
+    REQUIRE(std::wstring(tbl.tr("nonexistent_key", L"English Default")) == L"English Default");
+
+    // Default template parses cleanly with full coverage of core Hub keys.
+    nax::sj::HubLangTable def_tbl{};
+    def_tbl.parse_utf8_text(nax::sj::build_hub_lang_template_ini());
+    REQUIRE(def_tbl.entry_count() >= 100u);
+    REQUIRE(std::wstring(def_tbl.tr("tab_settings", L"")) == L"Settings");
+    REQUIRE(std::wstring(def_tbl.tr("set_ui_scale", L"")) == L"UI & Subtitle Scale (DLDSR / 4K)");
+
+    // Built-in German ("de") and external Simplified Chinese ("zh-cn") packs parse cleanly and cover core keys.
+    nax::sj::HubLangTable de_tbl{};
+    de_tbl.load_builtin("de");
+    REQUIRE(de_tbl.entry_count() >= 100u);
+    REQUIRE(std::wstring(de_tbl.tr("tab_settings", L"")) == L"Einstellungen");
+    REQUIRE(std::wstring(de_tbl.tr("set_language", L"")) == L"Hub-Sprache");
+
+    nax::sj::HubLangTable zh_tbl{};
+    zh_tbl.parse_utf8_text(nax::sj::external_chinese_lang_ini_text());
+    REQUIRE(zh_tbl.entry_count() >= 100u);
+    REQUIRE(std::wstring(zh_tbl.tr("tab_settings", L"")) == L"\u8BBE\u7F6E");
+    REQUIRE(std::wstring(zh_tbl.tr("set_language", L"")) == L"\u754C\u9762\u8BED\u8A00");
+
+    // Language code normalization and config round-trip (built-in en/de and external codes like zh-cn, pt-br).
+    auto lcfg = nax::sj::default_config();
+    REQUIRE(lcfg.language_code == "en");
+    lcfg.language_code = "zh_CN";
+    const std::string lini = nax::sj::serialize_config(lcfg);
+    REQUIRE(lini.find("Language=zh-cn") != std::string::npos);
+    REQUIRE(nax::sj::parse_config_text(lini).language_code == "zh-cn");
+    REQUIRE(nax::sj::parse_config_text("[General]\nLanguage=de\n").language_code == "de");
+    REQUIRE(nax::sj::parse_config_text("[General]\nLanguage=pt-BR\n").language_code == "pt-br");
+    REQUIRE(nax::sj::parse_config_text("[General]\nLanguage=../bad\n").language_code == "en");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--write-default-ini") == 0) {
         std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
@@ -3658,6 +3767,34 @@ int main(int argc, char** argv) {
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!out.good()) {
             std::fprintf(stderr, "Failed to write output banter INI path: %s\n", argv[2]);
+            return 2;
+        }
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--write-lang-template") == 0) {
+        std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            std::fprintf(stderr, "Failed to open output lang template path: %s\n", argv[2]);
+            return 2;
+        }
+        const std::string content = nax::sj::build_hub_lang_template_ini();
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out.good()) {
+            std::fprintf(stderr, "Failed to write output lang template path: %s\n", argv[2]);
+            return 2;
+        }
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--write-lang-zh") == 0) {
+        std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            std::fprintf(stderr, "Failed to open output zh lang path: %s\n", argv[2]);
+            return 2;
+        }
+        const std::string content = nax::sj::external_chinese_lang_ini_text();
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out.good()) {
+            std::fprintf(stderr, "Failed to write output zh lang path: %s\n", argv[2]);
             return 2;
         }
         return 0;

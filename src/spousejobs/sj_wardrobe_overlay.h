@@ -2,6 +2,7 @@
 
 #include "sj_config.h"
 #include "sj_icon_loader.h"
+#include "sj_lang.h"
 #include "sj_loadout.h"
 #include "sj_mind.h"
 #include "sj_wardrobe.h"
@@ -118,6 +119,7 @@ struct WardrobeUiCommand {
         AuraSaveToIni = 14,
         AuraResetLayer = 15,
         AuraResetSchool = 16,
+        SetLanguageCode = 17,
     };
     Kind kind = Kind::SelectPart;
     WardrobeSlot slot = WardrobeSlot::UpperBody;
@@ -157,6 +159,7 @@ public:
     void finish_hotkey_capture() noexcept;
     void set_live_capture_mods(uint32_t mods) noexcept;
 
+    void set_lang_dir(const std::wstring& lang_dir);
     void update_snapshot(const WardrobeUiSnapshot& snap);
     std::vector<WardrobeUiCommand> drain_commands();
     void on_wm_paint();
@@ -173,6 +176,14 @@ private:
     void paint_settings_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     void paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnapshot& snap, float body_top, float body_bot);
     bool ensure_d2d_resources(void* hwnd_ptr);
+    void recreate_text_formats(const std::string& lang_code) noexcept;
+    void sync_language_and_fonts(const std::string& lang_code);
+    void reload_lang_if_changed(uint64_t now_ms, bool force);
+    std::wstring current_language_display_label(const std::string& lang_code) const;
+    const wchar_t* tr(const char* key, const wchar_t* fallback) const noexcept;
+    const wchar_t* translated_slot_label(WardrobeSlot s) const noexcept;
+    float resolve_ui_scale(uint32_t ui_scale_percent) const noexcept;
+    void sync_window_scale(uint32_t ui_scale_percent);
     void release_d2d_target_resources() noexcept;
     void release_d2d_all_resources() noexcept;
     void* get_or_load_d2d_icon(const std::string& icon_key, int size);
@@ -313,6 +324,17 @@ private:
     int scroll_thumb_h_ = 24;
     int scroll_drag_offset_ = 0;
     int last_filtered_count_ = 0;
+    float ui_scale_ = 1.0f;
+    int phys_win_w_ = 560;
+    int phys_win_h_ = 660;
+    HubLangTable lang_{};
+    std::vector<HubLanguageChoice> lang_choices_;
+    std::string applied_lang_code_ = "en";
+    std::wstring active_lang_file_path_;
+    bool lang_initialized_ = false;
+    std::wstring lang_dir_;
+    uint64_t lang_mtime_raw_ = 0u;
+    uint64_t last_lang_check_ms_ = 0u;
     int hover_hit_idx_ = -1;
     bool mouse_tracking_ = false;
     bool dragging_window_ = false;

@@ -514,5 +514,22 @@ WitchAnimWorkflowStep step_witch_anim_workflow(
     WitchAnimWorkflowState& io_state,
     const WitchAnimWorkflowInput& in) noexcept;
 
+// Cleanly formats a spouse speaker label for banter subtitles without hardcoding "Wife" for male spouses.
+// Prefers canonical Witch names, then a cleaned NPC display name, and falls back to gender-accurate
+// "Husband" / "Wife" / "Spouse".
+std::string format_spouse_speaker_name(
+    const std::string& raw_char_name,
+    const std::string& display_name,
+    NpcGender gender,
+    bool is_witch_spouse);
+
+// Computes effective UI scale factor (0.75..2.0) for the Hub and subtitle overlays.
+// When ui_scale_percent == 0 ("Auto"), scales cleanly for high-resolution / DLDSR displays (where Windows DPI
+// often stays at 96 while game_height_px is 1440..2160+) and respects higher Windows DPI scaling.
+float compute_effective_ui_scale(
+    uint32_t ui_scale_percent,
+    int window_dpi,
+    int game_height_px) noexcept;
+
 } // namespace nax::sj
 

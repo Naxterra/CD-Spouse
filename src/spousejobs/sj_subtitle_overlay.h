@@ -27,7 +27,8 @@ public:
         const std::string& text_utf8,
         uint32_t duration_ms,
         uint8_t opacity,
-        uint32_t bottom_offset_px) noexcept;
+        uint32_t bottom_offset_px,
+        uint32_t ui_scale_percent = 0u) noexcept;
 
     // Non-blocking call from simulation thread to immediately hide the subtitle bar.
     void clear() noexcept;
@@ -52,6 +53,7 @@ private:
     uint64_t show_end_ms_ = 0;
     uint8_t target_opacity_ = 225;
     uint32_t bottom_offset_px_ = 110;
+    uint32_t ui_scale_percent_ = 0u;
     bool active_ = false;
     bool dirty_ = false;
 

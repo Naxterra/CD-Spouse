@@ -2013,4 +2013,97 @@ WitchAnimWorkflowStep step_witch_anim_workflow(
     return step;
 }
 
+std::string format_spouse_speaker_name(
+    const std::string& raw_char_name,
+    const std::string& display_name,
+    NpcGender gender,
+    bool is_witch_spouse) {
+    if (is_witch_spouse) {
+        const WitchSchool ws = classify_witch_school(raw_char_name, display_name);
+        if (ws == WitchSchool::Power) return "Areciel";
+        if (ws == WitchSchool::Wisdom) return "Elowen";
+        if (ws == WitchSchool::Goodness) return "Bari";
+        if (ws == WitchSchool::Modesty) return "Lyseleah";
+    }
+
+    auto clean_npc_label = [](std::string s) -> std::string {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        if (s.empty()) return {};
+        for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_", "Npc_"}) {
+            const size_t plen = std::strlen(pfx);
+            if (s.size() > plen && s.compare(0, plen, pfx) == 0) {
+                s.erase(0, plen);
+                break;
+            }
+        }
+        if (s.size() > 6 && s.compare(s.size() - 6, 6, "_Store") == 0) {
+            s.erase(s.size() - 6);
+        }
+        for (char& ch : s) {
+            if (ch == '_') ch = ' ';
+        }
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        return s;
+    };
+
+    auto is_generic_or_raw_token = [](const std::string& s) -> bool {
+        if (s.empty() || s == "Married Spouse" || s == "Spouse") return true;
+        bool has_alpha = false;
+        for (char ch : s) {
+            if (std::isalpha(static_cast<unsigned char>(ch))) {
+                has_alpha = true;
+                break;
+            }
+        }
+        return !has_alpha;
+    };
+
+    const std::string cleaned_display = clean_npc_label(display_name);
+    if (!is_generic_or_raw_token(cleaned_display)) {
+        return cleaned_display;
+    }
+
+    // If raw_char_name has no underscores and is human-readable, use it directly.
+    if (!raw_char_name.empty() && raw_char_name.find('_') == std::string::npos && !is_generic_or_raw_token(raw_char_name)) {
+        return raw_char_name;
+    }
+
+    if (gender == NpcGender::Male) {
+        return is_witch_spouse ? "Husband (Witch)" : "Husband";
+    }
+    if (gender == NpcGender::Female) {
+        return is_witch_spouse ? "Wife (Witch)" : "Wife";
+    }
+    return is_witch_spouse ? "Witch Spouse" : "Spouse";
+}
+
+float compute_effective_ui_scale(
+    uint32_t ui_scale_percent,
+    int window_dpi,
+    int game_height_px) noexcept {
+    if (ui_scale_percent != 0u) {
+        const uint32_t clamped = std::clamp(ui_scale_percent, 75u, 200u);
+        return static_cast<float>(clamped) / 100.0f;
+    }
+    const float dpi_scale = (window_dpi >= 72)
+        ? std::clamp(static_cast<float>(window_dpi) / 96.0f, 1.0f, 2.0f)
+        : 1.0f;
+    float res_scale = 1.0f;
+    if (game_height_px > 1080) {
+        // Scales smoothly for 1440p (~1.15x) and 2160p / 2K+2.25x DLDSR (~1.50x) even when Windows DPI stays 96.
+        res_scale = 1.0f + ((static_cast<float>(game_height_px) - 1080.0f) / 1080.0f) * 0.50f;
+    }
+    float eff = std::max(dpi_scale, res_scale);
+    // Keep the 660px logical Hub window comfortably within 88% of the game window height when known.
+    if (game_height_px >= 480) {
+        const float max_fit = (static_cast<float>(game_height_px) * 0.88f) / 660.0f;
+        if (eff > max_fit) {
+            eff = max_fit;
+        }
+    }
+    return std::clamp(eff, 0.75f, 2.0f);
+}
+
 } // namespace nax::sj

@@ -96,6 +96,16 @@ foreach ($m in $selectedMods) {
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to generate default NaxSpouseBanter.ini."
             }
+            $langDir = Join-Path $distDir "NaxSpouseJobs_lang"
+            New-Item -ItemType Directory -Force -Path $langDir | Out-Null
+            & (Join-Path $buildDir $exe) --write-lang-template (Join-Path $langDir "en.ini.template")
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to generate NaxSpouseJobs_lang\en.ini.template."
+            }
+            & (Join-Path $buildDir $exe) --write-lang-zh (Join-Path $langDir "zh-cn.ini")
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to generate NaxSpouseJobs_lang\zh-cn.ini."
+            }
         }
     }
 }

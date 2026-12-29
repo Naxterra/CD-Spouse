@@ -2,6 +2,16 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.0] - 2026-12-29
+
+### Added
+- Added full support for Oongka and Damiane spouses alongside Kliff by resolving the currently controlled protagonist's `CharacterInfo` index from the active control actor (`(actor_mgr + 0x58)->+0xD8` on the client and `sp->+0xA0->+0xD8` on the server), refreshing Hub and wardrobe state automatically on protagonist switches, and targeting the active protagonist's skeleton for lip-to-lip kiss animations.
+- Added Hub and subtitle UI scaling (`UiScalePercent` under `[General]` in `NaxSpouseJobs.ini`, `0` = `Auto` or `75%` to `200%` manual, plus the **UI & Subtitle Scale (DLDSR / 4K)** stepper in Settings) so the Hub and banter subtitles remain crisp and readable on 1440p, 4K, and 2K + 2.25x DLDSR displays.
+- Added built-in English (`en`) and German (`de`) Hub localization plus standalone external translation support under `NaxSpouseJobs_lang\<code>.ini` (with auto-generated `NaxSpouseJobs_lang\en.ini.template`, bundled `NaxSpouseJobs_lang\zh-cn.ini` Simplified Chinese pack, automatic CJK DirectWrite font selection, live hot-reload, and an in-Hub **Hub Language** selector).
+
+### Fixed
+- Fixed banter subtitle speaker labels showing `"Wife"` for male spouses by using the canonical Witch name, the spouse's cleaned display name (for example, `Island Merchant`), or a gender-accurate fallback (`Husband`, `Wife`, or `Spouse`) based on `CharacterInfo + 0x53`.
+
 ## [2.3.8] - 2026-12-26
 
 ### Added

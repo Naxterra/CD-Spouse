@@ -14,6 +14,12 @@ enum class SpouseCombatMode : uint8_t {
     Passive = 1,
 };
 
+// Normalized lowercase language code: built-in "en" (English), "de" (Deutsch), or any external
+// NaxSpouseJobs_lang\<code>.ini file stem (such as "zh-cn", "pt-br", "ja", "ko", "tr").
+bool is_valid_language_code(const std::string& code) noexcept;
+std::string normalize_language_code(const std::string& raw);
+std::wstring language_code_display_label(const std::string& code);
+
 enum class WitchSchoolOverride : uint8_t {
     Auto = 0,
     Power = 1,
@@ -42,6 +48,8 @@ struct SpouseJobsConfig {
     bool preserve_all_job_npcs = true;
     bool live_dynamic_guard = true;
     bool audio_feedback = true;
+    std::string language_code = "en";
+    uint32_t ui_scale_percent = 0u; // 0 = Auto (scales for 1440p/4K/DLDSR), 75..200 = manual %
     bool enable_romance_interactions = true;
     bool enable_companion_orders = true;
     bool fix_npc_pronouns = true;

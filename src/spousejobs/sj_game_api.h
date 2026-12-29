@@ -1155,6 +1155,7 @@ private:
     uint32_t last_cutscene_id_ = 0;
     uint16_t last_quest_dialog_idx_ = kInvalidIndex16;
     WitchSchoolOverride last_cfg_witch_school_override_ = WitchSchoolOverride::Auto;
+    uint16_t last_active_player_char_idx_ = kInvalidIndex16;
     mutable uint16_t last_gender_probe_char_idx_ = kInvalidIndex16;
     mutable NpcGender last_gender_probe_value_ = NpcGender::Unknown;
     WitchSchool lookup_witch_school(uint16_t char_idx) const noexcept;

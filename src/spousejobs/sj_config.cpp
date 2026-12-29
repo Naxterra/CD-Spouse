@@ -207,6 +207,47 @@ std::string hotkey_name(uint32_t chord) {
     return nax::hk::format_hotkey_chord(chord);
 }
 
+bool is_valid_language_code(const std::string& code) noexcept {
+    if (code.empty() || code.size() > 16u) {
+        return false;
+    }
+    for (unsigned char c : code) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    if (code.front() == '-' || code.front() == '_' || code.back() == '-' || code.back() == '_') {
+        return false;
+    }
+    return true;
+}
+
+std::string normalize_language_code(const std::string& raw) {
+    std::string v = to_lower(trim(raw));
+    for (char& c : v) {
+        if (c == '_') c = '-';
+    }
+    if (v == "eng" || v == "english" || v == "0") return "en";
+    if (v == "deu" || v == "ger" || v == "german" || v == "deutsch" || v == "1") return "de";
+    if (!is_valid_language_code(v)) {
+        return {};
+    }
+    return v;
+}
+
+std::wstring language_code_display_label(const std::string& code) {
+    const std::string norm = normalize_language_code(code);
+    if (norm == "de") return L"Deutsch (de)";
+    if (norm == "en" || norm.empty()) return L"English (en)";
+    std::wstring out;
+    out.reserve(norm.size());
+    for (char c : norm) {
+        out.push_back(static_cast<wchar_t>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
 const char* witch_school_override_name(WitchSchoolOverride s) noexcept {
     switch (s) {
         case WitchSchoolOverride::Power: return "Power";
@@ -368,6 +409,11 @@ SpouseJobsConfig clamp_config(SpouseJobsConfig cfg) noexcept {
     if (cfg.mind_expression_intensity_percent > 150u) {
         cfg.mind_expression_intensity_percent = 150u;
     }
+    const std::string norm_lang = normalize_language_code(cfg.language_code);
+    cfg.language_code = norm_lang.empty() ? "en" : norm_lang;
+    if (cfg.ui_scale_percent != 0u) {
+        cfg.ui_scale_percent = std::clamp(cfg.ui_scale_percent, 75u, 200u);
+    }
     if (cfg.witch_jealousy_radius_m < 2u) {
         cfg.witch_jealousy_radius_m = 2u;
     } else if (cfg.witch_jealousy_radius_m > 10u) {
@@ -525,6 +571,28 @@ bool apply_hub_step_field(SpouseJobsConfig& cfg, int stepper_id, int delta) noex
         case 13:
             cfg.aura_hand_pulse_ms = adjust_u32(cfg.aura_hand_pulse_ms, sign * 100, 350u, 3000u);
             break;
+        case 14: {
+            static constexpr uint32_t kScaleStops[] = {0u, 75u, 85u, 100u, 115u, 125u, 140u, 150u, 165u, 175u, 200u};
+            constexpr int kStopCount = static_cast<int>(std::size(kScaleStops));
+            int best_idx = 0;
+            const std::string norm_lang = normalize_language_code(cfg.language_code);
+    cfg.language_code = norm_lang.empty() ? "en" : norm_lang;
+    if (cfg.ui_scale_percent != 0u) {
+                uint32_t best_diff = 0xFFFFFFFFu;
+                for (int i = 1; i < kStopCount; ++i) {
+                    const uint32_t d = (cfg.ui_scale_percent >= kScaleStops[i])
+                        ? (cfg.ui_scale_percent - kScaleStops[i])
+                        : (kScaleStops[i] - cfg.ui_scale_percent);
+                    if (d < best_diff) {
+                        best_diff = d;
+                        best_idx = i;
+                    }
+                }
+            }
+            const int next_idx = (best_idx + sign + kStopCount) % kStopCount;
+            cfg.ui_scale_percent = kScaleStops[next_idx];
+            break;
+        }
         default:
             return false;
     }
@@ -606,6 +674,20 @@ SpouseJobsConfig parse_config_text(const std::string& text) {
             else if (key == "preservealljobnpcs") cfg.preserve_all_job_npcs = parse_bool(val, cfg.preserve_all_job_npcs);
             else if (key == "livedynamicguard") cfg.live_dynamic_guard = parse_bool(val, cfg.live_dynamic_guard);
             else if (key == "audiofeedback") cfg.audio_feedback = parse_bool(val, cfg.audio_feedback);
+            else if (key == "language" || key == "uilanguage" || key == "lang") {
+                const std::string norm = normalize_language_code(val);
+                if (!norm.empty()) {
+                    cfg.language_code = norm;
+                }
+            }
+            else if (key == "uiscalepercent" || key == "uiscale") {
+                const std::string v = to_lower(trim(val));
+                if (v == "auto" || v == "0") {
+                    cfg.ui_scale_percent = 0u;
+                } else {
+                    cfg.ui_scale_percent = parse_u32(val, cfg.ui_scale_percent);
+                }
+            }
             else if (key == "enableromanceinteractions") cfg.enable_romance_interactions = parse_bool(val, cfg.enable_romance_interactions);
             else if (key == "enablecompanionorders") cfg.enable_companion_orders = parse_bool(val, cfg.enable_companion_orders);
             else if (key == "fixnpcpronouns") cfg.fix_npc_pronouns = parse_bool(val, cfg.fix_npc_pronouns);
@@ -768,7 +850,11 @@ std::string serialize_config(const SpouseJobsConfig& raw_cfg) {
     out << "PreserveWitches=" << (cfg.preserve_witches ? 1 : 0) << "\n";
     out << "PreserveAllJobNpcs=" << (cfg.preserve_all_job_npcs ? 1 : 0) << "\n";
     out << "LiveDynamicGuard=" << (cfg.live_dynamic_guard ? 1 : 0) << "\n";
-    out << "AudioFeedback=" << (cfg.audio_feedback ? 1 : 0) << "\n\n";
+    out << "AudioFeedback=" << (cfg.audio_feedback ? 1 : 0) << "\n";
+    out << "; Hub UI language (en = English, de = Deutsch, or any NaxSpouseJobs_lang\\<code>.ini file such as zh-cn or pt-br).\n";
+    out << "Language=" << cfg.language_code << "\n";
+    out << "; Hub and subtitle UI scale percentage (0 = Auto for 1440p/4K/DLDSR, or 75-200 manual).\n";
+    out << "UiScalePercent=" << cfg.ui_scale_percent << "\n\n";
     out << "[Romance]\n";
     out << "; Expose vanilla spouse affection interactions (hug, kiss if present, pet, lift, scenery, sit together) on married spouses.\n";
     out << "EnableRomanceInteractions=" << (cfg.enable_romance_interactions ? 1 : 0) << "\n";

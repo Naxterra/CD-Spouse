@@ -28,7 +28,7 @@ constexpr int kGridCols = 4;
 constexpr int kGridRows = 4;
 constexpr int kGridVisibleItems = kGridCols * kGridRows;
 constexpr int kSettingsVisibleRows = 12;
-constexpr int kSettingsItemCount = 45;
+constexpr int kSettingsItemCount = 47;
 
 constexpr UINT kMsgSetVisible = WM_APP + 0x51;
 constexpr UINT kMsgRepaint = WM_APP + 0x52;
@@ -211,27 +211,6 @@ LRESULT CALLBACK hub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-const wchar_t* short_slot_label(WardrobeSlot s) noexcept {
-    switch (s) {
-        case WardrobeSlot::UpperBody: return L"Top";
-        case WardrobeSlot::LowerBody: return L"Legs";
-        case WardrobeSlot::Gloves: return L"Gloves";
-        case WardrobeSlot::Boots: return L"Boots";
-        case WardrobeSlot::Helm: return L"Head";
-        case WardrobeSlot::Cloak: return L"Cloak";
-        case WardrobeSlot::Jacket: return L"Jacket";
-        case WardrobeSlot::Vest: return L"Vest";
-        case WardrobeSlot::Shoulder: return L"Shldr";
-        case WardrobeSlot::Belt: return L"Belt";
-        case WardrobeSlot::Mask: return L"Mask";
-        case WardrobeSlot::Accessory: return L"Acc";
-        case WardrobeSlot::Earring: return L"Ear";
-        case WardrobeSlot::Underwear: return L"Under";
-        case WardrobeSlot::Hair: return L"Hair";
-        default: return L"Part";
-    }
-}
-
 // Trims the redundant slot noun ("Headwear", "Gloves", etc.) from a tile caption so the unique style + ID
 // ("Heroine #29", "Demeniss #4") fits cleanly inside a 100px wardrobe tile without clipping off the number.
 std::string compact_tile_label(const std::string& full_label, WardrobeSlot slot) {
@@ -378,6 +357,215 @@ unsigned long __stdcall SpouseWardrobeOverlay::thread_entry(void* param) {
     return 0;
 }
 
+void SpouseWardrobeOverlay::set_lang_dir(const std::wstring& lang_dir) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lang_dir_ = lang_dir;
+    lang_choices_ = scan_hub_languages(lang_dir_, true);
+}
+
+void SpouseWardrobeOverlay::recreate_text_formats(const std::string& lang_code) noexcept {
+    auto* dw = reinterpret_cast<IDWriteFactory*>(dwrite_factory_);
+    if (!dw) {
+        return;
+    }
+    auto rel = [](void*& p) {
+        if (p) {
+            reinterpret_cast<IUnknown*>(p)->Release();
+            p = nullptr;
+        }
+    };
+    rel(tf_serif_title_);
+    rel(tf_serif_sub_);
+    rel(tf_bold_);
+    rel(tf_norm_);
+    rel(tf_small_);
+    rel(tf_tiny_);
+
+    const std::string norm = normalize_language_code(lang_code);
+    const bool is_zh = (norm == "zh" || norm.rfind("zh-", 0) == 0);
+    const bool is_ja = (norm == "ja" || norm.rfind("ja-", 0) == 0);
+    const bool is_ko = (norm == "ko" || norm.rfind("ko-", 0) == 0);
+    const bool is_cjk = (is_zh || is_ja || is_ko);
+    const wchar_t* title_face = is_zh ? L"Microsoft YaHei UI"
+        : (is_ja ? L"Yu Gothic UI" : (is_ko ? L"Malgun Gothic" : L"Georgia"));
+    const wchar_t* body_face = is_zh ? L"Microsoft YaHei UI"
+        : (is_ja ? L"Yu Gothic UI" : (is_ko ? L"Malgun Gothic" : L"Segoe UI"));
+    const wchar_t* locale = is_zh ? L"zh-cn" : (is_ja ? L"ja-jp" : (is_ko ? L"ko-kr" : L"en-us"));
+
+    auto make_fmt = [&](const wchar_t* family, DWRITE_FONT_WEIGHT weight, float sz) -> IDWriteTextFormat* {
+        IDWriteTextFormat* tf = nullptr;
+        if (SUCCEEDED(dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, sz, locale, &tf)) && tf) {
+            tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            DWRITE_TRIMMING trim{};
+            trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+            IDWriteInlineObject* ellip = nullptr;
+            if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(tf, &ellip)) && ellip) {
+                tf->SetTrimming(&trim, ellip);
+                ellip->Release();
+            }
+        }
+        return tf;
+    };
+    tf_serif_title_ = make_fmt(title_face, is_cjk ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, is_cjk ? 16.5f : 18.0f);
+    tf_serif_sub_   = make_fmt(title_face, is_cjk ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, is_cjk ? 14.0f : 14.5f);
+    tf_bold_        = make_fmt(body_face,  DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f);
+    tf_norm_        = make_fmt(body_face,  DWRITE_FONT_WEIGHT_NORMAL, 12.5f);
+    tf_small_       = make_fmt(body_face,  DWRITE_FONT_WEIGHT_NORMAL, 11.0f);
+    tf_tiny_        = make_fmt(body_face,  DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.0f);
+}
+
+std::wstring SpouseWardrobeOverlay::current_language_display_label(const std::string& lang_code) const {
+    const std::string norm = normalize_language_code(lang_code);
+    for (const auto& ch : lang_choices_) {
+        if (ch.code == norm) {
+            return ch.display_name;
+        }
+    }
+    return language_code_display_label(norm.empty() ? "en" : norm);
+}
+
+void SpouseWardrobeOverlay::sync_language_and_fonts(const std::string& lang_code) {
+    std::string norm = normalize_language_code(lang_code);
+    if (norm.empty()) {
+        norm = "en";
+    }
+    if (lang_initialized_ && norm == applied_lang_code_) {
+        return;
+    }
+    applied_lang_code_ = norm;
+    lang_initialized_ = true;
+    active_lang_file_path_.clear();
+    lang_mtime_raw_ = 0u;
+
+    if (norm == "en" || norm == "de") {
+        lang_.load_builtin(norm);
+    } else {
+        std::wstring file_path;
+        for (const auto& ch : lang_choices_) {
+            if (ch.code == norm && !ch.file_path.empty()) {
+                file_path = ch.file_path;
+                break;
+            }
+        }
+        if (file_path.empty() && !lang_dir_.empty()) {
+            file_path = lang_dir_ + L"\\" + utf8_to_wide(norm) + L".ini";
+        }
+        if (!file_path.empty() && load_hub_lang_file(file_path, lang_)) {
+            active_lang_file_path_ = file_path;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(file_path.c_str(), GetFileExInfoStandard, &fad)) {
+                lang_mtime_raw_ = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                  static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+            }
+        } else {
+            lang_.load_builtin("en");
+        }
+    }
+    recreate_text_formats(norm);
+}
+
+void SpouseWardrobeOverlay::reload_lang_if_changed(uint64_t now_ms, bool force) {
+    if (!lang_initialized_ || active_lang_file_path_.empty()) {
+        return;
+    }
+    if (!force && last_lang_check_ms_ != 0u && now_ms >= last_lang_check_ms_ && (now_ms - last_lang_check_ms_) < 2000u) {
+        return;
+    }
+    last_lang_check_ms_ = now_ms;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(active_lang_file_path_.c_str(), GetFileExInfoStandard, &fad)) {
+        return;
+    }
+    const uint64_t cur_mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                               static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    if (!force && cur_mtime == lang_mtime_raw_) {
+        return;
+    }
+    HubLangTable fresh{};
+    if (load_hub_lang_file(active_lang_file_path_, fresh)) {
+        lang_ = std::move(fresh);
+        lang_mtime_raw_ = cur_mtime;
+        if (visible_.load(std::memory_order_acquire)) {
+            handle_paint();
+        }
+    }
+}
+
+const wchar_t* SpouseWardrobeOverlay::tr(const char* key, const wchar_t* fallback) const noexcept {
+    return lang_.tr(key, fallback);
+}
+
+const wchar_t* SpouseWardrobeOverlay::translated_slot_label(WardrobeSlot s) const noexcept {
+    switch (s) {
+        case WardrobeSlot::UpperBody: return tr("slot_top", L"Top");
+        case WardrobeSlot::LowerBody: return tr("slot_legs", L"Legs");
+        case WardrobeSlot::Gloves: return tr("slot_gloves", L"Gloves");
+        case WardrobeSlot::Boots: return tr("slot_boots", L"Boots");
+        case WardrobeSlot::Helm: return tr("slot_head", L"Head");
+        case WardrobeSlot::Cloak: return tr("slot_cloak", L"Cloak");
+        case WardrobeSlot::Jacket: return tr("slot_jacket", L"Jacket");
+        case WardrobeSlot::Vest: return tr("slot_vest", L"Vest");
+        case WardrobeSlot::Shoulder: return tr("slot_shoulder", L"Shldr");
+        case WardrobeSlot::Belt: return tr("slot_belt", L"Belt");
+        case WardrobeSlot::Mask: return tr("slot_mask", L"Mask");
+        case WardrobeSlot::Accessory: return tr("slot_acc", L"Acc");
+        case WardrobeSlot::Earring: return tr("slot_ear", L"Ear");
+        case WardrobeSlot::Underwear: return tr("slot_under", L"Under");
+        case WardrobeSlot::Hair: return tr("slot_hair", L"Hair");
+        default: return tr("slot_part", L"Part");
+    }
+}
+
+float SpouseWardrobeOverlay::resolve_ui_scale(uint32_t ui_scale_percent) const noexcept {
+    int raw_dpi = 96;
+    int game_h = 1080;
+    HWND game = find_game_window();
+    if (game) {
+        using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+        static FnGetDpiForWindow fn_dpi = []() -> FnGetDpiForWindow {
+            HMODULE u32 = GetModuleHandleW(L"user32.dll");
+            return u32 ? reinterpret_cast<FnGetDpiForWindow>(GetProcAddress(u32, "GetDpiForWindow")) : nullptr;
+        }();
+        if (fn_dpi) {
+            const UINT d = fn_dpi(game);
+            if (d >= 72u && d <= 480u) {
+                raw_dpi = static_cast<int>(d);
+            }
+        }
+        RECT rc{};
+        if (GetWindowRect(game, &rc)) {
+            const int gh = rc.bottom - rc.top;
+            if (gh >= 480) {
+                game_h = gh;
+            }
+        }
+    }
+    return compute_effective_ui_scale(ui_scale_percent, raw_dpi, game_h);
+}
+
+void SpouseWardrobeOverlay::sync_window_scale(uint32_t ui_scale_percent) {
+    const float next_scale = resolve_ui_scale(ui_scale_percent);
+    const int next_w = std::max(320, static_cast<int>(std::lround(static_cast<float>(kWinW) * next_scale)));
+    const int next_h = std::max(380, static_cast<int>(std::lround(static_cast<float>(kWinH) * next_scale)));
+    if (next_w == phys_win_w_ && next_h == phys_win_h_ && std::fabs(next_scale - ui_scale_) < 0.001f) {
+        return;
+    }
+    ui_scale_ = next_scale;
+    phys_win_w_ = next_w;
+    phys_win_h_ = next_h;
+    HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
+    if (!h || !IsWindow(h)) {
+        return;
+    }
+    if (user_positioned_) {
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, phys_win_w_, phys_win_h_, SWP_NOMOVE | SWP_NOACTIVATE);
+    } else {
+        position_window();
+    }
+}
+
 void SpouseWardrobeOverlay::position_window() {
     HWND h = reinterpret_cast<HWND>(hwnd_.load(std::memory_order_acquire));
     if (!h) return;
@@ -389,10 +577,10 @@ void SpouseWardrobeOverlay::position_window() {
         if (GetWindowRect(game, &rc)) {
             const int gh = rc.bottom - rc.top;
             x = rc.left + 32;
-            y = rc.top + std::max(32, (gh - kWinH) / 2);
+            y = rc.top + std::max(32, (gh - phys_win_h_) / 2);
         }
     }
-    SetWindowPos(h, HWND_TOPMOST, x, y, kWinW, kWinH, SWP_NOACTIVATE);
+    SetWindowPos(h, HWND_TOPMOST, x, y, phys_win_w_, phys_win_h_, SWP_NOACTIVATE);
 }
 
 void SpouseWardrobeOverlay::clear_icon_cache() noexcept {
@@ -456,29 +644,7 @@ bool SpouseWardrobeOverlay::ensure_d2d_resources(void* hwnd_ptr) {
             return false;
         }
         dwrite_factory_ = dw;
-
-        auto make_fmt = [&](const wchar_t* family, DWRITE_FONT_WEIGHT weight, float sz) -> IDWriteTextFormat* {
-            IDWriteTextFormat* tf = nullptr;
-            if (SUCCEEDED(dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &tf)) && tf) {
-                tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                DWRITE_TRIMMING trim{};
-                trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
-                IDWriteInlineObject* ellip = nullptr;
-                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(tf, &ellip)) && ellip) {
-                    tf->SetTrimming(&trim, ellip);
-                    ellip->Release();
-                }
-            }
-            return tf;
-        };
-        tf_serif_title_ = make_fmt(L"Georgia", DWRITE_FONT_WEIGHT_NORMAL, 18.0f);
-        tf_serif_sub_   = make_fmt(L"Georgia", DWRITE_FONT_WEIGHT_NORMAL, 14.5f);
-        tf_bold_        = make_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f);
-        tf_norm_        = make_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 12.5f);
-        tf_small_       = make_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 11.0f);
-        tf_tiny_        = make_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.0f);
+        recreate_text_formats(applied_lang_code_);
     }
     if (!d2d_rt_) {
         auto* fac = reinterpret_cast<ID2D1Factory*>(d2d_factory_);
@@ -574,6 +740,17 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                     if (fg && fg != h) {
                         return_hwnd_ = fg;
                     }
+                    uint32_t cur_scale_pct = 0u;
+                    std::wstring dir_copy;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        cur_scale_pct = snap_.config.ui_scale_percent;
+                        dir_copy = lang_dir_;
+                    }
+                    if (!dir_copy.empty()) {
+                        lang_choices_ = scan_hub_languages(dir_copy, true);
+                    }
+                    sync_window_scale(cur_scale_pct);
                     if (!user_positioned_) {
                         position_window();
                     }
@@ -614,11 +791,17 @@ void SpouseWardrobeOverlay::run_ui_loop() {
                 continue;
             }
             if (msg.message == WM_LBUTTONDOWN) {
-                handle_lbutton_down(static_cast<short>(LOWORD(msg.lParam)), static_cast<short>(HIWORD(msg.lParam)));
+                const float inv = (ui_scale_ > 0.1f) ? (1.0f / ui_scale_) : 1.0f;
+                const int lx = static_cast<int>(std::lround(static_cast<float>(static_cast<short>(LOWORD(msg.lParam))) * inv));
+                const int ly = static_cast<int>(std::lround(static_cast<float>(static_cast<short>(HIWORD(msg.lParam))) * inv));
+                handle_lbutton_down(lx, ly);
                 continue;
             }
             if (msg.message == WM_MOUSEMOVE) {
-                handle_mouse_move(static_cast<short>(LOWORD(msg.lParam)), static_cast<short>(HIWORD(msg.lParam)));
+                const float inv = (ui_scale_ > 0.1f) ? (1.0f / ui_scale_) : 1.0f;
+                const int lx = static_cast<int>(std::lround(static_cast<float>(static_cast<short>(LOWORD(msg.lParam))) * inv));
+                const int ly = static_cast<int>(std::lround(static_cast<float>(static_cast<short>(HIWORD(msg.lParam))) * inv));
+                handle_mouse_move(lx, ly);
                 continue;
             }
             if (msg.message == WM_MOUSELEAVE) {
@@ -655,6 +838,7 @@ void SpouseWardrobeOverlay::run_ui_loop() {
             if (msg.message == WM_TIMER && msg.wParam == kTimerGuardId) {
                 const uint64_t now_t_ms = GetTickCount64();
                 flush_aura_debounce_if_due(now_t_ms, false);
+                reload_lang_if_changed(now_t_ms, false);
                 if (visible_.load(std::memory_order_acquire)) {
                     if (!is_process_foreground()) {
                         const bool was_dragging_aura = (dragging_aura_slider_ >= 0);
@@ -813,6 +997,36 @@ void SpouseWardrobeOverlay::apply_toggle_chip(int toggle_id) {
 
 void SpouseWardrobeOverlay::apply_stepper(int stepper_id, int delta) {
     bool audio = true;
+    if (stepper_id == 15) {
+        if (lang_choices_.empty()) {
+            lang_choices_ = scan_hub_languages(lang_dir_, true);
+        }
+        const int count = static_cast<int>(lang_choices_.size());
+        if (count <= 0) return;
+        const int sign = (delta >= 0) ? 1 : -1;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const std::string cur = normalize_language_code(snap_.config.language_code);
+            int cur_idx = 0;
+            for (int i = 0; i < count; ++i) {
+                if (lang_choices_[static_cast<size_t>(i)].code == cur) {
+                    cur_idx = i;
+                    break;
+                }
+            }
+            const int next_idx = (cur_idx + sign + count) % count;
+            const std::string next_code = lang_choices_[static_cast<size_t>(next_idx)].code;
+            snap_.config.language_code = next_code;
+            audio = snap_.config.audio_feedback;
+            WardrobeUiCommand cmd{};
+            cmd.kind = WardrobeUiCommand::Kind::SetLanguageCode;
+            cmd.part_name = next_code;
+            if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
+        }
+        if (audio) nax::play_ui_sound_async(nax::UiSoundKind::ActionSweep);
+        handle_paint();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!apply_hub_step_field(snap_.config, stepper_id, delta)) return;
@@ -1579,57 +1793,57 @@ void SpouseWardrobeOverlay::handle_lbutton_down(int x, int y) {
                         if (pending_cmds_.size() < 64u) pending_cmds_.push_back(std::move(cmd));
                     }
                     if (!cur_cfg.enabled && act != HubActionId::DumpStatus) {
-                        show_toast(L"Mod is paused - turn on Mod Enabled in Settings", true);
+                        show_toast(tr("toast_mod_paused", L"Mod is paused - turn on Mod Enabled in Settings"), true);
                     } else {
                         switch (act) {
-                            case HubActionId::SummonSpouse: show_toast(L"Summoning your spouse to your location...", false); break;
+                            case HubActionId::SummonSpouse: show_toast(tr("toast_summoning", L"Summoning your spouse to your location..."), false); break;
                             case HubActionId::OpenSpouseShop:
-                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!has_shop) show_toast(L"Current spouse has no shop inventory", true);
-                                else show_toast(L"Opening spouse shop (Buy)...", false);
+                                if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else if (!has_shop) show_toast(tr("toast_no_shop", L"Current spouse has no shop inventory"), true);
+                                else show_toast(tr("toast_open_buy", L"Opening spouse shop (Buy)..."), false);
                                 break;
                             case HubActionId::OpenSpouseSellShop:
-                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!has_shop) show_toast(L"Current spouse has no shop inventory", true);
-                                else show_toast(L"Opening spouse shop (Sell)...", false);
+                                if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else if (!has_shop) show_toast(tr("toast_no_shop", L"Current spouse has no shop inventory"), true);
+                                else show_toast(tr("toast_open_sell", L"Opening spouse shop (Sell)..."), false);
                                 break;
                             case HubActionId::OpenWitchSocketAdd:
-                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
-                                else show_toast(L"Opening Witch Workshop (Create Socket)...", false);
+                                if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else if (!is_witch) show_toast(tr("toast_witch_only", L"Only Witch spouses offer the Abyss Gear Workshop"), true);
+                                else show_toast(tr("toast_open_socket", L"Opening Witch Workshop (Create Socket)..."), false);
                                 break;
                             case HubActionId::OpenWitchSocketEquip:
-                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
-                                else show_toast(L"Opening Witch Workshop (Embed Abyss Gear)...", false);
+                                if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else if (!is_witch) show_toast(tr("toast_witch_only", L"Only Witch spouses offer the Abyss Gear Workshop"), true);
+                                else show_toast(tr("toast_open_embed", L"Opening Witch Workshop (Embed Abyss Gear)..."), false);
                                 break;
                             case HubActionId::OpenWitchSocketUnequip:
-                                if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else if (!is_witch) show_toast(L"Only Witch spouses offer the Abyss Gear Workshop", true);
-                                else show_toast(L"Opening Witch Workshop (Extract Abyss Gear)...", false);
+                                if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else if (!is_witch) show_toast(tr("toast_witch_only", L"Only Witch spouses offer the Abyss Gear Workshop"), true);
+                                else show_toast(tr("toast_open_extract", L"Opening Witch Workshop (Extract Abyss Gear)..."), false);
                                 break;
-                            case HubActionId::ToggleFollow: show_toast(L"Updated spouse follow state", false); break;
+                            case HubActionId::ToggleFollow: show_toast(tr("toast_follow_updated", L"Updated spouse follow state"), false); break;
                             case HubActionId::ToggleCombatMode:
-                                if (!cur_cfg.enable_spouse_combat) show_toast(L"Enable Combat Stance Control in Settings first", true);
-                                else show_toast(L"Switched spouse combat stance", false);
+                                if (!cur_cfg.enable_spouse_combat) show_toast(tr("toast_enable_combat_first", L"Enable Combat Stance Control in Settings first"), true);
+                                else show_toast(tr("toast_combat_switched", L"Switched spouse combat stance"), false);
                                 break;
                             case HubActionId::ToggleRide:
-                                if (!cur_cfg.enable_ride_together) show_toast(L"Enable Ride Together in Settings first", true);
-                                else show_toast(L"Updated riding together state", false);
+                                if (!cur_cfg.enable_ride_together) show_toast(tr("toast_enable_ride_first", L"Enable Ride Together in Settings first"), true);
+                                else show_toast(tr("toast_ride_updated", L"Updated riding together state"), false);
                                 break;
                             case HubActionId::TriggerBanter:
-                                if (!cur_cfg.enable_banter) show_toast(L"Enable Spouse Banter in Settings first", true);
-                                else show_toast(L"Playing spouse banter", false);
+                                if (!cur_cfg.enable_banter) show_toast(tr("toast_enable_banter_first", L"Enable Spouse Banter in Settings first"), true);
+                                else show_toast(tr("toast_playing_banter", L"Playing spouse banter"), false);
                                 break;
                             case HubActionId::EquipWeapon:
-                                if (!cur_cfg.enable_spouse_combat) show_toast(L"Enable Combat Stance Control in Settings first", true);
-                                else show_toast(L"Equipping spouse weapon", false);
+                                if (!cur_cfg.enable_spouse_combat) show_toast(tr("toast_enable_combat_first", L"Enable Combat Stance Control in Settings first"), true);
+                                else show_toast(tr("toast_equipping_weapon", L"Equipping spouse weapon"), false);
                                 break;
-                            case HubActionId::DumpStatus: show_toast(L"Saved diagnostics to NaxSpouseJobs.log", false); break;
+                            case HubActionId::DumpStatus: show_toast(tr("toast_saved_diag", L"Saved diagnostics to NaxSpouseJobs.log"), false); break;
                             case HubActionId::KissSpouse:
-                                if (!cur_cfg.enable_real_lip_kiss) show_toast(L"Enable Real Lip-to-Lip Kiss in Settings first", true);
-                                else if (!has_spouse) show_toast(L"Stand near your spouse or click Summon to Me first", true);
-                                else show_toast(L"Kissing your spouse...", false);
+                                if (!cur_cfg.enable_real_lip_kiss) show_toast(tr("toast_enable_kiss_first", L"Enable Real Lip-to-Lip Kiss in Settings first"), true);
+                                else if (!has_spouse) show_toast(tr("toast_need_spouse", L"Stand near your spouse or click Summon to Me first"), true);
+                                else show_toast(tr("toast_kissing", L"Kissing your spouse..."), false);
                                 break;
                         }
                     }
@@ -2042,8 +2256,10 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             stats_buf, kColText);
 
         std::wstring sub_line = snap.mind_last_decision.empty()
-            ? (snap.config.enable_mind_autonomy ? L"Autonomous mind active" : L"Reactive mind active (autonomy paused)")
-            : (L"Last choice: " + utf8_to_wide(snap.mind_last_decision));
+            ? std::wstring(snap.config.enable_mind_autonomy
+                ? tr("mind_autonomy_on", L"Autonomous mind active")
+                : tr("mind_autonomy_off", L"Reactive mind active (autonomy paused)"))
+            : lang_.format1("mind_last_choice", L"Last choice: {0}", utf8_to_wide(snap.mind_last_decision));
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(pill.right + 10.0f, mrc.top + 23.0f, mrc.right - 12.0f, mrc.bottom - 4.0f),
             sub_line, kColMuted);
         y += mh + 6.0f;
@@ -2099,12 +2315,13 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
         draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 5.0f, rc_sum.right - 104.0f, rc_sum.top + 26.0f),
-            L"Summon to Me", kColText);
+            tr("act_summon_title", L"Summon to Me"), kColText);
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rc_sum.left + 16.0f, rc_sum.top + 26.0f, rc_sum.right - 104.0f, rc_sum.bottom - 5.0f),
-            L"Warp your married spouse beside you anywhere", kColMuted);
+            tr("act_summon_sub", L"Warp your married spouse beside you anywhere"), kColMuted);
         const D2D1_RECT_F sum_badge = D2D1::RectF(rc_sum.right - 96.0f, rc_sum.top + 11.0f, rc_sum.right - 12.0f, rc_sum.bottom - 11.0f);
         draw_rrect(rt, br, sum_badge, 12.0f, kColPanel, hov_sum ? kColGold : kColBorderDim, 1.0f);
-        draw_text_d2d(rt, br, f_tiny, sum_badge, snap.has_live_spouse ? L"Nearby" : L"Summon",
+        draw_text_d2d(rt, br, f_tiny, sum_badge,
+            snap.has_live_spouse ? tr("act_summon_badge_near", L"Nearby") : tr("act_summon_badge_away", L"Summon"),
             snap.has_live_spouse ? kColGreen : kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(rc_sum, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse));
         y += h + 6.0f;
@@ -2122,26 +2339,26 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
             rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 1.5f, 1.5f), br);
         }
         draw_text_d2d(rt, br, f_serif, D2D1::RectF(rc.left + 18.0f, rc.top + 6.0f, rc.right - 18.0f, rc.top + 27.0f),
-            snap.spouse_is_witch ? L"Witch Shop & Workshop" : L"Spouse Merchant Shop", kColText);
+            snap.spouse_is_witch ? tr("act_witch_shop_title", L"Witch Shop & Workshop") : tr("act_merchant_shop_title", L"Spouse Merchant Shop"), kColText);
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rc.left + 18.0f, rc.top + 26.0f, rc.right - 18.0f, rc.top + 44.0f),
             snap.spouse_is_witch
-                ? L"Buy / Sell goods, embed & extract Abyss Gears"
-                : L"Buy or sell items directly with your married merchant spouse",
+                ? tr("act_witch_shop_sub", L"Buy / Sell goods, embed & extract Abyss Gears")
+                : tr("act_merchant_shop_sub", L"Buy or sell items directly with your married merchant spouse"),
             kColMuted);
 
         struct SvcPill { const wchar_t* label; HubActionId act; };
         std::vector<SvcPill> pills;
         if (snap.spouse_is_witch) {
             pills = {
-                {L"Buy Shop",   HubActionId::OpenSpouseShop},
-                {L"Sell",       HubActionId::OpenSpouseSellShop},
-                {L"Embed",      HubActionId::OpenWitchSocketEquip},
-                {L"Extract",    HubActionId::OpenWitchSocketUnequip},
+                {tr("btn_buy_shop", L"Buy Shop"), HubActionId::OpenSpouseShop},
+                {tr("btn_sell", L"Sell"),         HubActionId::OpenSpouseSellShop},
+                {tr("btn_embed", L"Embed"),       HubActionId::OpenWitchSocketEquip},
+                {tr("btn_extract", L"Extract"),   HubActionId::OpenWitchSocketUnequip},
             };
         } else {
             pills = {
-                {L"Buy Shop",   HubActionId::OpenSpouseShop},
-                {L"Sell Items", HubActionId::OpenSpouseSellShop},
+                {tr("btn_buy_shop", L"Buy Shop"),     HubActionId::OpenSpouseShop},
+                {tr("btn_sell_items", L"Sell Items"), HubActionId::OpenSpouseSellShop},
             };
         }
         const float px0 = rc.left + 16.0f;
@@ -2162,35 +2379,38 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
         }
         y += card_h + 6.0f;
     } else {
-        draw_standard_row({L"Spouse Shop", L"Current spouse has no shop or workshop inventory",
-            snap.has_live_spouse ? L"No Shop" : L"Away", kColDimText,
+        draw_standard_row({tr("act_no_shop_title", L"Spouse Shop"),
+            tr("act_no_shop_sub", L"Current spouse has no shop or workshop inventory"),
+            snap.has_live_spouse ? tr("badge_no_shop", L"No Shop") : tr("badge_away", L"Away"), kColDimText,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::OpenSpouseShop), false}, 50.0f);
     }
 
     // Rows 3..7
     const CompanionActionRow tail_rows[5] = {
-        {snap.spouse_following ? L"Stop Following" : L"Follow Me",
-            L"Travel and fight together in your party",
-            snap.spouse_following ? L"Following" : L"Idle",
+        {snap.spouse_following ? tr("act_follow_stop", L"Stop Following") : tr("act_follow_start", L"Follow Me"),
+            tr("act_follow_sub", L"Travel and fight together in your party"),
+            snap.spouse_following ? tr("badge_following", L"Following") : tr("badge_idle", L"Idle"),
             snap.spouse_following ? kColGreen : kColMuted,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::ToggleFollow), false},
-        {L"Combat Stance",
-            is_passive ? L"Stays safely out of fights" : L"Fights beside you (Witches cast elemental magic)",
-            is_passive ? L"Passive" : L"Fight",
+        {tr("act_combat_title", L"Combat Stance"),
+            is_passive
+                ? tr("act_combat_sub_passive", L"Stays safely out of fights")
+                : tr("act_combat_sub_fight", L"Fights beside you (Witches cast elemental magic)"),
+            is_passive ? tr("badge_passive", L"Passive") : tr("badge_fight", L"Fight"),
             is_passive ? kColGold : kColGreen,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::ToggleCombatMode), false},
-        {L"Ride Together",
-            L"Mount or dismount your Horse or Wyvern together",
-            snap.config.auto_ride_with_player ? L"Auto" : L"Manual",
+        {tr("act_ride_title", L"Ride Together"),
+            tr("act_ride_sub", L"Mount or dismount your Horse or Wyvern together"),
+            snap.config.auto_ride_with_player ? tr("badge_auto", L"Auto") : tr("badge_manual", L"Manual"),
             snap.config.enable_ride_together ? kColGold : kColDimText,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::ToggleRide), false},
-        {L"Speak Banter",
-            L"Play a voiced spouse bark or custom subtitle line",
-            L"Play", kColMuted,
+        {tr("act_banter_title", L"Speak Banter"),
+            tr("act_banter_sub", L"Play a voiced spouse bark or custom subtitle line"),
+            tr("badge_play", L"Play"), kColMuted,
             HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::TriggerBanter), false},
-        {L"Customize Outfit",
-            L"Browse visual outfit thumbnails and hairstyles live",
-            L"Wardrobe  >", kColGoldBright,
+        {tr("act_wardrobe_title", L"Customize Outfit"),
+            tr("act_wardrobe_sub", L"Browse visual outfit thumbnails and hairstyles live"),
+            tr("badge_wardrobe", L"Wardrobe  >"), kColGoldBright,
             HitRect::Kind::NavTab, static_cast<int>(HubTab::Wardrobe), false},
     };
     const float tail_row_h = (snap.has_live_spouse && snap.config.enable_companion_mind && snap.mind_valid) ? 45.0f : 48.0f;
@@ -2205,14 +2425,14 @@ void SpouseWardrobeOverlay::paint_companion_tab(void* rt_ptr, const WardrobeUiSn
         const D2D1_RECT_F b1 = D2D1::RectF(x0, util_y, x0 + half_w, util_y + 32.0f);
         const bool hov = is_hov();
         draw_rrect(rt, br, b1, 6.0f, hov ? kColCardHover : kColPanel, hov ? kColGold : kColBorder, 1.0f);
-        draw_text_d2d(rt, br, f_small, b1, L"Equip Saved Weapon", hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_d2d(rt, br, f_small, b1, tr("btn_equip_weapon", L"Equip Saved Weapon"), hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(b1, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::EquipWeapon));
     }
     {
         const D2D1_RECT_F b2 = D2D1::RectF(x0 + half_w + 10.0f, util_y, x1, util_y + 32.0f);
         const bool hov = is_hov();
         draw_rrect(rt, br, b2, 6.0f, hov ? kColCardHover : kColPanel, hov ? kColGold : kColBorder, 1.0f);
-        draw_text_d2d(rt, br, f_small, b2, L"Save Diagnostic Log", hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_d2d(rt, br, f_small, b2, tr("btn_save_diag", L"Save Diagnostic Log"), hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(b2, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::DumpStatus));
     }
 
@@ -2276,7 +2496,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
             }
         }
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(tr.left + 2.0f, tr.bottom - 16.0f, tr.right - 2.0f, tr.bottom - 2.0f),
-            short_slot_label(s), sel ? kColGoldBright : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            translated_slot_label(s), sel ? kColGoldBright : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         if (mode != WardrobeSlotMode::Vanilla) {
             br->SetColor(mode == WardrobeSlotMode::Custom ? kColGreen : kColGold);
@@ -2302,7 +2522,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
         const D2D1_RECT_F sum_rc = D2D1::RectF(rx1 - 116.0f, y, rx1, y + 24.0f);
         const bool hov = is_hov();
         draw_rrect(rt, br, sum_rc, 5.0f, hov ? kColCardHover : kColCardActive, hov ? kColGoldBright : kColGold, 1.0f);
-        draw_text_d2d(rt, br, f_tiny, sum_rc, L"Summon Spouse", kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_d2d(rt, br, f_tiny, sum_rc, tr("wardrobe_summon_btn", L"Summon Spouse"), kColGoldBright, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(sum_rc, HitRect::Kind::ActionBtn, static_cast<int>(HubActionId::SummonSpouse));
     } else {
         wchar_t cnt_buf[32]{};
@@ -2320,7 +2540,7 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     const float clr_w = search_query_.empty() ? 0.0f : 24.0f;
     if (search_query_.empty() && !search_focused_) {
         draw_text_d2d(rt, br, f_small, D2D1::RectF(search_rc.left + 10.0f, search_rc.top, search_rc.right - 76.0f, search_rc.bottom),
-            L"Search by name or style (e.g. Black, Witch, Hood)...", kColDimText);
+            tr("wardrobe_search_hint", L"Search by name or style (e.g. Black, Witch, Hood)..."), kColDimText);
     } else {
         std::wstring q = utf8_to_wide(search_query_);
         if (search_focused_) q += L"|";
@@ -2343,11 +2563,11 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
     // 5 compact action pills: Previews | Random | Hide | Reset | Reset All.
     struct MiniBtn { const wchar_t* label; HitRect::Kind kind; bool warn; bool toggle_on; bool always_enabled; };
     const MiniBtn mbtns[5] = {
-        {previews_only_ ? L"Previews Only" : L"All (+NPC)", HitRect::Kind::BtnPreviewsOnly, false, previews_only_, true},
-        {L"Random", HitRect::Kind::BtnRandom, false, false, false},
-        {L"Hide Slot", HitRect::Kind::BtnHide, false, false, false},
-        {L"Reset Slot", HitRect::Kind::BtnResetSlot, false, false, false},
-        {L"Reset All", HitRect::Kind::BtnResetAll, true, false, false},
+        {previews_only_ ? tr("wardrobe_previews_only", L"Previews Only") : tr("wardrobe_all_npc", L"All (+NPC)"), HitRect::Kind::BtnPreviewsOnly, false, previews_only_, true},
+        {tr("wardrobe_random", L"Random"), HitRect::Kind::BtnRandom, false, false, false},
+        {tr("wardrobe_hide_slot", L"Hide Slot"), HitRect::Kind::BtnHide, false, false, false},
+        {tr("wardrobe_reset_slot", L"Reset Slot"), HitRect::Kind::BtnResetSlot, false, false, false},
+        {tr("wardrobe_reset_all", L"Reset All"), HitRect::Kind::BtnResetAll, true, false, false},
     };
     const float mgap = 5.0f;
     const float mw = (rx1 - rx0 - 4.0f * mgap) / 5.0f;
@@ -2398,13 +2618,13 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
 
     std::wstring detail_label;
     if (filtered.empty()) {
-        const wchar_t* empty_msg = L"No outfits loaded for this slot.";
+        const wchar_t* empty_msg = tr("wardrobe_empty_slot", L"No outfits loaded for this slot.");
         if (!search_query_.empty()) {
             empty_msg = previews_only_
-                ? L"No preview outfits match - click 'Previews Only' to search NPC outfits too."
-                : L"No outfits match your search.";
+                ? tr("wardrobe_empty_preview_search", L"No preview outfits match - click 'Previews Only' to search NPC outfits too.")
+                : tr("wardrobe_empty_search", L"No outfits match your search.");
         } else if (previews_only_) {
-            empty_msg = L"No 2D preview icons match - click 'Previews Only' to include NPC-only outfits.";
+            empty_msg = tr("wardrobe_empty_preview", L"No 2D preview icons match - click 'Previews Only' to include NPC-only outfits.");
         }
         draw_text_d2d(rt, br, f_small, D2D1::RectF(rx0 + 10.0f, y + 20.0f, grid_x1, y + 54.0f), empty_msg, kColMuted);
     } else {
@@ -2469,13 +2689,15 @@ void SpouseWardrobeOverlay::paint_wardrobe_tab(void* rt_ptr, const WardrobeUiSna
             return format_part_prefab_label(part_nm, selected_slot_);
         };
         if (active_choice.mode == WardrobeSlotMode::Custom) {
-            detail_label = L"Wearing: " + utf8_to_wide(lookup_slot_label(active_choice.part_name));
+            detail_label = lang_.format1("wardrobe_wearing", L"Wearing: {0}", utf8_to_wide(lookup_slot_label(active_choice.part_name)));
         } else if (active_choice.mode == WardrobeSlotMode::Hidden) {
-            detail_label = L"Slot Hidden";
+            detail_label = tr("wardrobe_slot_hidden", L"Slot Hidden");
         } else if (!snap.live_attached_part[sidx].empty()) {
-            detail_label = L"Default: " + utf8_to_wide(lookup_slot_label(snap.live_attached_part[sidx]));
+            detail_label = lang_.format1("wardrobe_default", L"Default: {0}", utf8_to_wide(lookup_slot_label(snap.live_attached_part[sidx])));
         } else {
-            detail_label = can_edit ? L"Click any tile to equip live" : L"Approach or summon your spouse to customize";
+            detail_label = can_edit
+                ? tr("wardrobe_hint_live", L"Click any tile to equip live")
+                : tr("wardrobe_hint_away", L"Approach or summon your spouse to customize");
         }
     }
     draw_text_d2d(rt, br, f_small, D2D1::RectF(info_bar.left + 10.0f, info_bar.top, info_bar.right - 10.0f, info_bar.bottom),
@@ -2510,52 +2732,62 @@ void SpouseWardrobeOverlay::paint_settings_tab(void* rt_ptr, const WardrobeUiSna
         const wchar_t* unit;
         const wchar_t* value_text;
     };
+    std::wstring ui_scale_str;
+    if (c.ui_scale_percent == 0u) {
+        const int eff_pct = static_cast<int>(std::lround(ui_scale_ * 100.0f));
+        ui_scale_str = lang_.format1("set_auto_pct", L"Auto ({0}%)", std::to_wstring(eff_pct));
+    } else {
+        ui_scale_str = std::to_wstring(c.ui_scale_percent) + L"%";
+    }
+    const std::wstring lang_label_str = current_language_display_label(c.language_code);
     const SettingItem items[kSettingsItemCount] = {
-        {false, 0,  L"Mod Enabled (Master Switch)", c.enabled, 0, L"", nullptr},
-        {false, 1,  L"Keep Witch Shops After Marriage", c.preserve_witches, 0, L"", nullptr},
-        {false, 2,  L"Keep All Job NPC Services", c.preserve_all_job_npcs, 0, L"", nullptr},
-        {false, 3,  L"Live Married Interaction Guard", c.live_dynamic_guard, 0, L"", nullptr},
-        {false, 4,  L"Spouse Romance (Hug & Kiss)", c.enable_romance_interactions, 0, L"", nullptr},
-        {false, 22, L"Real Lip-to-Lip Kiss (Replaces Cheek Kiss)", c.enable_real_lip_kiss, 0, L"", nullptr},
-        {false, 23, L"Relabel 'Cheek Kiss' Prompt to 'Kiss'", c.relabel_cheek_kiss_prompt, 0, L"", nullptr},
-        {false, 5,  L"Companion Follow Radial Orders", c.enable_companion_orders, 0, L"", nullptr},
-        {false, 6,  L"Auto-Follow When Summoned", c.auto_follow_on_summon, 0, L"", nullptr},
-        {false, 7,  L"Affection Buff on Hug / Kiss", c.enable_affection_buff, 0, L"", nullptr},
-        {false, 8,  L"Fix NPC Chat Pronouns (he / she)", c.fix_npc_pronouns, 0, L"", nullptr},
-        {false, 9,  L"Spouse Banter & Greetings", c.enable_banter, 0, L"", nullptr},
-        {false, 10, L"Voiced Vanilla Spouse Barks", c.enable_native_voice_barks, 0, L"", nullptr},
-        {false, 11, L"Subtitle Banter Bar", c.enable_custom_banter, 0, L"", nullptr},
-        {false, 24, L"Custom Voiced Banter Packs (.wav)", c.enable_custom_voice_packs, 0, L"", nullptr},
-        {true,  10, L"Witch Banter & Voice Pack", false, 0, L"", witch_voice_profile_label(c.witch_voice_profile)},
-        {false, 12, L"Spouse Combat Stance Control", c.enable_spouse_combat, 0, L"", nullptr},
-        {false, 13, L"Assist Player Targets in Combat", c.sync_player_aggro_in_fight_mode, 0, L"", nullptr},
-        {false, 20, L"Witch Elemental Combat Magic", c.enable_witch_combat_magic, 0, L"", nullptr},
-        {true,  9,  L"Witch Elemental School (Non-Witch)", false, 0, L"", witch_school_override_label(c.witch_school_override)},
-        {false, 21, L"Witch Elemental Player Blessing", c.witch_magic_blessing_player, 0, L"", nullptr},
-        {true,  11, L"Witch Elemental Aura Mode", false, 0, L"", aura_mode_label(c.aura_mode)},
-        {true,  12, L"Witch Elemental Aura Scale", false, c.aura_scale_percent, L"%", nullptr},
-        {true,  13, L"Aura Hand Accent Pulse Interval", false, c.aura_hand_pulse_ms, L"ms", nullptr},
-        {false, 14, L"Auto-Equip Saved Spouse Weapon", c.auto_equip_weapon, 0, L"", nullptr},
-        {false, 15, L"Ride Together (Horse & Wyvern)", c.enable_ride_together, 0, L"", nullptr},
-        {false, 16, L"Auto-Mount With Player", c.auto_ride_with_player, 0, L"", nullptr},
-        {false, 17, L"Spouse Wardrobe Customization", c.enable_spouse_wardrobe, 0, L"", nullptr},
-        {false, 18, L"Remember Outfit Across Loads", c.auto_apply_saved_outfit, 0, L"", nullptr},
-        {false, 25, L"Companion Mind (Emotions & Memory)", c.enable_companion_mind, 0, L"", nullptr},
-        {false, 26, L"Continuous Procedural Facial Expressions", c.enable_mind_expressions, 0, L"", nullptr},
-        {false, 27, L"World, Combat, HP & Weather Reactions", c.enable_mind_reactions, 0, L"", nullptr},
-        {false, 28, L"Autonomous Utility AI Decisions", c.enable_mind_autonomy, 0, L"", nullptr},
-        {false, 29, L"Autonomous Combat & Blessing Choices", c.mind_allow_autonomous_combat, 0, L"", nullptr},
-        {false, 30, L"Autonomous Spontaneous Affection", c.mind_allow_autonomous_affection, 0, L"", nullptr},
-        {false, 19, L"Menu Click Sound Effects", c.audio_feedback, 0, L"", nullptr},
-        {true,  4,  L"Direct Kiss Duration", false, c.kiss_duration_seconds, L"s", nullptr},
-        {true,  5,  L"Kiss Head Tilt Angle", false, c.kiss_head_tilt_degrees, L"\x00B0", nullptr},
-        {true,  6,  L"Custom Voice Volume", false, c.custom_voice_volume_percent, L"%", nullptr},
-        {true,  7,  L"Autonomy Decision Cooldown", false, c.mind_autonomy_cooldown_seconds, L"s", nullptr},
-        {true,  8,  L"Facial Expression Strength", false, c.mind_expression_intensity_percent, L"%", nullptr},
-        {true,  0,  L"Banter Cooldown", false, c.banter_cooldown_seconds, L"s", nullptr},
-        {true,  1,  L"Idle Banter Interval", false, c.idle_banter_interval_seconds, L"s", nullptr},
-        {true,  2,  L"Affection Buff Cooldown", false, c.affection_buff_cooldown_seconds, L"s", nullptr},
-        {true,  3,  L"Witch Magic Cooldown", false, c.witch_magic_cooldown_seconds, L"s", nullptr},
+        {false, 0,  tr("set_enabled", L"Mod Enabled (Master Switch)"), c.enabled, 0, L"", nullptr},
+        {true,  15, tr("set_language", L"Hub Language"), false, 0, L"", lang_label_str.c_str()},
+        {true,  14, tr("set_ui_scale", L"UI & Subtitle Scale (DLDSR / 4K)"), false, 0, L"", ui_scale_str.c_str()},
+        {false, 1,  tr("set_preserve_witches", L"Keep Witch Shops After Marriage"), c.preserve_witches, 0, L"", nullptr},
+        {false, 2,  tr("set_preserve_all_jobs", L"Keep All Job NPC Services"), c.preserve_all_job_npcs, 0, L"", nullptr},
+        {false, 3,  tr("set_live_guard", L"Live Married Interaction Guard"), c.live_dynamic_guard, 0, L"", nullptr},
+        {false, 4,  tr("set_romance", L"Spouse Romance (Hug & Kiss)"), c.enable_romance_interactions, 0, L"", nullptr},
+        {false, 22, tr("set_real_lip_kiss", L"Real Lip-to-Lip Kiss (Replaces Cheek Kiss)"), c.enable_real_lip_kiss, 0, L"", nullptr},
+        {false, 23, tr("set_relabel_kiss", L"Relabel 'Cheek Kiss' Prompt to 'Kiss'"), c.relabel_cheek_kiss_prompt, 0, L"", nullptr},
+        {false, 5,  tr("set_companion_orders", L"Companion Follow Radial Orders"), c.enable_companion_orders, 0, L"", nullptr},
+        {false, 6,  tr("set_auto_follow", L"Auto-Follow When Summoned"), c.auto_follow_on_summon, 0, L"", nullptr},
+        {false, 7,  tr("set_affection_buff", L"Affection Buff on Hug / Kiss"), c.enable_affection_buff, 0, L"", nullptr},
+        {false, 8,  tr("set_fix_pronouns", L"Fix NPC Chat Pronouns (he / she)"), c.fix_npc_pronouns, 0, L"", nullptr},
+        {false, 9,  tr("set_banter", L"Spouse Banter & Greetings"), c.enable_banter, 0, L"", nullptr},
+        {false, 10, tr("set_native_barks", L"Voiced Vanilla Spouse Barks"), c.enable_native_voice_barks, 0, L"", nullptr},
+        {false, 11, tr("set_subtitle_bar", L"Subtitle Banter Bar"), c.enable_custom_banter, 0, L"", nullptr},
+        {false, 24, tr("set_custom_voices", L"Custom Voiced Banter Packs (.wav)"), c.enable_custom_voice_packs, 0, L"", nullptr},
+        {true,  10, tr("set_witch_voice_profile", L"Witch Banter & Voice Pack"), false, 0, L"", witch_voice_profile_label(c.witch_voice_profile)},
+        {false, 12, tr("set_spouse_combat", L"Spouse Combat Stance Control"), c.enable_spouse_combat, 0, L"", nullptr},
+        {false, 13, tr("set_sync_aggro", L"Assist Player Targets in Combat"), c.sync_player_aggro_in_fight_mode, 0, L"", nullptr},
+        {false, 20, tr("set_witch_magic", L"Witch Elemental Combat Magic"), c.enable_witch_combat_magic, 0, L"", nullptr},
+        {true,  9,  tr("set_witch_school_override", L"Witch Elemental School (Non-Witch)"), false, 0, L"", witch_school_override_label(c.witch_school_override)},
+        {false, 21, tr("set_witch_blessing", L"Witch Elemental Player Blessing"), c.witch_magic_blessing_player, 0, L"", nullptr},
+        {true,  11, tr("set_aura_mode", L"Witch Elemental Aura Mode"), false, 0, L"", aura_mode_label(c.aura_mode)},
+        {true,  12, tr("set_aura_scale", L"Witch Elemental Aura Scale"), false, c.aura_scale_percent, L"%", nullptr},
+        {true,  13, tr("set_aura_pulse", L"Aura Hand Accent Pulse Interval"), false, c.aura_hand_pulse_ms, L"ms", nullptr},
+        {false, 14, tr("set_auto_equip_weapon", L"Auto-Equip Saved Spouse Weapon"), c.auto_equip_weapon, 0, L"", nullptr},
+        {false, 15, tr("set_ride_together", L"Ride Together (Horse & Wyvern)"), c.enable_ride_together, 0, L"", nullptr},
+        {false, 16, tr("set_auto_mount", L"Auto-Mount With Player"), c.auto_ride_with_player, 0, L"", nullptr},
+        {false, 17, tr("set_wardrobe", L"Spouse Wardrobe Customization"), c.enable_spouse_wardrobe, 0, L"", nullptr},
+        {false, 18, tr("set_remember_outfit", L"Remember Outfit Across Loads"), c.auto_apply_saved_outfit, 0, L"", nullptr},
+        {false, 25, tr("set_mind", L"Companion Mind (Emotions & Memory)"), c.enable_companion_mind, 0, L"", nullptr},
+        {false, 26, tr("set_mind_expressions", L"Continuous Procedural Facial Expressions"), c.enable_mind_expressions, 0, L"", nullptr},
+        {false, 27, tr("set_mind_reactions", L"World, Combat, HP & Weather Reactions"), c.enable_mind_reactions, 0, L"", nullptr},
+        {false, 28, tr("set_mind_autonomy", L"Autonomous Utility AI Decisions"), c.enable_mind_autonomy, 0, L"", nullptr},
+        {false, 29, tr("set_mind_auto_combat", L"Autonomous Combat & Blessing Choices"), c.mind_allow_autonomous_combat, 0, L"", nullptr},
+        {false, 30, tr("set_mind_auto_affection", L"Autonomous Spontaneous Affection"), c.mind_allow_autonomous_affection, 0, L"", nullptr},
+        {false, 19, tr("set_audio_feedback", L"Menu Click Sound Effects"), c.audio_feedback, 0, L"", nullptr},
+        {true,  4,  tr("set_kiss_duration", L"Direct Kiss Duration"), false, c.kiss_duration_seconds, L"s", nullptr},
+        {true,  5,  tr("set_kiss_tilt", L"Kiss Head Tilt Angle"), false, c.kiss_head_tilt_degrees, L"\x00B0", nullptr},
+        {true,  6,  tr("set_voice_volume", L"Custom Voice Volume"), false, c.custom_voice_volume_percent, L"%", nullptr},
+        {true,  7,  tr("set_autonomy_cd", L"Autonomy Decision Cooldown"), false, c.mind_autonomy_cooldown_seconds, L"s", nullptr},
+        {true,  8,  tr("set_expr_strength", L"Facial Expression Strength"), false, c.mind_expression_intensity_percent, L"%", nullptr},
+        {true,  0,  tr("set_banter_cd", L"Banter Cooldown"), false, c.banter_cooldown_seconds, L"s", nullptr},
+        {true,  1,  tr("set_idle_banter", L"Idle Banter Interval"), false, c.idle_banter_interval_seconds, L"s", nullptr},
+        {true,  2,  tr("set_affection_cd", L"Affection Buff Cooldown"), false, c.affection_buff_cooldown_seconds, L"s", nullptr},
+        {true,  3,  tr("set_witch_magic_cd", L"Witch Magic Cooldown"), false, c.witch_magic_cooldown_seconds, L"s", nullptr},
     };
 
     const int max_scroll = std::max(0, kSettingsItemCount - kSettingsVisibleRows);
@@ -3045,22 +3277,22 @@ void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnap
     const float x0 = kPad;
     const float x1 = static_cast<float>(kWinW) - kPad;
     draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0 + 2.0f, body_top + 4.0f, x1, body_top + 22.0f),
-        L"CLICK ANY ROW TO REBIND  |  ESC = CANCEL  |  BACKSPACE = CLEAR", kColGoldMuted);
+        tr("hk_hint", L"CLICK ANY ROW TO REBIND  |  ESC = CANCEL  |  BACKSPACE = CLEAR"), kColGoldMuted);
 
     struct HkRowDef { int slot; const wchar_t* title; bool required; };
     const HkRowDef rows[kHubHotkeySlotCount] = {
-        {0,  L"Open Spouse Hub", true},
-        {1,  L"Open Wardrobe Directly", false},
-        {2,  L"Summon Spouse to Me", false},
-        {3,  L"Kiss Spouse (Lip-to-Lip)", false},
-        {4,  L"Open Spouse Workshop / Shop", false},
-        {5,  L"Toggle Spouse Follow", false},
-        {6,  L"Toggle Combat Stance", false},
-        {7,  L"Toggle Ride Together", false},
-        {8,  L"Speak Spouse Banter", false},
-        {9,  L"Equip Spouse Weapon", false},
-        {10, L"Toggle Mod Enabled", false},
-        {11, L"Save Diagnostic Log", false},
+        {0,  tr("hk_open_hub", L"Open Spouse Hub"), true},
+        {1,  tr("hk_open_wardrobe", L"Open Wardrobe Directly"), false},
+        {2,  tr("hk_summon", L"Summon Spouse to Me"), false},
+        {3,  tr("hk_kiss", L"Kiss Spouse (Lip-to-Lip)"), false},
+        {4,  tr("hk_open_shop", L"Open Spouse Workshop / Shop"), false},
+        {5,  tr("hk_toggle_follow", L"Toggle Spouse Follow"), false},
+        {6,  tr("hk_toggle_combat", L"Toggle Combat Stance"), false},
+        {7,  tr("hk_toggle_ride", L"Toggle Ride Together"), false},
+        {8,  tr("hk_banter", L"Speak Spouse Banter"), false},
+        {9,  tr("hk_equip_weapon", L"Equip Spouse Weapon"), false},
+        {10, tr("hk_toggle_mod", L"Toggle Mod Enabled"), false},
+        {11, tr("hk_save_diag", L"Save Diagnostic Log"), false},
     };
 
     const int cap_slot = capture_hotkey_slot_.load(std::memory_order_acquire);
@@ -3089,7 +3321,9 @@ void SpouseWardrobeOverlay::paint_hotkeys_tab(void* rt_ptr, const WardrobeUiSnap
         const D2D1_RECT_F clr_rc = D2D1::RectF(x1 - 58.0f, ry + 2.0f, x1, ry + rh - 8.0f);
         const bool chov = is_hov();
         draw_rrect(rt, br, clr_rc, 6.0f, chov ? kColCardHover : kColPanel, chov ? kColGold : kColBorderDim, 1.0f);
-        draw_text_d2d(rt, br, f_small, clr_rc, rows[i].required ? L"Reset" : L"Clear", chov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_d2d(rt, br, f_small, clr_rc,
+            rows[i].required ? tr("hk_btn_reset", L"Reset") : tr("hk_btn_clear", L"Clear"),
+            chov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         push_hit(clr_rc, HitRect::Kind::HotkeyClear, rows[i].slot);
     }
 
@@ -3122,7 +3356,7 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     draw_rrect(rt, br, stat_rc, 7.0f, kColPanel, kColBorder, 1.0f);
     const std::wstring school_w = (ls.native_school != WitchSchool::None)
         ? utf8_to_wide(witch_school_name(ls.native_school))
-        : L"Native";
+        : std::wstring(tr("loadout_native", L"Native"));
     wchar_t line1[220]{};
     swprintf_s(line1, L"Spellset: %ls   |   Power: %u%% (+%u pulse)   |   Haste: %u%% (%.1fs CD)   |   AoE: %u",
         school_w.c_str(),
@@ -3134,10 +3368,10 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     draw_text_d2d(rt, br, f_small, D2D1::RectF(x0 + 10.0f, y + 6.0f, x1 - 10.0f, y + 26.0f),
         line1, kColGoldBright);
 
-    std::wstring aura_str = L"None";
-    if (ls.has_party_rush_aura && ls.has_regen_aura) aura_str = L"Party Rush + Regen";
-    else if (ls.has_party_rush_aura) aura_str = L"Party Rush";
-    else if (ls.has_regen_aura) aura_str = L"Regen";
+    std::wstring aura_str = tr("loadout_none", L"None");
+    if (ls.has_party_rush_aura && ls.has_regen_aura) aura_str = tr("loadout_aura_both", L"Party Rush + Regen");
+    else if (ls.has_party_rush_aura) aura_str = tr("loadout_aura_rush", L"Party Rush");
+    else if (ls.has_regen_aura) aura_str = tr("loadout_aura_regen", L"Regen");
     wchar_t line2[220]{};
     swprintf_s(line2, L"Ward: %ls   |   Aura: %ls   |   Defense: %u%%   |   Support: %u%% (Heal <%u%%)",
         utf8_to_wide(loadout_ward_name(ls.active_ward)).c_str(),
@@ -3150,7 +3384,12 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     y += stat_h + 8.0f;
 
     // 2. Slot pills: Focus | Relic | Vestment | Talisman
-    static constexpr const wchar_t* kCatLabels[4] = { L"Focus", L"Relic", L"Vestment", L"Talisman" };
+    const wchar_t* kCatLabels[4] = {
+        tr("loadout_cat_focus", L"Focus"),
+        tr("loadout_cat_relic", L"Relic"),
+        tr("loadout_cat_vestment", L"Vestment"),
+        tr("loadout_cat_talisman", L"Talisman"),
+    };
     const float pill_gap = 6.0f;
     const float pill_w = (x1 - x0 - 3.0f * pill_gap) / 4.0f;
     const float pill_h = 26.0f;
@@ -3173,7 +3412,7 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     const D2D1_RECT_F sb = D2D1::RectF(x0, y, x1 - clear_btn_w - 8.0f, y + search_h);
     draw_rrect(rt, br, sb, 6.0f, kColPanel, search_focused_ ? kColGoldBright : kColBorder, search_focused_ ? 1.25f : 1.0f);
     const std::wstring q_disp = gear_search_query_.empty()
-        ? (search_focused_ ? L"|" : L"Filter loadout items by name or stat...")
+        ? (search_focused_ ? L"|" : tr("loadout_search_hint", L"Filter loadout items by name or stat..."))
         : (utf8_to_wide(gear_search_query_) + (search_focused_ ? L"|" : L""));
     draw_text_d2d(rt, br, f_small, D2D1::RectF(sb.left + 10.0f, sb.top, sb.right - 26.0f, sb.bottom),
         q_disp, gear_search_query_.empty() ? kColDimText : kColText);
@@ -3187,7 +3426,7 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     const D2D1_RECT_F clr_rc = D2D1::RectF(x1 - clear_btn_w, y, x1, y + search_h);
     const bool clr_hov = is_hov();
     draw_rrect(rt, br, clr_rc, 6.0f, clr_hov ? kColCrimsonBg : kColPanel, clr_hov ? kColCrimson : kColBorderDim, 1.0f);
-    draw_text_d2d(rt, br, f_tiny, clr_rc, L"Clear Slot", clr_hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    draw_text_d2d(rt, br, f_tiny, clr_rc, tr("loadout_clear_slot", L"Clear Slot"), clr_hov ? kColText : kColMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     push_hit(clr_rc, HitRect::Kind::BtnClearGearSlot);
     y += search_h + 6.0f;
 
@@ -3279,7 +3518,7 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
         if (sel) {
             const D2D1_RECT_F badge = D2D1::RectF(card_x1 - 78.0f, cy0 + 17.0f, card_x1 - 10.0f, cy0 + 41.0f);
             draw_rrect(rt, br, badge, 5.0f, kColGreenBg, kColGreen, 1.0f);
-            draw_text_d2d(rt, br, f_tiny, badge, L"EQUIPPED", kColGreen, DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text_d2d(rt, br, f_tiny, badge, tr("loadout_equipped_badge", L"EQUIPPED"), kColGreen, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         push_hit(card, HitRect::Kind::GearRow, orig_idx);
     }
@@ -3301,7 +3540,7 @@ void SpouseWardrobeOverlay::paint_gear_tab(void* rt_ptr, const WardrobeUiSnapsho
     }
 
     draw_text_d2d(rt, br, f_tiny, D2D1::RectF(x0, body_bot - footer_note_h, x1, body_bot),
-        L"Wardrobe owns visuals; Loadout boosts her native spellset with power, haste, wards & auras.",
+        tr("loadout_footer", L"Wardrobe owns visuals; Loadout boosts her native spellset with power, haste, wards & auras."),
         kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     br->Release();
@@ -3318,11 +3557,14 @@ void SpouseWardrobeOverlay::handle_paint() {
         snap = snap_;
     }
 
+    sync_window_scale(snap.config.ui_scale_percent);
+    sync_language_and_fonts(snap.config.language_code);
+
     auto* rt = reinterpret_cast<ID2D1DCRenderTarget*>(d2d_rt_);
     HDC screen_dc = GetDC(h);
     if (!screen_dc) return;
     HDC mem_dc = CreateCompatibleDC(screen_dc);
-    HBITMAP mem_bmp = CreateCompatibleBitmap(screen_dc, kWinW, kWinH);
+    HBITMAP mem_bmp = CreateCompatibleBitmap(screen_dc, phys_win_w_, phys_win_h_);
     if (!mem_dc || !mem_bmp) {
         if (mem_bmp) DeleteObject(mem_bmp);
         if (mem_dc) DeleteDC(mem_dc);
@@ -3330,7 +3572,7 @@ void SpouseWardrobeOverlay::handle_paint() {
         return;
     }
     HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
-    RECT bind_rc{0, 0, kWinW, kWinH};
+    RECT bind_rc{0, 0, phys_win_w_, phys_win_h_};
     if (FAILED(rt->BindDC(mem_dc, &bind_rc))) {
         SelectObject(mem_dc, old_bmp);
         DeleteObject(mem_bmp);
@@ -3362,6 +3604,7 @@ void SpouseWardrobeOverlay::handle_paint() {
     auto* f_tiny  = reinterpret_cast<IDWriteTextFormat*>(tf_tiny_);
 
     rt->BeginDraw();
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(ui_scale_, ui_scale_));
     rt->Clear(kColBg);
 
     // Outer 1px warm-gold-tinted obsidian frame.
@@ -3384,13 +3627,13 @@ void SpouseWardrobeOverlay::handle_paint() {
     std::wstring status_txt;
     D2D1_COLOR_F status_col = kColMuted;
     if (!snap.config.enabled) {
-        status_txt = L"Paused";
+        status_txt = tr("status_paused", L"Paused");
         status_col = kColCrimson;
     } else if (!snap.has_live_spouse) {
-        status_txt = L"Spouse Away";
+        status_txt = tr("status_away", L"Spouse Away");
         status_col = kColGold;
     } else {
-        status_txt = snap.spouse_following ? L"Following" : L"Nearby";
+        status_txt = snap.spouse_following ? tr("status_following", L"Following") : tr("status_nearby", L"Nearby");
         status_col = kColGreen;
     }
     const D2D1_RECT_F sp_pill = D2D1::RectF(static_cast<float>(kWinW) - 152.0f, 15.0f, static_cast<float>(kWinW) - 52.0f, 39.0f);
@@ -3411,11 +3654,11 @@ void SpouseWardrobeOverlay::handle_paint() {
     const int cur_tab = active_tab_.load(std::memory_order_acquire);
     struct NavDef { int id; const wchar_t* label; };
     const NavDef navs[5] = {
-        {static_cast<int>(HubTab::Companion), L"Companion"},
-        {static_cast<int>(HubTab::Wardrobe),  L"Wardrobe"},
-        {static_cast<int>(HubTab::Gear),      L"Loadout"},
-        {static_cast<int>(HubTab::Settings),  L"Settings"},
-        {static_cast<int>(HubTab::Hotkeys),   L"Hotkeys"},
+        {static_cast<int>(HubTab::Companion), tr("tab_companion", L"Companion")},
+        {static_cast<int>(HubTab::Wardrobe),  tr("tab_wardrobe", L"Wardrobe")},
+        {static_cast<int>(HubTab::Gear),      tr("tab_loadout", L"Loadout")},
+        {static_cast<int>(HubTab::Settings),  tr("tab_settings", L"Settings")},
+        {static_cast<int>(HubTab::Hotkeys),   tr("tab_hotkeys", L"Hotkeys")},
     };
     const float tab_y0 = kHeaderH + 4.0f;
     const float tab_y1 = tab_y0 + kTabBarH;
@@ -3459,16 +3702,19 @@ void SpouseWardrobeOverlay::handle_paint() {
         draw_text_d2d(rt, br, f_tiny, trc, toast_text_, toast_is_warn_ ? kColGoldBright : kColGreen, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
         const std::wstring menu_hk = utf8_to_wide(hotkey_name(snap.config.hotkey_menu));
-        wchar_t fbuf[192]{};
-        swprintf_s(fbuf, L"[%ls] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.3.8", menu_hk.c_str());
+        const std::wstring footer_str = lang_.format1(
+            "footer_legend",
+            L"[{0}] Toggle   |   [ESC] Close   |   Drag header to move   |   Nax-SpouseJobs v2.4.0",
+            menu_hk);
         draw_text_d2d(rt, br, f_tiny, D2D1::RectF(kPad, body_bot + 8.0f, static_cast<float>(kWinW) - kPad, static_cast<float>(kWinH) - 6.0f),
-            fbuf, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            footer_str, kColDimText, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     br->Release();
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
     const HRESULT hr = rt->EndDraw();
     if (SUCCEEDED(hr)) {
-        BitBlt(screen_dc, 0, 0, kWinW, kWinH, mem_dc, 0, 0, SRCCOPY);
+        BitBlt(screen_dc, 0, 0, phys_win_w_, phys_win_h_, mem_dc, 0, 0, SRCCOPY);
     }
     SelectObject(mem_dc, old_bmp);
     DeleteObject(mem_bmp);

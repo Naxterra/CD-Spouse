@@ -1,6 +1,9 @@
 #include "sj_subtitle_overlay.h"
 
+#include "sj_model.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -213,7 +216,8 @@ void BanterSubtitleOverlay::show_line(
     const std::string& text_utf8,
     uint32_t duration_ms,
     uint8_t opacity,
-    uint32_t bottom_offset_px) noexcept {
+    uint32_t bottom_offset_px,
+    uint32_t ui_scale_percent) noexcept {
     if (text_utf8.empty()) {
         return;
     }
@@ -230,6 +234,7 @@ void BanterSubtitleOverlay::show_line(
             target_opacity_ = std::clamp<uint8_t>(opacity, 80u, 255u);
             // Raise slightly above vanilla bottom subtitles so custom text never overlaps ambient dialogue.
             bottom_offset_px_ = std::clamp<uint32_t>(bottom_offset_px + 68u, 88u, 420u);
+            ui_scale_percent_ = ui_scale_percent;
             active_ = true;
             dirty_ = true;
         }
@@ -368,6 +373,7 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
     uint64_t end_ms = 0;
     uint8_t target_opacity = 225;
     uint32_t bottom_offset_px = 110;
+    uint32_t ui_scale_percent = 0u;
     bool active = false;
     bool was_dirty = false;
 
@@ -382,6 +388,7 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
             end_ms = show_end_ms_;
             target_opacity = target_opacity_;
             bottom_offset_px = bottom_offset_px_;
+            ui_scale_percent = ui_scale_percent_;
         }
         dirty_ = false;
     }
@@ -419,7 +426,9 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
         return;
     }
 
-    const int dpi = get_window_dpi(game_hwnd);
+    const int raw_dpi = get_window_dpi(game_hwnd);
+    const float eff_scale = compute_effective_ui_scale(ui_scale_percent, raw_dpi, game_h);
+    const int dpi = std::clamp(static_cast<int>(std::lround(96.0f * eff_scale)), 72, 192);
     if (!font_speaker_ || !font_body_ || dpi != cached_dpi_) {
         if (font_speaker_) DeleteObject(font_speaker_);
         if (font_body_) DeleteObject(font_body_);

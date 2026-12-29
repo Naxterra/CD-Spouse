@@ -37,6 +37,7 @@ add_library(nax_spousejobs_core STATIC
     src/spousejobs/sj_config.cpp
     src/spousejobs/sj_icon_loader.cpp
     src/spousejobs/sj_kiss.cpp
+    src/spousejobs/sj_lang.cpp
     src/spousejobs/sj_loadout.cpp
     src/spousejobs/sj_mind.cpp
     src/spousejobs/sj_model.cpp
