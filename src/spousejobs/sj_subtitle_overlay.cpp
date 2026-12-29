@@ -355,6 +355,10 @@ void BanterSubtitleOverlay::run_ui_loop() {
     if (IsWindow(hwnd)) {
         DestroyWindow(hwnd);
     }
+    if (cached_bmp_) {
+        DeleteObject(cached_bmp_);
+        cached_bmp_ = nullptr;
+    }
     if (font_speaker_) {
         DeleteObject(font_speaker_);
         font_speaker_ = nullptr;
@@ -402,14 +406,23 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
                 active_hint_.store(false, std::memory_order_release);
             }
         }
+        has_presented_ = false;
+        last_applied_alpha_ = 0;
         if (IsWindowVisible(hwnd)) {
             ShowWindow(hwnd, SW_HIDE);
         }
         return;
     }
 
-    HWND game_hwnd = find_game_window();
+    if (!cached_game_hwnd_ || !IsWindow(cached_game_hwnd_) ||
+        now < cached_game_hwnd_ms_ || (now - cached_game_hwnd_ms_) >= 2000u) {
+        cached_game_hwnd_ = find_game_window();
+        cached_game_hwnd_ms_ = now;
+    }
+    HWND game_hwnd = cached_game_hwnd_;
     if (!is_game_window_foreground(game_hwnd)) {
+        has_presented_ = false;
+        last_applied_alpha_ = 0;
         if (IsWindowVisible(hwnd)) {
             ShowWindow(hwnd, SW_HIDE);
         }
@@ -441,12 +454,38 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
         font_body_ = CreateFontW(body_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
             DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        if (cached_bmp_) {
+            DeleteObject(cached_bmp_);
+            cached_bmp_ = nullptr;
+        }
     }
 
-    const int pad_x = MulDiv(24, dpi, 96);
-    const int pad_y = MulDiv(12, dpi, 96);
-    const int gap_y = MulDiv(4, dpi, 96);
-    const int max_text_w = std::clamp(game_w * 55 / 100, MulDiv(420, dpi, 96), MulDiv(920, dpi, 96));
+    const bool need_rebuild =
+        !cached_bmp_ || was_dirty ||
+        speaker != cached_speaker_ || text != cached_text_ ||
+        game_w != cached_game_w_;
+
+    // Compute smooth fade-in / fade-out alpha multiplier (floor initial fade so frame 0 renders visibly).
+    const uint64_t elapsed = (now >= start_ms) ? (now - start_ms + kTimerIntervalMs) : kTimerIntervalMs;
+    float fade = 1.0f;
+    if (elapsed < kFadeInMs) {
+        fade = static_cast<float>(elapsed) / static_cast<float>(kFadeInMs);
+    } else if (end_ms > now && (end_ms - now) < kFadeOutMs) {
+        fade = static_cast<float>(end_ms - now) / static_cast<float>(kFadeOutMs);
+    }
+    fade = std::clamp(fade, 0.0f, 1.0f);
+    const BYTE alpha = static_cast<BYTE>(static_cast<float>(target_opacity) * fade);
+
+    const bool was_visible = IsWindowVisible(hwnd) != FALSE;
+    if (!need_rebuild) {
+        const int scaled_offset = MulDiv(static_cast<int>(bottom_offset_px), dpi, 96);
+        const int pos_x = game_rc.left + (game_w - cached_win_w_) / 2;
+        const int pos_y = std::max<int>(game_rc.top + 20, game_rc.bottom - scaled_offset - cached_win_h_);
+        if (has_presented_ && was_visible &&
+            alpha == last_applied_alpha_ && pos_x == last_pos_x_ && pos_y == last_pos_y_) {
+            return;
+        }
+    }
 
     HDC screen_dc = GetDC(nullptr);
     HDC mem_dc = CreateCompatibleDC(screen_dc);
@@ -455,106 +494,120 @@ void BanterSubtitleOverlay::render_layered(HWND hwnd) {
         return;
     }
 
-    RECT sp_rc{0, 0, max_text_w, 0};
-    int sp_h = 0;
-    int sp_w = 0;
-    if (!speaker.empty()) {
-        SelectObject(mem_dc, font_speaker_);
-        DrawTextW(mem_dc, speaker.c_str(), static_cast<int>(speaker.size()), &sp_rc,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        sp_h = sp_rc.bottom - sp_rc.top;
-        sp_w = sp_rc.right - sp_rc.left;
+    if (need_rebuild) {
+        if (cached_bmp_) {
+            DeleteObject(cached_bmp_);
+            cached_bmp_ = nullptr;
+        }
+
+        const int pad_x = MulDiv(24, dpi, 96);
+        const int pad_y = MulDiv(12, dpi, 96);
+        const int gap_y = MulDiv(4, dpi, 96);
+        const int max_text_w = std::clamp(game_w * 55 / 100, MulDiv(420, dpi, 96), MulDiv(920, dpi, 96));
+
+        RECT sp_rc{0, 0, max_text_w, 0};
+        int sp_h = 0;
+        int sp_w = 0;
+        if (!speaker.empty()) {
+            SelectObject(mem_dc, font_speaker_);
+            DrawTextW(mem_dc, speaker.c_str(), static_cast<int>(speaker.size()), &sp_rc,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            sp_h = sp_rc.bottom - sp_rc.top;
+            sp_w = sp_rc.right - sp_rc.left;
+        }
+
+        RECT body_rc{0, 0, max_text_w, 0};
+        SelectObject(mem_dc, font_body_);
+        DrawTextW(mem_dc, text.c_str(), static_cast<int>(text.size()), &body_rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+        const int body_w = body_rc.right - body_rc.left;
+        const int body_h = body_rc.bottom - body_rc.top;
+
+        const int content_w = std::max(sp_w, body_w);
+        const int win_w = std::min(game_w - 40, std::max(MulDiv(260, dpi, 96), content_w + pad_x * 2));
+        const int win_h = pad_y * 2 + (sp_h > 0 ? (sp_h + gap_y) : 0) + body_h;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = win_w;
+        bmi.bmiHeader.biHeight = -win_h; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        uint32_t* bg_pixels = nullptr;
+        HBITMAP bg_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bg_pixels), nullptr, 0);
+        uint32_t* mask_pixels = nullptr;
+        HBITMAP mask_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&mask_pixels), nullptr, 0);
+
+        if (bg_bmp && mask_bmp && bg_pixels && mask_pixels) {
+            const int radius = MulDiv(10, dpi, 96);
+            draw_filled_rounded_rect_argb(
+                bg_pixels, win_w, win_h, radius,
+                14, 15, 20, 212,      // dark slate-obsidian backdrop
+                198, 166, 98, 130);   // subtle warm gold border
+
+            auto composite_text = [&](HFONT font, const std::wstring& str, RECT rc, UINT flags, uint8_t r, uint8_t g, uint8_t b) {
+                std::memset(mask_pixels, 0, static_cast<size_t>(win_w) * static_cast<size_t>(win_h) * sizeof(uint32_t));
+                HGDIOBJ old_bmp = SelectObject(mem_dc, mask_bmp);
+                HGDIOBJ old_font = SelectObject(mem_dc, font);
+                SetBkMode(mem_dc, TRANSPARENT);
+                SetTextColor(mem_dc, RGB(255, 255, 255));
+                DrawTextW(mem_dc, str.c_str(), static_cast<int>(str.size()), &rc, flags | DT_NOPREFIX);
+                SelectObject(mem_dc, old_font);
+                SelectObject(mem_dc, old_bmp);
+                premultiply_gdi_text_region(bg_pixels, mask_pixels, win_w, win_h, r, g, b);
+            };
+
+            int cur_y = pad_y;
+            if (!speaker.empty()) {
+                RECT r_sp{pad_x, cur_y, win_w - pad_x, cur_y + sp_h};
+                composite_text(font_speaker_, speaker, r_sp, DT_CENTER | DT_SINGLELINE, 232, 196, 108);
+                cur_y += sp_h + gap_y;
+            }
+            RECT r_body{pad_x, cur_y, win_w - pad_x, win_h - pad_y};
+            composite_text(font_body_, text, r_body, DT_CENTER | DT_WORDBREAK, 244, 246, 250);
+
+            cached_bmp_ = bg_bmp;
+            cached_win_w_ = win_w;
+            cached_win_h_ = win_h;
+            cached_game_w_ = game_w;
+            cached_speaker_ = speaker;
+            cached_text_ = text;
+            bg_bmp = nullptr;
+        }
+        if (bg_bmp) DeleteObject(bg_bmp);
+        if (mask_bmp) DeleteObject(mask_bmp);
     }
 
-    RECT body_rc{0, 0, max_text_w, 0};
-    SelectObject(mem_dc, font_body_);
-    DrawTextW(mem_dc, text.c_str(), static_cast<int>(text.size()), &body_rc,
-        DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
-    const int body_w = body_rc.right - body_rc.left;
-    const int body_h = body_rc.bottom - body_rc.top;
-
-    const int content_w = std::max(sp_w, body_w);
-    const int win_w = std::min(game_w - 40, std::max(MulDiv(260, dpi, 96), content_w + pad_x * 2));
-    const int win_h = pad_y * 2 + (sp_h > 0 ? (sp_h + gap_y) : 0) + body_h;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = win_w;
-    bmi.bmiHeader.biHeight = -win_h; // top-down DIB
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    uint32_t* bg_pixels = nullptr;
-    HBITMAP bg_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bg_pixels), nullptr, 0);
-    uint32_t* mask_pixels = nullptr;
-    HBITMAP mask_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&mask_pixels), nullptr, 0);
-
-    if (bg_bmp && mask_bmp && bg_pixels && mask_pixels) {
-        const int radius = MulDiv(10, dpi, 96);
-        draw_filled_rounded_rect_argb(
-            bg_pixels, win_w, win_h, radius,
-            14, 15, 20, 212,      // dark slate-obsidian backdrop
-            198, 166, 98, 130);   // subtle warm gold border
-
-        auto composite_text = [&](HFONT font, const std::wstring& str, RECT rc, UINT flags, uint8_t r, uint8_t g, uint8_t b) {
-            std::memset(mask_pixels, 0, static_cast<size_t>(win_w) * static_cast<size_t>(win_h) * sizeof(uint32_t));
-            HGDIOBJ old_bmp = SelectObject(mem_dc, mask_bmp);
-            HGDIOBJ old_font = SelectObject(mem_dc, font);
-            SetBkMode(mem_dc, TRANSPARENT);
-            SetTextColor(mem_dc, RGB(255, 255, 255));
-            DrawTextW(mem_dc, str.c_str(), static_cast<int>(str.size()), &rc, flags | DT_NOPREFIX);
-            SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            premultiply_gdi_text_region(bg_pixels, mask_pixels, win_w, win_h, r, g, b);
-        };
-
-        int cur_y = pad_y;
-        if (!speaker.empty()) {
-            RECT r_sp{pad_x, cur_y, win_w - pad_x, cur_y + sp_h};
-            composite_text(font_speaker_, speaker, r_sp, DT_CENTER | DT_SINGLELINE, 232, 196, 108);
-            cur_y += sp_h + gap_y;
-        }
-        RECT r_body{pad_x, cur_y, win_w - pad_x, win_h - pad_y};
-        composite_text(font_body_, text, r_body, DT_CENTER | DT_WORDBREAK, 244, 246, 250);
-
-        // Compute smooth fade-in / fade-out alpha multiplier (floor initial fade so frame 0 renders visibly).
-        const uint64_t elapsed = (now >= start_ms) ? (now - start_ms + kTimerIntervalMs) : kTimerIntervalMs;
-        float fade = 1.0f;
-        if (elapsed < kFadeInMs) {
-            fade = static_cast<float>(elapsed) / static_cast<float>(kFadeInMs);
-        } else if (end_ms > now && (end_ms - now) < kFadeOutMs) {
-            fade = static_cast<float>(end_ms - now) / static_cast<float>(kFadeOutMs);
-        }
-        fade = std::clamp(fade, 0.0f, 1.0f);
-        const BYTE alpha = static_cast<BYTE>(static_cast<float>(target_opacity) * fade);
-
+    if (cached_bmp_ && cached_win_w_ > 0 && cached_win_h_ > 0) {
         const int scaled_offset = MulDiv(static_cast<int>(bottom_offset_px), dpi, 96);
-        const int pos_x = game_rc.left + (game_w - win_w) / 2;
-        const int pos_y = std::max<int>(game_rc.top + 20, game_rc.bottom - scaled_offset - win_h);
+        const int pos_x = game_rc.left + (game_w - cached_win_w_) / 2;
+        const int pos_y = std::max<int>(game_rc.top + 20, game_rc.bottom - scaled_offset - cached_win_h_);
 
-        HGDIOBJ old_bmp = SelectObject(mem_dc, bg_bmp);
+        HGDIOBJ old_bmp = SelectObject(mem_dc, cached_bmp_);
         POINT pt_dst{pos_x, pos_y};
         POINT pt_src{0, 0};
-        SIZE sz{win_w, win_h};
+        SIZE sz{cached_win_w_, cached_win_h_};
         BLENDFUNCTION bf{};
         bf.BlendOp = AC_SRC_OVER;
         bf.SourceConstantAlpha = alpha;
         bf.AlphaFormat = AC_SRC_ALPHA;
 
-        const bool was_visible = IsWindowVisible(hwnd) != FALSE;
         UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
         SelectObject(mem_dc, old_bmp);
 
-        if (!was_visible || was_dirty) {
+        if (!was_visible) {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(hwnd, HWND_TOPMOST, pos_x, pos_y, win_w, win_h,
+            SetWindowPos(hwnd, HWND_TOPMOST, pos_x, pos_y, cached_win_w_, cached_win_h_,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        last_applied_alpha_ = alpha;
+        last_pos_x_ = pos_x;
+        last_pos_y_ = pos_y;
+        has_presented_ = true;
     }
 
-    if (bg_bmp) DeleteObject(bg_bmp);
-    if (mask_bmp) DeleteObject(mask_bmp);
     DeleteDC(mem_dc);
     ReleaseDC(nullptr, screen_dc);
 }

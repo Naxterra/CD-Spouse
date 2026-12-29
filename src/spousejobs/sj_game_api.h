@@ -1140,6 +1140,9 @@ private:
     uint64_t last_fear_detect_log_ms_ = 0;
     uint32_t last_logged_unblocked_ai_seen_ = 0;
     uint32_t last_unblocked_ai_seen_actor_key_ = 0;
+    uint64_t last_ai_fear_intercept_log_ms_ = 0;
+    uint32_t pending_ai_fear_intercept_count_ = 0;
+    uint32_t last_ai_fear_intercept_actor_key_ = 0;
     uint64_t last_combat_probe_diag_log_ms_ = 0;
     uint64_t last_fear_restore_req_ms_ = 0;
     uint64_t mind_hold_back_until_ms_ = 0;

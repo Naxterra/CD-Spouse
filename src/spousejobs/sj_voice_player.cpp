@@ -337,6 +337,7 @@ struct SpouseVoicePlayer::Impl {
     FnWaveOutClose fn_close = nullptr;
 
     HWAVEOUT hwo = nullptr;
+    WAVEFORMATEX open_wf_{};
     WAVEHDR whdr{};
     bool header_prepared = false;
     std::vector<int16_t> active_pcm;
@@ -399,7 +400,31 @@ struct SpouseVoicePlayer::Impl {
         return fn_open && fn_prepare && fn_write && fn_reset && fn_unprepare && fn_close;
     }
 
-    void stop_locked() noexcept {
+    bool format_matches_open(const WAVEFORMATEX& wf) const noexcept {
+        return hwo != nullptr &&
+            open_wf_.wFormatTag == wf.wFormatTag &&
+            open_wf_.nChannels == wf.nChannels &&
+            open_wf_.nSamplesPerSec == wf.nSamplesPerSec &&
+            open_wf_.wBitsPerSample == wf.wBitsPerSample;
+    }
+
+    void stop_playback_keep_device_locked() noexcept {
+        publish_lip_sync_clear();
+
+        if (hwo && header_prepared) {
+            if ((whdr.dwFlags & WHDR_DONE) == 0 && fn_reset) {
+                fn_reset(hwo);
+            }
+            if (fn_unprepare) {
+                fn_unprepare(hwo, &whdr, sizeof(WAVEHDR));
+            }
+            header_prepared = false;
+        }
+        std::memset(&whdr, 0, sizeof(whdr));
+        active_pcm.clear();
+    }
+
+    void close_device_locked() noexcept {
         publish_lip_sync_clear();
 
         if (hwo) {
@@ -415,6 +440,7 @@ struct SpouseVoicePlayer::Impl {
             }
             hwo = nullptr;
         }
+        std::memset(&open_wf_, 0, sizeof(open_wf_));
         std::memset(&whdr, 0, sizeof(whdr));
         active_pcm.clear();
     }
@@ -424,7 +450,9 @@ SpouseVoicePlayer::SpouseVoicePlayer() : impl_(new Impl()) {}
 
 SpouseVoicePlayer::~SpouseVoicePlayer() {
     if (impl_) {
-        stop();
+        AcquireSRWLockExclusive(&impl_->audio_lock);
+        impl_->close_device_locked();
+        ReleaseSRWLockExclusive(&impl_->audio_lock);
         delete impl_;
         impl_ = nullptr;
     }
@@ -435,7 +463,7 @@ void SpouseVoicePlayer::stop() noexcept {
         return;
     }
     AcquireSRWLockExclusive(&impl_->audio_lock);
-    impl_->stop_locked();
+    impl_->stop_playback_keep_device_locked();
     ReleaseSRWLockExclusive(&impl_->audio_lock);
 }
 
@@ -478,9 +506,9 @@ bool SpouseVoicePlayer::play_wav_file(
     }
 
     AcquireSRWLockExclusive(&impl_->audio_lock);
-    impl_->stop_locked();
 
     if (!impl_->ensure_winmm_loaded()) {
+        impl_->close_device_locked();
         ReleaseSRWLockExclusive(&impl_->audio_lock);
         return false;
     }
@@ -493,27 +521,49 @@ bool SpouseVoicePlayer::play_wav_file(
     wf.nBlockAlign = static_cast<WORD>(parsed.channels * (parsed.bits_per_sample / 8u));
     wf.nAvgBytesPerSec = parsed.sample_rate * wf.nBlockAlign;
 
-    HWAVEOUT hwo = nullptr;
-    if (impl_->fn_open(&hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hwo) {
-        ReleaseSRWLockExclusive(&impl_->audio_lock);
-        return false;
+    const bool reused_device = impl_->format_matches_open(wf);
+    if (reused_device) {
+        impl_->stop_playback_keep_device_locked();
+    } else {
+        impl_->close_device_locked();
     }
+
+    auto try_submit_pcm = [&](bool allow_open) -> bool {
+        if (!impl_->hwo) {
+            if (!allow_open) {
+                return false;
+            }
+            HWAVEOUT hwo = nullptr;
+            if (impl_->fn_open(&hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hwo) {
+                return false;
+            }
+            impl_->hwo = hwo;
+            impl_->open_wf_ = wf;
+        }
+        std::memset(&impl_->whdr, 0, sizeof(WAVEHDR));
+        impl_->whdr.lpData = reinterpret_cast<LPSTR>(impl_->active_pcm.data());
+        impl_->whdr.dwBufferLength = static_cast<DWORD>(impl_->active_pcm.size() * sizeof(int16_t));
+        if (impl_->fn_prepare(impl_->hwo, &impl_->whdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            return false;
+        }
+        impl_->header_prepared = true;
+        if (impl_->fn_write(impl_->hwo, &impl_->whdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            return false;
+        }
+        return true;
+    };
 
     impl_->active_pcm = std::move(parsed.pcm16);
-    impl_->hwo = hwo;
-    std::memset(&impl_->whdr, 0, sizeof(WAVEHDR));
-    impl_->whdr.lpData = reinterpret_cast<LPSTR>(impl_->active_pcm.data());
-    impl_->whdr.dwBufferLength = static_cast<DWORD>(impl_->active_pcm.size() * sizeof(int16_t));
-
-    if (impl_->fn_prepare(hwo, &impl_->whdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-        impl_->stop_locked();
-        ReleaseSRWLockExclusive(&impl_->audio_lock);
-        return false;
+    bool submitted = try_submit_pcm(!reused_device);
+    if (!submitted && reused_device) {
+        // Audio endpoint may have changed (e.g. headset plugged/unplugged); reopen once and retry.
+        std::vector<int16_t> retry_pcm = std::move(impl_->active_pcm);
+        impl_->close_device_locked();
+        impl_->active_pcm = std::move(retry_pcm);
+        submitted = try_submit_pcm(true);
     }
-    impl_->header_prepared = true;
-
-    if (impl_->fn_write(hwo, &impl_->whdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-        impl_->stop_locked();
+    if (!submitted) {
+        impl_->close_device_locked();
         ReleaseSRWLockExclusive(&impl_->audio_lock);
         return false;
     }

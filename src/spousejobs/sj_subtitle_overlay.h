@@ -60,6 +60,18 @@ private:
     HFONT font_speaker_ = nullptr;
     HFONT font_body_ = nullptr;
     int cached_dpi_ = 96;
+    HBITMAP cached_bmp_ = nullptr;
+    int cached_win_w_ = 0;
+    int cached_win_h_ = 0;
+    int cached_game_w_ = 0;
+    std::wstring cached_speaker_;
+    std::wstring cached_text_;
+    HWND cached_game_hwnd_ = nullptr;
+    uint64_t cached_game_hwnd_ms_ = 0;
+    BYTE last_applied_alpha_ = 0;
+    int last_pos_x_ = 0;
+    int last_pos_y_ = 0;
+    bool has_presented_ = false;
 };
 
 } // namespace nax::sj

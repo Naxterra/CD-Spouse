@@ -4812,6 +4812,27 @@ using FnTeleportWithYaw = void(__fastcall*)(
 
 bool seh_read_actor_world_pos_locked(const ResolvedSpouseSymbols& syms, const uint8_t* actor, EngineWorldPosition& out) noexcept;
 
+// Resolves the currently controlled server playable actor (Kliff, Damiane, or Oongka) from UserSession + 0xD8,
+// falling back to server_self_player when unavailable so warps and kiss alignments target the active protagonist.
+const uint8_t* seh_resolve_server_control_player(const uint8_t* server_self_player) noexcept {
+    __try {
+        if (server_self_player) {
+            const auto* user_session = *reinterpret_cast<const uint8_t* const*>(server_self_player + 0xA0);
+            if (is_valid_ptr(user_session)) {
+                const auto* ctrl = *reinterpret_cast<const uint8_t* const*>(user_session + 0xD8);
+                if (is_valid_ptr(ctrl)) {
+                    const auto* c_comps = *reinterpret_cast<const uint8_t* const*>(ctrl + 0x68);
+                    if (is_valid_ptr(c_comps) && is_valid_ptr(*reinterpret_cast<const uint8_t* const*>(c_comps + 0x1A0))) {
+                        return ctrl;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return server_self_player;
+}
+
 // Reads player's 16-byte WorldPosition directly from ServerMovementActorComponent + 0xB4 (verified at getPosition 0x00623850)
 // under the player's read lock, normalizes sector bounds (matching 0x019AF3E5..0x019AF44A), then teleports the spouse
 // server actor to ~1.4m beside the player via ServerMovementActorComponent::vt[+0x198] (6-arg ABI, self-locking).
@@ -4823,12 +4844,13 @@ bool seh_teleport_spouse_to_player(const ResolvedSpouseSymbols& syms, const uint
         return false;
     }
 
+    const uint8_t* pos_player = seh_resolve_server_control_player(server_self_player);
     EngineWorldPosition target_pos{};
     bool got_pos = false;
     void* lock_holder = nullptr;
     __try {
-        void* p_lock = *reinterpret_cast<void* const*>(server_self_player + 0x08);
-        const auto* p_comps = *reinterpret_cast<const uint8_t* const*>(server_self_player + 0x68);
+        void* p_lock = *reinterpret_cast<void* const*>(pos_player + 0x08);
+        const auto* p_comps = *reinterpret_cast<const uint8_t* const*>(pos_player + 0x68);
         const auto* p_move = p_comps ? *reinterpret_cast<const uint8_t* const*>(p_comps + 0x1A0) : nullptr;
         if (p_lock && p_move) {
             const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(p_lock);
@@ -4970,12 +4992,13 @@ void seh_execute_server_align_kiss_cmd(const ResolvedSpouseSymbols& syms, const 
     if (cmd.kiss_teleport_needed != 0 &&
         syms.g_server_actor_mgr && syms.fn_find_actor_by_key &&
         syms.fn_actor_ref_release && syms.actor_ref_dtor_vt && syms.fn_actor_read_lock) {
+        const uint8_t* pos_player = seh_resolve_server_control_player(sp);
         EngineWorldPosition target_pos{};
         bool got_pos = false;
         void* lock_holder = nullptr;
         __try {
-            void* p_lock = *reinterpret_cast<void* const*>(sp + 0x08);
-            const auto* p_comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+            void* p_lock = *reinterpret_cast<void* const*>(pos_player + 0x08);
+            const auto* p_comps = *reinterpret_cast<const uint8_t* const*>(pos_player + 0x68);
             const auto* p_move = p_comps ? *reinterpret_cast<const uint8_t* const*>(p_comps + 0x1A0) : nullptr;
             if (p_lock && p_move) {
                 const auto* lvt = *reinterpret_cast<const uintptr_t* const*>(p_lock);
@@ -20741,8 +20764,10 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
                 }
             }
             if (!have_spouse_pos) {
+                const uint8_t* pos_player = reinterpret_cast<const uint8_t*>(
+                    ps.control_player ? ps.control_player : ps.self_player);
                 EngineWorldPosition p_wpos{}, s_wpos{};
-                if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_wpos) &&
+                if (seh_read_actor_world_pos_locked(syms_, pos_player, p_wpos) &&
                     seh_read_actor_world_pos_locked(syms_, spouse_client, s_wpos)) {
                     const bool s_origin_zero =
                         (s_wpos.sector_x == 0 && s_wpos.sector_z == 0 &&
@@ -22327,14 +22352,25 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 }
                 const uint32_t blocked_ai_fear = g_ai_fear_blocked_count.exchange(0u, std::memory_order_relaxed);
                 if (blocked_ai_fear > 0u) {
-                    const uint64_t last_pair = g_ai_fear_last_blocked_pair.load(std::memory_order_relaxed);
-                    nax::Logger::instance().info(
-                        "SpouseCombat: AI Fear blocker intercepted %u Fear/Runaway/Danger/Alarm event(s) on spouse actor=0x%X (lastEv=0x%X:0x%X, loadedDescs=%u).",
-                        blocked_ai_fear,
-                        fb.actor_key,
-                        static_cast<unsigned>(last_pair & 0xFFFFFFFFu),
-                        static_cast<unsigned>(last_pair >> 32),
-                        g_ai_fear_event_id_count.load(std::memory_order_relaxed));
+                    if (fb.actor_key != last_ai_fear_intercept_actor_key_) {
+                        last_ai_fear_intercept_actor_key_ = fb.actor_key;
+                        last_ai_fear_intercept_log_ms_ = 0u;
+                        pending_ai_fear_intercept_count_ = 0u;
+                    }
+                    pending_ai_fear_intercept_count_ += blocked_ai_fear;
+                    if (last_ai_fear_intercept_log_ms_ == 0u ||
+                        (now_ms >= last_ai_fear_intercept_log_ms_ && (now_ms - last_ai_fear_intercept_log_ms_) >= 60000u)) {
+                        const uint64_t last_pair = g_ai_fear_last_blocked_pair.load(std::memory_order_relaxed);
+                        nax::Logger::instance().info(
+                            "SpouseCombat: AI Fear blocker intercepted %u Fear/Runaway/Danger/Alarm event(s) on spouse actor=0x%X (lastEv=0x%X:0x%X, loadedDescs=%u).",
+                            pending_ai_fear_intercept_count_,
+                            fb.actor_key,
+                            static_cast<unsigned>(last_pair & 0xFFFFFFFFu),
+                            static_cast<unsigned>(last_pair >> 32),
+                            g_ai_fear_event_id_count.load(std::memory_order_relaxed));
+                        pending_ai_fear_intercept_count_ = 0u;
+                        last_ai_fear_intercept_log_ms_ = now_ms;
+                    }
                 }
                 const uint32_t seen_unblocked_now = g_ai_unblocked_seen_count.load(std::memory_order_acquire);
                 if (fb.actor_key != last_unblocked_ai_seen_actor_key_ || seen_unblocked_now < last_logged_unblocked_ai_seen_) {

@@ -2,6 +2,14 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.2] - 2026-12-29
+
+### Fixed
+- Eliminated banter subtitle frame stutters by caching the rendered subtitle `HBITMAP` and game `HWND` in `BanterSubtitleOverlay` and skipping redundant 30 Hz `UpdateLayeredWindow` DWM updates during steady-state subtitle display.
+- Eliminated per-line Windows audio session churn in `SpouseVoicePlayer` by reusing the open `HWAVEOUT` device handle across matching PCM voice clips (with automatic reopen-and-retry if the audio output device changes).
+- Throttled repetitive `AI Fear blocker intercepted` diagnostic log lines to an immediate first-hit entry plus a 60-second summary so high-activity areas no longer trigger continuous 2-second log disk flushes.
+- Fixed server spouse warp and kiss alignment (`seh_teleport_spouse_to_player`, `seh_execute_server_align_kiss_cmd`) and client `AutoCatchUp` fallback distance checks to target the active controlled protagonist (`(sp + 0xA0)->+0xD8` / `ps.control_player`) instead of always reading Kliff's primary actor position.
+
 ## [2.4.1] - 2026-12-29
 
 ### Fixed
