@@ -3661,8 +3661,11 @@ TEST_CASE(format_spouse_speaker_name_respects_gender_display_name_and_witch_name
     REQUIRE(nax::sj::format_spouse_speaker_name("NHW_Unique_Witch_Wisdom_Store", "Elowen (Wisdom Witch)", nax::sj::NpcGender::Female, true) == "Elowen");
     REQUIRE(nax::sj::format_spouse_speaker_name("NHW_Unique_Witch_Power_Store", "", nax::sj::NpcGender::Female, true) == "Areciel");
 
-    // Non-Witch male spouse with a cleaned display name uses the spouse's display name (never "Wife").
+    // Non-Witch male spouse with a cleaned display name strips trailing numeric IDs and _Store/_Shop tags (never "Wife").
     REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Island_Merchant_01", "NHM_Island_Merchant_Store", nax::sj::NpcGender::Male, false) == "Island Merchant");
+    REQUIRE(nax::sj::clean_npc_display_name("NHM_Unique_Turnuli_200010254") == "Turnuli");
+    REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Unique_Turnuli_200010254", "Turnuli 200010254", nax::sj::NpcGender::Male, false) == "Turnuli");
+    REQUIRE(nax::sj::clean_npc_display_name("NHM_Hernand_Blacksmith_Store_200010254") == "Hernand Blacksmith");
 
     // Non-Witch male spouse with only raw internal underscore token falls back to "Husband", never "Wife".
     REQUIRE(nax::sj::format_spouse_speaker_name("NHM_Generic_01", "", nax::sj::NpcGender::Male, false) == "Husband");

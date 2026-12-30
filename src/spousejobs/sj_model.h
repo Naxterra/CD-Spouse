@@ -515,6 +515,10 @@ WitchAnimWorkflowStep step_witch_anim_workflow(
     const WitchAnimWorkflowInput& in) noexcept;
 
 // Cleanly formats a spouse speaker label for banter subtitles without hardcoding "Wife" for male spouses.
+// Strips internal engine prefixes (NHW_Unique_, NHM_, NPC_), trailing _Store/_Shop tags, and trailing numeric IDs
+// (for example, "NHM_Unique_Turnuli_200010254" -> "Turnuli").
+std::string clean_npc_display_name(std::string_view raw);
+
 // Prefers canonical Witch names, then a cleaned NPC display name, and falls back to gender-accurate
 // "Husband" / "Wife" / "Spouse".
 std::string format_spouse_speaker_name(

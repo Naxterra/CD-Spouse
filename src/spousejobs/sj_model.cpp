@@ -2014,6 +2014,69 @@ WitchAnimWorkflowStep step_witch_anim_workflow(
     return step;
 }
 
+std::string clean_npc_display_name(std::string_view raw) {
+    std::string s(raw);
+    auto trim = [](std::string& str) {
+        while (!str.empty() && std::isspace(static_cast<unsigned char>(str.front()))) str.erase(str.begin());
+        while (!str.empty() && std::isspace(static_cast<unsigned char>(str.back()))) str.pop_back();
+    };
+    trim(s);
+    if (s.empty()) return {};
+
+    for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_", "Npc_"}) {
+        const size_t plen = std::strlen(pfx);
+        if (s.size() > plen && s.compare(0, plen, pfx) == 0) {
+            s.erase(0, plen);
+            break;
+        }
+    }
+
+    for (char& ch : s) {
+        if (ch == '_') ch = ' ';
+    }
+    trim(s);
+
+    // Strip trailing internal numeric IDs (e.g. "Turnuli 200010254") and trailing "Store" / "Shop" tags.
+    bool stripped = true;
+    while (stripped && !s.empty()) {
+        stripped = false;
+        trim(s);
+        const size_t sp = s.find_last_of(' ');
+        if (sp == std::string::npos || sp == 0u) {
+            break;
+        }
+        const std::string_view tail(s.data() + sp + 1u, s.size() - (sp + 1u));
+        bool all_digits = !tail.empty();
+        for (char c : tail) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits || tail == "Store" || tail == "Shop") {
+            s.erase(sp);
+            stripped = true;
+        }
+    }
+
+    std::string out;
+    out.reserve(s.size());
+    bool prev_space = false;
+    for (char ch : s) {
+        const bool is_sp = (std::isspace(static_cast<unsigned char>(ch)) != 0);
+        if (is_sp) {
+            if (!prev_space && !out.empty()) {
+                out.push_back(' ');
+            }
+        } else {
+            out.push_back(ch);
+        }
+        prev_space = is_sp;
+    }
+    trim(out);
+    return out;
+}
+
 std::string format_spouse_speaker_name(
     const std::string& raw_char_name,
     const std::string& display_name,
@@ -2027,28 +2090,6 @@ std::string format_spouse_speaker_name(
         if (ws == WitchSchool::Modesty) return "Lyseleah";
     }
 
-    auto clean_npc_label = [](std::string s) -> std::string {
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        if (s.empty()) return {};
-        for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_", "Npc_"}) {
-            const size_t plen = std::strlen(pfx);
-            if (s.size() > plen && s.compare(0, plen, pfx) == 0) {
-                s.erase(0, plen);
-                break;
-            }
-        }
-        if (s.size() > 6 && s.compare(s.size() - 6, 6, "_Store") == 0) {
-            s.erase(s.size() - 6);
-        }
-        for (char& ch : s) {
-            if (ch == '_') ch = ' ';
-        }
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        return s;
-    };
-
     auto is_generic_or_raw_token = [](const std::string& s) -> bool {
         if (s.empty() || s == "Married Spouse" || s == "Spouse") return true;
         bool has_alpha = false;
@@ -2061,7 +2102,7 @@ std::string format_spouse_speaker_name(
         return !has_alpha;
     };
 
-    const std::string cleaned_display = clean_npc_label(display_name);
+    const std::string cleaned_display = clean_npc_display_name(display_name);
     if (!is_generic_or_raw_token(cleaned_display)) {
         return cleaned_display;
     }

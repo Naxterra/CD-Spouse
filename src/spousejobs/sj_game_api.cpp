@@ -26266,19 +26266,7 @@ void SpouseJobsBridge::update_wardrobe(
         } else if (ws == WitchSchool::Modesty) {
             pretty = "Lyseleah (Modesty Witch)";
         } else if (cname[0] != '\0') {
-            for (const char* pfx : {"NHW_Unique_", "NHM_Unique_", "NHW_", "NHM_", "NPC_"}) {
-                const size_t plen = std::strlen(pfx);
-                if (pretty.size() > plen && pretty.compare(0, plen, pfx) == 0) {
-                    pretty.erase(0, plen);
-                    break;
-                }
-            }
-            if (pretty.size() > 6 && pretty.compare(pretty.size() - 6, 6, "_Store") == 0) {
-                pretty.erase(pretty.size() - 6);
-            }
-            for (char& ch : pretty) {
-                if (ch == '_') ch = ' ';
-            }
+            pretty = clean_npc_display_name(pretty);
             if (pretty.empty()) pretty = "Married Spouse";
         }
         wardrobe_last_spouse_name_ = std::move(pretty);
