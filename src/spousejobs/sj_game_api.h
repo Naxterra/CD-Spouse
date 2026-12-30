@@ -1000,7 +1000,7 @@ private:
         uint32_t tag_id = 0u;
         uint64_t expire_ms = 0u;
     };
-    static constexpr size_t kMaxTrackedClientVfx = 32u;
+    static constexpr size_t kMaxTrackedClientVfx = 64u;
     std::array<TrackedClientVfx, kMaxTrackedClientVfx> tracked_client_vfx_{};
     void track_client_vfx_entry(
         const void* actor_mgr,

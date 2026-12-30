@@ -2,6 +2,15 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.3] - 2026-12-30
+
+### Fixed
+- Fixed Damiane and Oongka spouse combat and Witch magic not engaging enemies by routing server aggro snapshots, hostile target filtering, Witch spell targeting, Heal/Buff `skill_comp`, client `seh_collect_nearby_combat_candidates` radius scans, and client HP/ride/position checks through the active controlled protagonist (`(sp + 0xA0)->+0xD8` / `ps.control_player`).
+- Fixed the Hub showing `Spouse Away` and `OpenSpouseShop` reporting the spouse hundreds of meters away when playing as Damiane or Oongka by measuring shop distance from `ps.control_player` and decoupling live spouse Hub tracking from Wardrobe enablement and `CharacterPartManager` availability.
+- Fixed a crash when opening the spouse shop as Damiane or Oongka by bridging the server store stage on `seh_resolve_server_control_player(sp)` and dispatching `NpcStoreBuyView` and store buy/sell hooks with the active protagonist's actor key.
+- Fixed persistent looping skill VFX on Bari (`Goodness`) and Witch Heal/Buff spells by replacing looping aura/charge keys (`1000578`, `1001990`, `1002031`, `1001039`) with finite burst effects, keying `track_client_vfx_entry` on `(host_actor_key, effect_key, tag_id)` so multi-pulse casts never orphan earlier effect handles, and expanding tracked VFX capacity to 64.
+- Hardened mount co-riding by verifying the seat occupant after `completeRideOn` in `seh_execute_server_mount_cmd`, retrying `AutoRideWithPlayer` up to 3 times if the spouse is not confirmed seated after 3 seconds, and treating already-dismounted `0x6CA35567` feedback cleanly on dismount.
+
 ## [2.4.2] - 2026-12-29
 
 ### Fixed

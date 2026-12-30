@@ -8027,7 +8027,8 @@ void seh_execute_server_store_stage_bridge_cmd(
                     if (spouse_ref[0x10] != 0) {
                         const auto* spouse_actor = *reinterpret_cast<const uint8_t* const*>(spouse_ref + 0x08);
                         if (spouse_actor) {
-                            seh_apply_server_store_stage_on_actor(syms, sp, spouse_actor, spawned_key, cmd.session_epoch);
+                            const uint8_t* ctrl = seh_resolve_server_control_player(sp);
+                            seh_apply_server_store_stage_on_actor(syms, ctrl, spouse_actor, spawned_key, cmd.session_epoch);
                         }
                     }
                 }
@@ -10316,7 +10317,9 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
             const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
             const auto* misc_comp = comps ? *reinterpret_cast<const uint8_t* const*>(comps + 0x168) : nullptr;
             if (pinfo && pinfo[1] == 1 && sp[0x96] != 0 && misc_comp) {
-                const uint32_t self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+                const uint8_t* ctrl = seh_resolve_server_control_player(sp);
+                const uint32_t primary_self_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+                const uint32_t self_key = *reinterpret_cast<const uint32_t*>(ctrl + 0x60);
                 bool married = false;
                 uint32_t npc_id = 0;
                 uint32_t spawned_key = 0;
@@ -10330,8 +10333,8 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                         if (active_ally_key != 0u && syms.g_server_actor_mgr && syms.fn_find_actor_by_key) {
                             uint32_t enemy_keys[16] = {};
                             uint32_t enemy_cnt = 0;
-                            seh_snapshot_actor_aggro_keys(syms, sp, self_key, active_ally_key, enemy_keys, 16u, enemy_cnt);
-                            seh_filter_out_protected_allies(syms, sp, self_key, enemy_keys, enemy_cnt);
+                            seh_snapshot_actor_aggro_keys(syms, ctrl, self_key, active_ally_key, enemy_keys, 16u, enemy_cnt);
+                            seh_filter_out_protected_allies(syms, ctrl, self_key, enemy_keys, enemy_cnt);
                             void** sam_slot = *syms.g_server_actor_mgr;
                             bool ally_alive = false;
                             if (sam_slot && *sam_slot) {
@@ -10349,18 +10352,18 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                         // Instead, count only external live combat signals (Kliff's aggro + nearby alive hostiles
                                         // actively targeting Kliff or the combat ally + verified recent hostile attackers).
                                         seh_append_nearby_hostiles_targeting_pair(
-                                            syms, sp, self_key, active_ally_key,
+                                            syms, ctrl, self_key, active_ally_key,
                                             cmd.nearby_actor_keys, cmd.nearby_actor_count,
                                             enemy_keys, 16u, enemy_cnt, true);
                                         seh_append_recent_hostile_attackers_verified(
-                                            syms, sp, self_key, active_ally_key, GetTickCount64(),
+                                            syms, ctrl, self_key, active_ally_key, GetTickCount64(),
                                             enemy_keys, 16u, enemy_cnt);
 
                                         if (enemy_cnt > 0u && ally_comps) {
                                             void* ally_aggro = *reinterpret_cast<void* const*>(ally_comps + 0x90);
                                             if (ally_aggro) {
                                                 reinterpret_cast<FnCopyAggro>(syms.fn_copy_aggro)(
-                                                    ally_aggro, const_cast<uint8_t*>(sp), 0x0Eu);
+                                                    ally_aggro, const_cast<uint8_t*>(ctrl), 0x0Eu);
                                                 if (syms.fn_add_aggro_list_impl != 0) {
                                                     struct alignas(4) AllyAggroAddEntry {
                                                         uint32_t actor_key = 0;
@@ -10412,8 +10415,8 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                         fb.new_count = npc_id;
                         uint32_t enemy_keys[16] = {};
                         uint32_t enemy_cnt = 0;
-                        seh_snapshot_actor_aggro_keys(syms, sp, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
-                        seh_filter_out_protected_allies(syms, sp, self_key, enemy_keys, enemy_cnt);
+                        seh_snapshot_actor_aggro_keys(syms, ctrl, self_key, spawned_key, enemy_keys, 16u, enemy_cnt);
+                        seh_filter_out_protected_allies(syms, ctrl, self_key, enemy_keys, enemy_cnt);
                         void** sam_slot = *syms.g_server_actor_mgr;
                         if (sam_slot && *sam_slot) {
                             reinterpret_cast<FnFindActorByKey>(syms.fn_find_actor_by_key)(*sam_slot, spouse_ref, spawned_key);
@@ -10439,7 +10442,7 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                 uint32_t spouse_own_keys[16] = {};
                                 uint32_t spouse_own_cnt = 0;
                                 seh_snapshot_actor_aggro_keys(syms, spouse_actor, self_key, spawned_key, spouse_own_keys, 16u, spouse_own_cnt);
-                                seh_filter_out_protected_allies(syms, sp, self_key, spouse_own_keys, spouse_own_cnt);
+                                seh_filter_out_protected_allies(syms, ctrl, self_key, spouse_own_keys, spouse_own_cnt);
                                 for (uint32_t k = 0; k < spouse_own_cnt && enemy_cnt < 16u; ++k) {
                                     bool dup = false;
                                     for (uint32_t j = 0; j < enemy_cnt; ++j) {
@@ -10455,30 +10458,30 @@ void seh_execute_server_combat_cmd(const ResolvedSpouseSymbols& syms, const void
                                 uint32_t leader_key = 0;
                                 const bool in_player_party =
                                     seh_read_actor_party_leader_key_locked(syms, spouse_actor, leader_key) &&
-                                    (leader_key == self_key);
+                                    (leader_key == primary_self_key || leader_key == self_key);
                                 if (in_player_party) {
                                     fb.extra_flags |= 1u;
                                 }
 
-                                // Reverse aggro scan: nearby hostile monsters hold Kliff/Elowen on THEIR aggro list,
+                                // Reverse aggro scan: nearby hostile monsters hold the active protagonist or spouse on THEIR aggro list,
                                 // plus any live attacker intercepted swinging via OnAttackShakeNearby.
                                 seh_append_nearby_hostiles_targeting_pair(
-                                    syms, sp, self_key, spawned_key,
+                                    syms, ctrl, self_key, spawned_key,
                                     cmd.nearby_actor_keys, cmd.nearby_actor_count,
                                     enemy_keys, 16u, enemy_cnt, true);
                                 seh_append_recent_hostile_attackers_verified(
-                                    syms, sp, self_key, spawned_key, GetTickCount64(),
+                                    syms, ctrl, self_key, spawned_key, GetTickCount64(),
                                     enemy_keys, 16u, enemy_cnt);
 
                                 const auto* spouse_comps = spouse_actor ? *reinterpret_cast<const uint8_t* const*>(spouse_actor + 0x68) : nullptr;
                                 // Snapshot comps[+0xB0] stage pointers and player+0xA0->+0xD8 under isolated read locks + SEH.
                                 g_observed_stage_diag_player.store(
-                                    seh_snapshot_stage_diag_locked(syms, sp, true), std::memory_order_relaxed);
+                                    seh_snapshot_stage_diag_locked(syms, ctrl, true), std::memory_order_relaxed);
                                 g_observed_stage_diag_spouse.store(
                                     seh_snapshot_stage_diag_locked(syms, spouse_actor, false), std::memory_order_relaxed);
                                 if (g_spouse_shop_server_bridge_wanted.load(std::memory_order_acquire) &&
                                     g_spouse_shop_server_bridge_target_key.load(std::memory_order_acquire) == spawned_key) {
-                                    seh_apply_server_store_stage_on_actor(syms, sp, spouse_actor, spawned_key, cmd.session_epoch);
+                                    seh_apply_server_store_stage_on_actor(syms, ctrl, spouse_actor, spawned_key, cmd.session_epoch);
                                 } else if (g_suppressed_server_stage_actor_key.load(std::memory_order_acquire) != 0u) {
                                     seh_restore_server_store_stage_bridge(syms, 0u);
                                 }
@@ -11558,16 +11561,21 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
             return;
         }
         const auto* sp = reinterpret_cast<const uint8_t*>(server_self_player);
-        sp_ptr = sp;
+        const auto* ctrl = seh_resolve_server_control_player(sp);
+        sp_ptr = ctrl;
         const auto* pinfo = *reinterpret_cast<const uint8_t* const*>(sp + 0x88);
         const auto* comps = *reinterpret_cast<const uint8_t* const*>(sp + 0x68);
+        const auto* ctrl_comps = *reinterpret_cast<const uint8_t* const*>(ctrl + 0x68);
         if (!pinfo || pinfo[1] != 1 || sp[0x96] == 0 || !comps) {
             return;
         }
-        self_actor_key = *reinterpret_cast<const uint32_t*>(sp + 0x60);
+        self_actor_key = *reinterpret_cast<const uint32_t*>(ctrl + 0x60);
         const auto* status_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x20);
         const auto* misc_comp = *reinterpret_cast<const uint8_t* const*>(comps + 0x168);
-        player_skill_comp = *reinterpret_cast<void* const*>(comps + 0xF0);
+        player_skill_comp = ctrl_comps ? *reinterpret_cast<void* const*>(ctrl_comps + 0xF0) : nullptr;
+        if (!player_skill_comp) {
+            player_skill_comp = *reinterpret_cast<void* const*>(comps + 0xF0);
+        }
         if (!status_comp || !misc_comp) {
             return;
         }
@@ -11589,8 +11597,8 @@ void seh_execute_server_witch_magic_cmd(const ResolvedSpouseSymbols& syms, const
             return;
         }
         if (spell_kind == WitchSpellKind::SingleTarget || spell_kind == WitchSpellKind::AoE) {
-            seh_snapshot_actor_aggro_keys(syms, sp, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
-            seh_filter_out_protected_allies(syms, sp, self_actor_key, enemy_keys, enemy_cnt);
+            seh_snapshot_actor_aggro_keys(syms, ctrl, self_actor_key, spouse_spawned_key, enemy_keys, 16u, enemy_cnt);
+            seh_filter_out_protected_allies(syms, ctrl, self_actor_key, enemy_keys, enemy_cnt);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         fb.status = 4;
@@ -12033,9 +12041,20 @@ void seh_execute_server_mount_cmd(const ResolvedSpouseSymbols& syms, const void*
                                                     reinterpret_cast<FnVehicleCompleteRideOn>(fn_complete_va)(veh_ride, &err2, spouse_actor, seat);
                                                     last_err = err2;
                                                     if (err2 == 0) {
-                                                        fb.detail = seat;
-                                                        fb.status = 1;
-                                                        break;
+                                                        const uint32_t post_occ = *reinterpret_cast<const uint32_t*>(veh_ride + 0x48 + static_cast<size_t>(seat) * 4u);
+                                                        uint32_t post_sp_veh = 0u;
+                                                        if (spouse_ride) {
+                                                            const auto* post_ai = *reinterpret_cast<const uint8_t* const*>(spouse_ride + 0x18);
+                                                            if (post_ai) {
+                                                                post_sp_veh = *reinterpret_cast<const uint32_t*>(post_ai + 0x10);
+                                                            }
+                                                        }
+                                                        if (post_occ == spawned_key || post_sp_veh == cmd.vehicle_actor_key) {
+                                                            fb.detail = seat;
+                                                            fb.status = 1;
+                                                            break;
+                                                        }
+                                                        last_err = 0xE0050000u | static_cast<uint32_t>(seat);
                                                     }
                                                 }
                                             }
@@ -17771,6 +17790,25 @@ uint8_t seh_collect_nearby_combat_candidates(
         }
     };
 
+    const uint8_t* active_player = self_player;
+    uint32_t active_player_key = self_actor_key;
+    if (actor_mgr) {
+        __try {
+            const auto* su = *reinterpret_cast<const uint8_t* const*>(actor_mgr + 0x58);
+            if (is_valid_ptr(su)) {
+                const auto* ctrl = *reinterpret_cast<const uint8_t* const*>(su + 0xD8);
+                if (is_valid_ptr(ctrl) && is_valid_ptr(*reinterpret_cast<const uint8_t* const*>(ctrl + 0x68))) {
+                    active_player = ctrl;
+                    const uint32_t ck = *reinterpret_cast<const uint32_t*>(ctrl + 0x60);
+                    if (ck != 0u) {
+                        active_player_key = ck;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
     uint32_t obs_v28 = 0;
     uint32_t obs_v48 = 0;
     uint32_t obs_v58 = 0;
@@ -17795,7 +17833,7 @@ uint8_t seh_collect_nearby_combat_candidates(
                         if (!actor || !(dsq >= 0.0f) || dsq > max_dist_sq) continue;
 
                         const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
-                        if (akey == 0 || akey == self_actor_key || akey == spouse_actor_key) continue;
+                        if (akey == 0 || akey == self_actor_key || akey == active_player_key || akey == spouse_actor_key) continue;
                         const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
                         const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
                         if (!info || !comps || !is_valid_hostile_combat_actor_type(info[1])) continue;
@@ -17814,8 +17852,8 @@ uint8_t seh_collect_nearby_combat_candidates(
     // (+0x58/+0x60 primary list scanned first, then +0x48/+0x50 secondary list, then +0x28/+0x30 type-0 list;
     // verified @ 0x0057BD20..0x0057BF10). Each vector runs inside its own SEH block so a fault in one never aborts the others.
     EngineWorldPosition self_pos{};
-    if (actor_mgr && self_player &&
-        seh_read_actor_world_pos_locked(syms, self_player, self_pos)) {
+    if (actor_mgr && active_player &&
+        seh_read_actor_world_pos_locked(syms, active_player, self_pos)) {
         constexpr float kSectorSizeMeters = 1000.0f; // verified from 0x0632FE60 (FillDetectContext 0x023CA356)
         constexpr size_t kContainerVecOffsets[3] = {0x58u, 0x48u, 0x28u};
         const uint8_t* container = nullptr;
@@ -17835,7 +17873,7 @@ uint8_t seh_collect_nearby_combat_candidates(
                         const uint8_t* actor = arr[i];
                         if (!actor) continue;
                         const uint32_t akey = *reinterpret_cast<const uint32_t*>(actor + 0x60);
-                        if (akey == 0 || akey == self_actor_key || akey == spouse_actor_key) continue;
+                        if (akey == 0 || akey == self_actor_key || akey == active_player_key || akey == spouse_actor_key) continue;
                         const auto* info = *reinterpret_cast<const uint8_t* const*>(actor + 0x88);
                         const auto* comps = *reinterpret_cast<const uint8_t* const*>(actor + 0x68);
                         if (!info || !comps || !is_valid_hostile_combat_actor_type(info[1])) continue;
@@ -17945,9 +17983,10 @@ bool SpouseJobsBridge::request_cast_witch_magic(
     }
 
     // Gather live battlefield & Companion Mind context so the Witch picks SingleTarget / AoE / Heal / Buff smartly.
+    const uint8_t* ctrl_player_hp = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
     float player_hp = -1.0f;
     float spouse_hp = -1.0f;
-    seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), player_hp);
+    seh_read_actor_hp_ratio(syms_, ctrl_player_hp, player_hp);
     uint8_t* const* actors = nullptr;
     uint32_t actor_cnt = 0;
     if (spouse_actor_key != 0 && ps.actor_mgr) {
@@ -18097,12 +18136,19 @@ bool SpouseJobsBridge::request_cast_witch_magic(
             pending, ps.actor_mgr, ps.self_player, ps.self_actor_key, ps.self_session_id, now_ms);
     }
 
-    // Pick live primary visual target (Kliff for Heal/Buff; closest engaged enemy across all ActorContainer vectors).
+    // Pick live primary visual target (active protagonist for Heal/Buff; closest engaged enemy across all ActorContainer vectors).
     uint32_t target_key = 0u;
     const uint8_t* tgt_cli = nullptr;
     if (choice.kind == WitchSpellKind::Heal || choice.kind == WitchSpellKind::Buff) {
+        const uint8_t* active_cli = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
+        tgt_cli = active_cli;
         target_key = ps.self_actor_key;
-        tgt_cli = ps.self_player;
+        if (ps.control_player && ps.control_player != ps.self_player) {
+            uint32_t ckey = 0u;
+            if (seh_read_u32_val(active_cli + 0x60u, ckey) && ckey != 0u) {
+                target_key = ckey;
+            }
+        }
     } else {
         target_key = g_observed_primary_enemy_key.load(std::memory_order_relaxed);
         if (target_key != 0u && target_key != ps.self_actor_key && target_key != spouse_actor_key) {
@@ -18429,13 +18475,12 @@ void SpouseJobsBridge::track_client_vfx_entry(
     if (host_key == 0u || eff_key == 0u) {
         return;
     }
-    // Deduplicate by (host_actor_key, effect_key) and extend expire_ms so repeated bursts never fill the table.
+    // Deduplicate by (host_actor_key, effect_key, tag_id) so multi-pulse casts never overwrite and orphan earlier tag_ids.
     for (auto& e : tracked_client_vfx_) {
-        if (e.active && e.host_actor_key == host_key && e.effect_key == eff_key) {
+        if (e.active && e.host_actor_key == host_key && e.effect_key == eff_key && e.tag_id == tag_id) {
             if (expire_ms > e.expire_ms) {
                 e.expire_ms = expire_ms;
             }
-            e.tag_id = tag_id;
             return;
         }
     }
@@ -19326,8 +19371,9 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             (last_loadout_regen_ms_ == 0u || (now_ms >= last_loadout_regen_ms_ && (now_ms - last_loadout_regen_ms_) >= 12000u))) {
             float p_hp_r = -1.0f;
             float s_hp_r = -1.0f;
+            const uint8_t* ctrl_hp_r = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
             const bool hurt =
-                (seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_hp_r) && p_hp_r >= 0.0f && p_hp_r < 0.95f) ||
+                (seh_read_actor_hp_ratio(syms_, ctrl_hp_r, p_hp_r) && p_hp_r >= 0.0f && p_hp_r < 0.95f) ||
                 (seh_read_actor_hp_ratio(syms_, spouse_client, s_hp_r) && s_hp_r >= 0.0f && s_hp_r < 0.95f);
             if (hurt) {
                 PendingWitchSpellCast regen_cast{};
@@ -19353,7 +19399,8 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         (last_witch_heal_ms_ == 0 || (now_ms >= last_witch_heal_ms_ && (now_ms - last_witch_heal_ms_) >= 10000u))) {
         float p_hp = -1.0f;
         float s_hp = -1.0f;
-        if ((seh_read_actor_hp_ratio(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), p_hp) &&
+        const uint8_t* ctrl_hp_p = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
+        if ((seh_read_actor_hp_ratio(syms_, ctrl_hp_p, p_hp) &&
              p_hp >= 0.0f && p_hp < post_heal_thresh) ||
             (seh_read_actor_hp_ratio(syms_, spouse_client, s_hp) &&
              s_hp >= 0.0f && s_hp < post_heal_thresh)) {
@@ -19401,7 +19448,12 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         }
     }
     uint32_t ai_player_veh_key = 0u;
-    seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), ai_player_veh_key);
+    if (ps.control_player && ps.control_player != ps.self_player) {
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.control_player), ai_player_veh_key);
+    }
+    if (ai_player_veh_key == 0u) {
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), ai_player_veh_key);
+    }
     WitchRangedAiInput ai_in{};
     ai_in.feature_enabled = cfg.enabled && cfg.enable_witch_combat_magic;
     ai_in.is_married_witch = true;
@@ -19442,7 +19494,8 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
         const float step_dz = dir_z * kFlankDistM;
         float step_dy = 0.0f;
         EngineWorldPosition pl_wpos{};
-        if (seh_read_actor_world_pos_locked(syms_, reinterpret_cast<const uint8_t*>(ps.self_player), pl_wpos)) {
+        const uint8_t* ctrl_pl_w = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
+        if (seh_read_actor_world_pos_locked(syms_, ctrl_pl_w, pl_wpos)) {
             step_dy = std::clamp((pl_wpos.y - sp_cur_wpos.y) * 0.35f, -0.75f, 0.75f);
         }
         const float new_yaw = std::atan2(enemy_dx_m - step_dx, enemy_dz_m - step_dz);
@@ -19941,7 +19994,12 @@ bool SpouseJobsBridge::request_toggle_spouse_ride(uint64_t now_ms) {
     }
 
     uint32_t player_veh_key = 0;
-    seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+    if (ps.control_player && ps.control_player != ps.self_player) {
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.control_player), player_veh_key);
+    }
+    if (player_veh_key == 0u) {
+        seh_read_actor_riding_vehicle(reinterpret_cast<const uint8_t*>(ps.self_player), player_veh_key);
+    }
 
     uint8_t* const* actors = nullptr;
     uint32_t actor_cnt = 0;
@@ -20990,6 +21048,20 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
         if (player_veh_key == 0 || player_veh_key != auto_mounted_vehicle_key_) {
             auto_mounted_spouse_key_ = 0;
             auto_mounted_vehicle_key_ = 0;
+        } else if (auto_mounted_spouse_key_ == spouse_actor_key && spouse_veh_key == 0 &&
+                   last_ride_cmd_ms_ != 0 && now_ms >= last_ride_cmd_ms_ && (now_ms - last_ride_cmd_ms_) >= 3000u) {
+            // Spouse was not confirmed seated on client after 3s (e.g. player was still in mount-up transition);
+            // clear auto_mounted so up to 3 mount retries can seat her cleanly.
+            auto_mounted_spouse_key_ = 0;
+            auto_mounted_vehicle_key_ = 0;
+            if (failed_auto_mount_spouse_key_ == spouse_actor_key &&
+                failed_auto_mount_vehicle_key_ == player_veh_key) {
+                if (auto_mount_fail_count_ < 255u) ++auto_mount_fail_count_;
+            } else {
+                failed_auto_mount_spouse_key_ = spouse_actor_key;
+                failed_auto_mount_vehicle_key_ = player_veh_key;
+                auto_mount_fail_count_ = 1u;
+            }
         }
         if (!cfg.auto_ride_with_player) {
             return;
@@ -21630,7 +21702,15 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     double best_dist_sq = 1e30;
     bool best_same_sector = false;
     EngineWorldPosition self_pos{};
-    const bool has_self_pos = seh_read_actor_world_pos_locked(syms_, ps.self_player, self_pos);
+    const uint8_t* active_player = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
+    const bool has_self_pos = seh_read_actor_world_pos_locked(syms_, active_player, self_pos);
+    uint32_t active_player_key = ps.self_actor_key;
+    if (ps.control_player && ps.control_player != ps.self_player) {
+        uint32_t ckey = 0u;
+        if (seh_read_u32_val(reinterpret_cast<const uint8_t*>(ps.control_player) + 0x60u, ckey) && ckey != 0u) {
+            active_player_key = ckey;
+        }
+    }
 
     InfoMgrView char_view{};
     InfoMgrView npc_view{};
@@ -21752,7 +21832,7 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     }
 
     if (!is_socket_service) {
-        const uint32_t hooked = seh_install_store_buy_sell_vtable_hooks(syms_, ps.self_actor_key, best_spouse.actor_key);
+        const uint32_t hooked = seh_install_store_buy_sell_vtable_hooks(syms_, active_player_key, best_spouse.actor_key);
         spouse_shop_server_stage_bridged_ = dispatch_server_store_stage_bridge(best_spouse.actor_key, true, now_ms);
         last_shop_server_bridge_refresh_ms_ = now_ms;
         nax::Logger::instance().info(
@@ -21780,7 +21860,7 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     // all read the target NPC actor key directly from dlg + 0xC8.
     seh_bind_or_clear_ui_interact_npc_key(syms_, best_spouse.actor_key, true);
     if (!seh_dispatch_open_service_ui(
-            syms_, ps.self_actor_key, best_spouse.actor_key, cached.root_name, cached.child_name, socket_type_cstr)) {
+            syms_, active_player_key, best_spouse.actor_key, cached.root_name, cached.child_name, socket_type_cstr)) {
         seh_bind_or_clear_ui_interact_npc_key(syms_, best_spouse.actor_key, false);
         if (is_socket_service) {
             seh_bind_or_restore_workshop_region_key(syms_, false);
@@ -22637,10 +22717,16 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     auto_mounted_spouse_key_ = 0;
                     auto_mounted_vehicle_key_ = 0;
                 }
-                nax::Logger::instance().warn(
-                    "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X attempt=%u).",
-                    is_mount ? "mount" : "dismount", fb.new_count, fb.detail,
-                    static_cast<unsigned>(is_mount ? auto_mount_fail_count_ : 0u));
+                if (!is_mount && fb.detail == 0x6CA35567u) {
+                    nax::Logger::instance().info(
+                        "SpouseRide: spouse already dismounted on server shard (vehicle=0x%X).",
+                        fb.new_count);
+                } else {
+                    nax::Logger::instance().warn(
+                        "SpouseRide: %s failed on server shard (vehicle=0x%X err=0x%X attempt=%u).",
+                        is_mount ? "mount" : "dismount", fb.new_count, fb.detail,
+                        static_cast<unsigned>(is_mount ? auto_mount_fail_count_ : 0u));
+                }
             }
             continue;
         }
@@ -26052,30 +26138,27 @@ void SpouseJobsBridge::update_wardrobe(
         update_witch_aura_tick(cfg, now_ms);
     }
 
-    if (!cfg.enabled || !cfg.enable_spouse_wardrobe || !syms_.can_customize_spouse_wardrobe()) {
-        if (!wardrobe_cmds.empty()) {
-            nax::Logger::instance().warn(
-                "Wardrobe: dropped %zu UI command(s) because mod or Wardrobe is disabled (enabled=%d wardrobe=%d api=%d).",
-                wardrobe_cmds.size(),
-                cfg.enabled ? 1 : 0,
-                cfg.enable_spouse_wardrobe ? 1 : 0,
-                syms_.can_customize_spouse_wardrobe() ? 1 : 0);
-            snapshot_needs_push = true;
-        }
-        if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 1000u)) {
-            last_wardrobe_snapshot_ms_ = now_ms;
-            publish_wardrobe_snapshot(cfg, true);
-        }
-        return;
+    const bool can_wardrobe = cfg.enabled && cfg.enable_spouse_wardrobe && syms_.can_customize_spouse_wardrobe();
+    if (!can_wardrobe && !wardrobe_cmds.empty()) {
+        nax::Logger::instance().warn(
+            "Wardrobe: dropped %zu UI command(s) because mod or Wardrobe is disabled (enabled=%d wardrobe=%d api=%d).",
+            wardrobe_cmds.size(),
+            cfg.enabled ? 1 : 0,
+            cfg.enable_spouse_wardrobe ? 1 : 0,
+            syms_.can_customize_spouse_wardrobe() ? 1 : 0);
+        wardrobe_cmds.clear();
+        snapshot_needs_push = true;
     }
 
-    if (!wardrobe_catalog_built_) {
-        build_wardrobe_catalog_once();
-    }
-    reload_wardrobe_outfits_if_changed(now_ms);
-    if (wardrobe_outfits_dirty_for_ui_) {
-        snapshot_needs_push = true;
-        wardrobe_outfits_dirty_for_ui_ = false;
+    if (can_wardrobe) {
+        if (!wardrobe_catalog_built_) {
+            build_wardrobe_catalog_once();
+        }
+        reload_wardrobe_outfits_if_changed(now_ms);
+        if (wardrobe_outfits_dirty_for_ui_) {
+            snapshot_needs_push = true;
+            wardrobe_outfits_dirty_for_ui_ = false;
+        }
     }
 
     // 0. Detect protagonist switches (Kliff <-> Damiane <-> Oongka) and clear stale spouse UI tracking
@@ -26130,8 +26213,8 @@ void SpouseJobsBridge::update_wardrobe(
             }
         }
     }
-    if (found_spouse) {
-        found_spouse = seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
+    if (found_spouse && can_wardrobe) {
+        seh_resolve_actor_part_mgr(spouse.spouse_actor, part_mgr);
     }
 
     if (!found_spouse) {
@@ -26194,6 +26277,14 @@ void SpouseJobsBridge::update_wardrobe(
         }
         wardrobe_last_spouse_name_ = std::move(pretty);
         snapshot_needs_push = true;
+    }
+
+    if (!can_wardrobe || !part_mgr) {
+        if (snapshot_needs_push || (wardrobe_overlay_.is_visible() && (now_ms - last_wardrobe_snapshot_ms_) >= 1000u)) {
+            last_wardrobe_snapshot_ms_ = now_ms;
+            publish_wardrobe_snapshot(cfg, true);
+        }
+        return;
     }
 
     snapshot_spouse_vanilla_parts_once(part_mgr, spouse.spouse_char_idx);

@@ -983,12 +983,12 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
     WitchSpellVfxSet out{};
     if (kind == WitchSpellKind::Heal || kind == WitchSpellKind::Buff) {
         // Golden restorative / protective burst in hands -> traveling mote -> radiant heal/shield burst.
-        // Avoid infinite _switch_01 keys (1000097) in free world space so no spell aura lingers after combat.
-        out.conjure_key = 1000578u;           // fx_glow_aura_b_aura1
+        // Avoid infinite looping aura keys (1000097, 1000578) in free world space so no spell aura lingers after combat.
+        out.conjure_key = 1000523u;           // fx_cc_heal_b_gpu3 (finite radiant burst)
         out.conjure_secondary_key = 1000523u; // fx_cc_heal_b_gpu3
-        out.projectile_key = 1000578u;        // fx_glow_aura_b_aura1
-        out.impact_key = (kind == WitchSpellKind::Heal) ? 1000523u : 1000578u;
-        out.impact_secondary_key = (kind == WitchSpellKind::Heal) ? 1000578u : 1000523u;
+        out.projectile_key = 1000523u;        // fx_cc_heal_b_gpu3
+        out.impact_key = 1000523u;            // fx_cc_heal_b_gpu3
+        out.impact_secondary_key = 1000523u;  // fx_cc_heal_b_gpu3
         out.conjure_scale = 1.15f;
         out.projectile_scale = 1.05f;
         out.impact_scale = 1.45f;
@@ -1001,7 +1001,7 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
     switch (school) {
         case WitchSchool::Power: // Areciel: Fire / Flame / Meteor
             out.conjure_key = 1000343u;           // fx_fire_cast_a_cast2
-            out.conjure_secondary_key = 1002031u; // fx_firearrow_casting_charge_lv3
+            out.conjure_secondary_key = 1000343u; // fx_fire_cast_a_cast2 (avoid looping _casting_charge keys)
             out.projectile_key = alt ? 1001361u : 1000463u; // fx_gimmick_lava_bomb_01 / fx_fire_projectile_c_arrow01
             out.impact_key = 1000513u;            // fx_flamemyurdin_exp_a_exp2
             out.impact_secondary_key = 1001947u;  // fx_mechanic_exp_a_fire2
@@ -1013,10 +1013,10 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
 
         case WitchSchool::Wisdom: // Elowen: Frost & Lightning
             if (is_aoe || alt) {
-                // Frost conjure -> crystalline ice surge -> shatter + frost ring explosion (zero ground-candle orbs).
-                out.conjure_key = 1001039u;           // fx_icearrow_casting_charge
+                // Frost conjure -> crystalline ice surge -> shatter + frost ring explosion (zero looping charge/orb keys).
+                out.conjure_key = 1000379u;           // fx_gimmick_troll_ring_a_ice1 (finite frost ring)
                 out.conjure_secondary_key = 1000523u; // fx_cc_heal_b_gpu3 (frost mist wisps)
-                out.projectile_key = 1001039u;        // fx_icearrow_casting_charge
+                out.projectile_key = 1001616u;        // fx_gimmick_break_c_ice_break2 (finite ice shard burst)
                 out.impact_key = 1001616u;            // fx_gimmick_break_c_ice_break2
                 out.impact_secondary_key = 1000379u;  // fx_gimmick_troll_ring_a_ice1
                 out.conjure_scale = 1.25f;
@@ -1038,10 +1038,10 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
             break;
 
         case WitchSchool::Goodness: // Bari: Wind / Storm
-            // Avoid infinite looping fx_tornado_cast_a_tornado7 (1002057) which sticks to Bari and follows the player indefinitely.
-            out.conjure_key = 1001990u;           // fx_windarrow_casting_charge
+            // Avoid infinite looping fx_tornado_cast_a_tornado7 (1002057) and looping fx_windarrow_casting_charge (1001990).
+            out.conjure_key = 1001676u;           // fx_lightning_cast_b_cast2 (finite storm cast)
             out.conjure_secondary_key = 1001080u; // fx_tornado_exp_c_wind1 (finite wind burst)
-            out.projectile_key = 1001990u;        // fx_windarrow_casting_charge (finite wind gust)
+            out.projectile_key = 1001080u;        // fx_tornado_exp_c_wind1 (finite wind gust)
             out.impact_key = 1001080u;            // fx_tornado_exp_c_wind1
             out.impact_secondary_key = 1001294u;  // fx_tornado_exp_b_karanda1_pc
             out.conjure_scale = 1.35f;

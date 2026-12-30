@@ -2229,14 +2229,29 @@ TEST_CASE(witch_spell_vfx_keys_and_four_stage_timing_cover_all_schools) {
     REQUIRE(wis_bolt.impact_key != wis_ice.impact_key);
 
     const auto heal = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Wisdom, nax::sj::WitchSpellKind::Heal, 0u);
-    REQUIRE(heal.conjure_key == 1000578u);
+    const auto buff = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Goodness, nax::sj::WitchSpellKind::Buff, 0u);
+    REQUIRE(heal.conjure_key == 1000523u);
     REQUIRE(heal.impact_key == 1000523u);
+    REQUIRE(buff.conjure_key == 1000523u && buff.projectile_key == 1000523u && buff.impact_key == 1000523u);
 
-    // Bari (Goodness) must never use the infinite looping tornado cast effect (1002057).
-    const auto bari_s = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Goodness, nax::sj::WitchSpellKind::SingleTarget, 0u);
-    const auto bari_a = nax::sj::select_witch_vfx_keys_for_school(nax::sj::WitchSchool::Goodness, nax::sj::WitchSpellKind::AoE, 1u);
-    REQUIRE(bari_s.conjure_key != 1002057u && bari_s.conjure_secondary_key != 1002057u && bari_s.projectile_key != 1002057u);
-    REQUIRE(bari_a.conjure_key != 1002057u && bari_a.conjure_secondary_key != 1002057u && bari_a.projectile_key != 1002057u);
+    // No Witch school or support spell may emit infinite looping aura/charge effects (1000578, 1002057, 1001990, 1002031, 1001039).
+    auto is_forbidden_loop_vfx = [](uint32_t k) {
+        return k == 1000578u || k == 1002057u || k == 1001990u || k == 1002031u || k == 1001039u;
+    };
+    for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
+                              nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {
+        for (const auto kind : {nax::sj::WitchSpellKind::SingleTarget, nax::sj::WitchSpellKind::AoE,
+                                nax::sj::WitchSpellKind::Heal, nax::sj::WitchSpellKind::Buff}) {
+            for (uint32_t v = 0u; v < 2u; ++v) {
+                const auto fx = nax::sj::select_witch_vfx_keys_for_school(school, kind, v);
+                REQUIRE(!is_forbidden_loop_vfx(fx.conjure_key));
+                REQUIRE(!is_forbidden_loop_vfx(fx.conjure_secondary_key));
+                REQUIRE(!is_forbidden_loop_vfx(fx.projectile_key));
+                REQUIRE(!is_forbidden_loop_vfx(fx.impact_key));
+                REQUIRE(!is_forbidden_loop_vfx(fx.impact_secondary_key));
+            }
+        }
+    }
 
     // 2. Travel duration clamps cleanly for degenerate, close, mid, and far ranges.
     REQUIRE(nax::sj::compute_witch_spell_travel_ms(-5.0f) == 320u);
