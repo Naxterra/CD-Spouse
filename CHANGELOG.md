@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.8] - 2026-12-30
+
+### Fixed
+- Fixed permanent black smoke and floating rock clouds lingering indefinitely after Lyseleah (`Modesty`) combat casts by replacing the infinite looping projectile effect `1001421` (`fx_object_projectile_c_hexe1`) with finite one-shot effects (`1001676` + `1000052` + `1001339`).
+- Replaced the only remaining `_projectile_` spell VFX key across all schools (`1000463` `fx_fire_projectile_c_arrow01` on `Power` / Areciel) with finite `1000343` (`fx_fire_cast_a_cast2`), and added both `1001421` and `1000463` to the unit test forbidden looping VFX guard.
+
 ## [2.4.7] - 2026-12-30
 
 ### Fixed

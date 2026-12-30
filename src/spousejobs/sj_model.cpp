@@ -1004,7 +1004,7 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
         case WitchSchool::Power: // Areciel: Fire / Flame / Meteor
             out.conjure_key = 1000343u;           // fx_fire_cast_a_cast2
             out.conjure_secondary_key = 1000343u; // fx_fire_cast_a_cast2 (avoid looping _casting_charge keys)
-            out.projectile_key = alt ? 1001361u : 1000463u; // fx_gimmick_lava_bomb_01 / fx_fire_projectile_c_arrow01
+            out.projectile_key = alt ? 1001361u : 1000343u; // fx_gimmick_lava_bomb_01 / fx_fire_cast_a_cast2 (avoid looping _projectile_ keys)
             out.impact_key = 1000513u;            // fx_flamemyurdin_exp_a_exp2
             out.impact_secondary_key = 1001947u;  // fx_mechanic_exp_a_fire2
             out.conjure_scale = 1.38f;
@@ -1054,11 +1054,11 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
 
         case WitchSchool::Modesty: // Lyseleah: Abyss / Witch (Hexe)
         default:
-            // Avoid infinite looping _wait1 (1001353), giant cube-cloud _casting (1001054), and heavy boss _exp5_big (1000135).
-            out.conjure_key = 1001421u;           // fx_object_projectile_c_hexe1
-            out.conjure_secondary_key = 1001676u; // fx_lightning_cast_b_cast2 (violet/abyssal spark)
-            out.projectile_key = 1001421u;        // fx_object_projectile_c_hexe1
-            out.impact_key = 1001339u;            // fx_blackhole_exp_a_exp1
+            // Avoid infinite looping _wait1 (1001353), cube-cloud _casting (1001054), looping Hexe black-smoke/rock _projectile_ (1001421), and boss _exp5_big (1000135).
+            out.conjure_key = 1001676u;           // fx_lightning_cast_b_cast2 (finite violet/abyssal cast)
+            out.conjure_secondary_key = 1000052u; // CC_Shock_Hit2 (finite abyssal spark)
+            out.projectile_key = 1001676u;        // fx_lightning_cast_b_cast2 (finite bolt)
+            out.impact_key = 1001339u;            // fx_blackhole_exp_a_exp1 (finite abyss detonation)
             out.impact_secondary_key = 1001339u;  // fx_blackhole_exp_a_exp1
             out.conjure_scale = 0.95f;
             out.projectile_scale = is_aoe ? 1.05f : 0.95f;
