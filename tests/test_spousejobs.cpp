@@ -2235,9 +2235,10 @@ TEST_CASE(witch_spell_vfx_keys_and_four_stage_timing_cover_all_schools) {
     REQUIRE(heal.impact_key == 1000523u);
     REQUIRE(buff.conjure_key == 1000523u && buff.projectile_key == 1000523u && buff.impact_key == 1000523u);
 
-    // No Witch school or support spell may emit infinite looping aura/charge effects (1000578, 1002057, 1001990, 1002031, 1001039).
+    // No Witch school or support spell may emit infinite looping aura/charge/tornado effects (1000578, 1002057, 1001990, 1002031, 1001039, 1001080, 1001294).
     auto is_forbidden_loop_vfx = [](uint32_t k) {
-        return k == 1000578u || k == 1002057u || k == 1001990u || k == 1002031u || k == 1001039u;
+        return k == 1000578u || k == 1002057u || k == 1001990u || k == 1002031u ||
+               k == 1001039u || k == 1001080u || k == 1001294u;
     };
     for (const auto school : {nax::sj::WitchSchool::Power, nax::sj::WitchSchool::Wisdom,
                               nax::sj::WitchSchool::Goodness, nax::sj::WitchSchool::Modesty}) {

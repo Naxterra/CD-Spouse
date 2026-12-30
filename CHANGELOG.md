@@ -2,6 +2,13 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.5] - 2026-12-30
+
+### Fixed
+- Stripped trailing internal numeric NPC IDs (such as `200010254`) and `_Store` / `_Shop` tags from both the Hub title and banter speaker labels via a shared `clean_npc_display_name` helper.
+- Removed the remaining tornado VFX keys (`1001080`, `1001294`) from Bari (`Goodness`) in favor of verified finite storm/radiant effects (`1001676`, `1000523`, `1000681`, `1000052`), and excluded modded `ElementalImbue_*` skills from `score_witch_offense_skill`.
+- Fixed an infinite 3-second Wyvern co-riding retry and `RideStart` banter loop by only resetting `auto_mount_fail_count_` once the client confirms `spouse_veh_key == player_veh_key` (capping failed mount retries at 3 per vehicle).
+
 ## [2.4.4] - 2026-12-30
 
 ### Fixed

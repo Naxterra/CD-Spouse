@@ -146,7 +146,8 @@ int score_witch_offense_skill(WitchSchool school, std::string_view skill_name) n
         return 0;
     }
     const std::string s(skill_name);
-    if (contains_ci(s, "buff") || contains_ci(s, "heal") || contains_ci(s, "recovery") || contains_ci(s, "shield")) {
+    if (contains_ci(s, "buff") || contains_ci(s, "heal") || contains_ci(s, "recovery") ||
+        contains_ci(s, "shield") || contains_ci(s, "imbue")) {
         return 0;
     }
     switch (school) {
@@ -206,7 +207,8 @@ int score_witch_aoe_skill(WitchSchool school, std::string_view skill_name) noexc
         return 0;
     }
     const std::string s(skill_name);
-    if (contains_ci(s, "buff") || contains_ci(s, "heal") || contains_ci(s, "recovery") || contains_ci(s, "shield")) {
+    if (contains_ci(s, "buff") || contains_ci(s, "heal") || contains_ci(s, "recovery") ||
+        contains_ci(s, "shield") || contains_ci(s, "imbue")) {
         return 0;
     }
     const bool has_area_hint =
@@ -1037,13 +1039,13 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
             }
             break;
 
-        case WitchSchool::Goodness: // Bari: Wind / Storm
-            // Avoid infinite looping fx_tornado_cast_a_tornado7 (1002057) and looping fx_windarrow_casting_charge (1001990).
+        case WitchSchool::Goodness: // Bari: Storm / Restoration
+            // Avoid all tornado keys (1002057, 1001080, 1001294) and looping charge keys (1001990) which can linger in world space.
             out.conjure_key = 1001676u;           // fx_lightning_cast_b_cast2 (finite storm cast)
-            out.conjure_secondary_key = 1001080u; // fx_tornado_exp_c_wind1 (finite wind burst)
-            out.projectile_key = 1001080u;        // fx_tornado_exp_c_wind1 (finite wind gust)
-            out.impact_key = 1001080u;            // fx_tornado_exp_c_wind1
-            out.impact_secondary_key = 1001294u;  // fx_tornado_exp_b_karanda1_pc
+            out.conjure_secondary_key = 1000523u; // fx_cc_heal_b_gpu3 (finite radiant mist)
+            out.projectile_key = 1001676u;        // fx_lightning_cast_b_cast2 (finite storm bolt)
+            out.impact_key = 1000681u;            // fx_lightning_exp_d_exp5 (finite storm burst)
+            out.impact_secondary_key = 1000052u;  // CC_Shock_Hit2 (finite shock flash)
             out.conjure_scale = 1.35f;
             out.projectile_scale = is_aoe ? 1.50f : 1.35f;
             out.impact_scale = is_aoe ? 1.68f : 1.45f;

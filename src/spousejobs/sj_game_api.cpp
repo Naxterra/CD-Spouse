@@ -21044,6 +21044,11 @@ void SpouseJobsBridge::update_spouse_combat_and_mount(const SpouseJobsConfig& cf
             seh_read_actor_riding_vehicle(spouse_client, spouse_veh_key);
             if (spouse_veh_key != 0) {
                 spouse_mounted_vehicle_key_ = spouse_veh_key;
+                if (spouse_veh_key == player_veh_key) {
+                    failed_auto_mount_spouse_key_ = 0;
+                    failed_auto_mount_vehicle_key_ = 0;
+                    auto_mount_fail_count_ = 0;
+                }
             }
         }
         if (player_veh_key != failed_auto_mount_vehicle_key_) {
@@ -22678,9 +22683,11 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             const bool is_mount = (fb.primary_key != 0);
             if (fb.status == 1) {
                 spouse_mounted_vehicle_key_ = is_mount ? fb.new_count : 0u;
-                failed_auto_mount_spouse_key_ = 0;
-                failed_auto_mount_vehicle_key_ = 0;
-                auto_mount_fail_count_ = 0;
+                if (!is_mount) {
+                    failed_auto_mount_spouse_key_ = 0;
+                    failed_auto_mount_vehicle_key_ = 0;
+                    auto_mount_fail_count_ = 0;
+                }
                 if (is_mount) {
                     auto_mounted_spouse_key_ = fb.actor_key;
                     auto_mounted_vehicle_key_ = fb.new_count;
