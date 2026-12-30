@@ -955,6 +955,8 @@ private:
     uint64_t last_witch_magic_ms_ = 0;
     uint64_t last_witch_magic_attempt_ms_ = 0;
     uint64_t last_witch_heal_ms_ = 0;
+    uint32_t last_witch_seen_actor_key_ = 0;
+    uint64_t last_witch_seen_ms_ = 0;
     uint64_t last_witch_buff_ms_ = 0;
     uint64_t last_witch_skip_log_ms_ = 0;
     bool witch_combat_stance_active_ = false;

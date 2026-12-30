@@ -1467,27 +1467,27 @@ WitchCombatAnimWeights evaluate_witch_combat_anim(
             c_l_fing = -0.60f * g + 0.34f * r;
             c_r_fing = -0.60f * g + 0.34f * r;
         } else {
-            // RadiantBlessing (Heal / Buff): graceful +0.52m levitating rise -> wide protective benediction toward Kliff.
+            // RadiantBlessing (Heal / Buff): stay grounded with a natural forward blessing gesture (no hovering or wide T-pose arms).
             const float g = out.gather;
             const float r = out.release;
 
-            c_root_fwd = 0.12f * r;
-            c_root_up = 0.52f * std::max(g, r);
-            c_torso_pitch = -0.20f * r + 0.08f * g;
-            c_head_pitch = 0.18f * r;
-            c_clav_l = 0.30f * r;
-            c_clav_r = 0.30f * r;
+            c_root_fwd = 0.04f * r;
+            c_root_up = 0.0f;
+            c_torso_pitch = -0.06f * r + 0.04f * g;
+            c_head_pitch = 0.08f * r;
+            c_clav_l = 0.12f * r;
+            c_clav_r = 0.12f * r;
 
-            const float fwd_d = lerp_f(0.24f, 0.52f, r);
-            const float lat_d = lerp_f(0.08f, 0.48f, r);
-            const float up_d  = lerp_f(0.14f, 0.44f, r);
+            const float fwd_d = lerp_f(0.22f, 0.36f, r);
+            const float lat_d = lerp_f(0.08f, 0.22f, r);
+            const float up_d  = lerp_f(0.08f, 0.22f, r);
             c_lf = fwd_d; c_ll = lat_d;  c_lu = up_d;
             c_rf = fwd_d; c_rl = -lat_d; c_ru = up_d;
-            c_lw = 0.96f; c_rw = 0.96f;
-            c_l_wrist = 0.56f * r;
-            c_r_wrist = 0.56f * r;
-            c_l_fing = -0.52f * g + 0.32f * r;
-            c_r_fing = -0.52f * g + 0.32f * r;
+            c_lw = 0.92f; c_rw = 0.92f;
+            c_l_wrist = 0.42f * r;
+            c_r_wrist = 0.42f * r;
+            c_l_fing = -0.45f * g + 0.28f * r;
+            c_r_fing = -0.45f * g + 0.28f * r;
         }
 
         const float a = out.cast_env;

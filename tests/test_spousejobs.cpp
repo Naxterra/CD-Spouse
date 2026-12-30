@@ -2191,10 +2191,11 @@ TEST_CASE(witch_combat_anim_evaluates_stance_fade_cast_phases_and_finger_splay) 
     REQUIRE(dual_b1.l_hand_fwd >= 0.45f && dual_b1.torso_yaw_rad < -0.20f);
     REQUIRE(dual_b2.r_hand_fwd >= 0.45f && dual_b2.torso_yaw_rad > 0.20f);
 
-    // RadiantBlessing opens both palms forward cleanly.
+    // RadiantBlessing stays grounded and opens both palms forward cleanly.
     const auto bless = nax::sj::evaluate_witch_combat_anim(
         true, 10000ull, 0ull, true, 11000ull, 1950u, 12150ull, nax::sj::WitchCastStyle::RadiantBlessing);
-    REQUIRE(bless.l_hand_fwd > 0.40f && bless.r_hand_fwd > 0.40f);
+    REQUIRE(bless.l_hand_fwd > 0.25f && bless.r_hand_fwd > 0.25f);
+    REQUIRE(bless.root_up_m <= 0.05f);
     REQUIRE(bless.l_finger_angle > 0.08f && bless.r_finger_angle > 0.08f);
 
     // 4. Cast expires cleanly at duration_ms while stance remains active; exiting combat fades stance back to zero.

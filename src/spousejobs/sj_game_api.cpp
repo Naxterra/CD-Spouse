@@ -19393,9 +19393,15 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
             }
         }
     }
+    if (spouse_actor_key != 0u && spouse_actor_key != last_witch_seen_actor_key_) {
+        last_witch_seen_actor_key_ = spouse_actor_key;
+        last_witch_seen_ms_ = now_ms;
+    }
+    const bool spawn_settle_ready = (last_witch_seen_ms_ == 0u) ||
+        (now_ms >= last_witch_seen_ms_ && (now_ms - last_witch_seen_ms_) >= 6000u);
     bool need_post_fight_heal = false;
     const float post_heal_thresh = static_cast<float>(lstats.heal_threshold_pct) / 100.0f;
-    if (!has_live_enemies && spouse_client != nullptr && cast_cd_ready && attempt_ready &&
+    if (!has_live_enemies && spouse_client != nullptr && spawn_settle_ready && cast_cd_ready && attempt_ready &&
         (last_witch_heal_ms_ == 0 || (now_ms >= last_witch_heal_ms_ && (now_ms - last_witch_heal_ms_) >= 10000u))) {
         float p_hp = -1.0f;
         float s_hp = -1.0f;
