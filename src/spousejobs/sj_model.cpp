@@ -991,9 +991,9 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
         out.projectile_key = 1000523u;        // fx_cc_heal_b_gpu3
         out.impact_key = 1000523u;            // fx_cc_heal_b_gpu3
         out.impact_secondary_key = 1000523u;  // fx_cc_heal_b_gpu3
-        out.conjure_scale = 1.15f;
-        out.projectile_scale = 1.05f;
-        out.impact_scale = 1.45f;
+        out.conjure_scale = 0.85f;
+        out.projectile_scale = 0.68f;
+        out.impact_scale = 1.05f;
         out.arc_height_m = 0.55f;
         return out;
     }
@@ -1054,15 +1054,15 @@ WitchSpellVfxSet select_witch_vfx_keys_for_school(
 
         case WitchSchool::Modesty: // Lyseleah: Abyss / Witch (Hexe)
         default:
-            // Avoid infinite looping _wait1 (1001353) and giant persistent cube-cloud _casting (1001054) keys.
+            // Avoid infinite looping _wait1 (1001353), giant cube-cloud _casting (1001054), and heavy boss _exp5_big (1000135).
             out.conjure_key = 1001421u;           // fx_object_projectile_c_hexe1
             out.conjure_secondary_key = 1001676u; // fx_lightning_cast_b_cast2 (violet/abyssal spark)
             out.projectile_key = 1001421u;        // fx_object_projectile_c_hexe1
             out.impact_key = 1001339u;            // fx_blackhole_exp_a_exp1
-            out.impact_secondary_key = is_aoe ? 1000135u : 1001339u; // fx_blackhole_exp_a_exp5_big
-            out.conjure_scale = 1.15f;
-            out.projectile_scale = is_aoe ? 1.40f : 1.25f;
-            out.impact_scale = is_aoe ? 1.55f : 1.38f;
+            out.impact_secondary_key = 1001339u;  // fx_blackhole_exp_a_exp1
+            out.conjure_scale = 0.95f;
+            out.projectile_scale = is_aoe ? 1.05f : 0.95f;
+            out.impact_scale = is_aoe ? 1.18f : 1.05f;
             out.arc_height_m = 0.35f;
             break;
     }

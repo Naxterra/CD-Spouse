@@ -18763,9 +18763,14 @@ void SpouseJobsBridge::step_active_witch_spell_vfx(
             }
         }
 
+        const uint64_t proj_step_ms =
+            (active_witch_spell_.kind == WitchSpellKind::Heal ||
+             active_witch_spell_.kind == WitchSpellKind::Buff)
+                ? 220u
+                : 110u;
         if (active_witch_spell_.last_proj_step_ms == 0u ||
             (now_ms >= active_witch_spell_.last_proj_step_ms &&
-             (now_ms - active_witch_spell_.last_proj_step_ms) >= 60u)) {
+             (now_ms - active_witch_spell_.last_proj_step_ms) >= proj_step_ms)) {
             const Vec3 p0{
                 active_witch_spell_.launch_pos[0],
                 active_witch_spell_.launch_pos[1],
@@ -19089,7 +19094,7 @@ void SpouseJobsBridge::update_witch_aura_tick(const SpouseJobsConfig& cfg, uint6
     in.effective_school = effective_school;
     in.spouse_present = (spouse_client != nullptr && spouse_actor_key != 0u);
     in.in_combat = has_live_enemies || jealous_flare;
-    in.is_casting = active_witch_spell_.active;
+    in.is_casting = active_witch_spell_.active && has_live_enemies;
     in.is_stationary_idle = is_stationary_idle;
     in.suppressed_cutscene = cutscene_suppressed_;
     in.suppressed_riding = suppressed_riding;
@@ -19407,12 +19412,11 @@ void SpouseJobsBridge::step_witch_ranged_ai_fast(const SpouseJobsConfig& cfg, ui
     if (!has_live_enemies && spouse_client != nullptr && spawn_settle_ready && cast_cd_ready && attempt_ready &&
         (last_witch_heal_ms_ == 0 || (now_ms >= last_witch_heal_ms_ && (now_ms - last_witch_heal_ms_) >= 10000u))) {
         float p_hp = -1.0f;
-        float s_hp = -1.0f;
         const uint8_t* ctrl_hp_p = reinterpret_cast<const uint8_t*>(ps.control_player ? ps.control_player : ps.self_player);
-        if ((seh_read_actor_hp_ratio(syms_, ctrl_hp_p, p_hp) &&
-             p_hp >= 0.0f && p_hp < post_heal_thresh) ||
-            (seh_read_actor_hp_ratio(syms_, spouse_client, s_hp) &&
-             s_hp >= 0.0f && s_hp < post_heal_thresh)) {
+        // Only check the active player's HP out of combat: married spouses carry Passive_Immune_Damage and
+        // Active_Recovery_HP targets the player, so checking spouse s_hp causes an infinite post-fight heal loop.
+        if (seh_read_actor_hp_ratio(syms_, ctrl_hp_p, p_hp) &&
+            p_hp >= 0.0f && p_hp < post_heal_thresh) {
             need_post_fight_heal = true;
         }
     }
@@ -22186,7 +22190,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             }
         }
         if (spouse_shop_session_active_ && spouse_shop_seen_open_ && spouse_shop_has_open_pos_ &&
-            now_ms >= spouse_shop_opened_ms_ && (now_ms - spouse_shop_opened_ms_) >= 400u) {
+            now_ms >= spouse_shop_opened_ms_ && (now_ms - spouse_shop_opened_ms_) >= 250u) {
             RawPlayerState move_ps{};
             if (seh_read_player_state(syms_, move_ps) && move_ps.ready) {
                 const uint8_t* active_p = reinterpret_cast<const uint8_t*>(
@@ -22199,7 +22203,7 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                     const float dz = (static_cast<float>(cur_pos.sector_z) - static_cast<float>(spouse_shop_open_sz_)) * 1000.0f +
                         (cur_pos.z - spouse_shop_open_z_);
                     const float dist_sq = dx * dx + dy * dy + dz * dz;
-                    if (dist_sq > (0.35f * 0.35f)) {
+                    if (dist_sq > (0.20f * 0.20f)) {
                         exit_spouse_shop_session(true);
                         nax::Logger::instance().info(
                             "OpenSpouseService: player moved away from shop (%.2fm); closed native view '%s' and exited Store UIMode.",

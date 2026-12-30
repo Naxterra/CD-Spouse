@@ -2,6 +2,13 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.7] - 2026-12-30
+
+### Fixed
+- Fixed an endless out-of-combat Witch heal and aura loop where `need_post_fight_heal` kept triggering every 10 seconds when a spouse's own HP read below threshold (`Active_Recovery_HP` targets the player while married spouses carry `Passive_Immune_Damage`). Out-of-combat post-fight heals now check only the active player's HP, and `CombatOnly` auras no longer flare on out-of-combat heals.
+- Toned down Lyseleah (`Modesty`) and Heal/Buff spell VFX density and scale by replacing `1000135` (`fx_blackhole_exp_a_exp5_big`) with `1001339` (`fx_blackhole_exp_a_exp1`), lowering Modesty/Heal VFX scales, and spacing projectile travel pulses (`220ms` for Heal/Buff, `110ms` for combat bolts).
+- Tightened the gamepad shop-exit movement fallback from `400ms / 0.35m` to `250ms / 0.20m` so non-XInput controllers exit spouse shops faster.
+
 ## [2.4.6] - 2026-12-30
 
 ### Fixed
