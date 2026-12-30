@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.6] - 2026-12-30
+
+### Fixed
+- Fixed spouse shop menus staying stuck on screen after exiting with a gamepad (`B` / `Circle`), which could also crash the game when summoning a horse while the synthetic store stage bridge remained active. The shop session now closes cleanly when Store UIMode exits, when the player moves more than `0.35m` away, or on XInput `B` / keyboard `ESC`.
+- Fixed `spouse_shop_self_actor_key_` using Kliff's actor key instead of the active protagonist's actor key when hiding the store view for Damiane and Oongka.
+
 ## [2.4.5] - 2026-12-30
 
 ### Fixed

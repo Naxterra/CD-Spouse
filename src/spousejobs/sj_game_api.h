@@ -834,9 +834,17 @@ private:
     std::string active_service_child_name_;
     bool spouse_shop_session_active_ = false;
     bool spouse_shop_seen_open_ = false;
+    bool spouse_shop_seen_store_mode_ = false;
     uint64_t spouse_shop_opened_ms_ = 0;
     bool spouse_shop_esc_was_down_ = false;
+    bool spouse_shop_b_was_down_ = false;
     uint64_t spouse_shop_esc_pressed_ms_ = 0;
+    bool spouse_shop_has_open_pos_ = false;
+    float spouse_shop_open_x_ = 0.0f;
+    float spouse_shop_open_y_ = 0.0f;
+    float spouse_shop_open_z_ = 0.0f;
+    int16_t spouse_shop_open_sx_ = 0;
+    int16_t spouse_shop_open_sz_ = 0;
     bool last_open_shop_mode_ok_ = false;
     bool last_open_shop_view_ok_ = false;
     uint32_t spouse_shop_self_actor_key_ = 0;

@@ -14456,6 +14456,9 @@ void SpouseJobsBridge::reset_world_session_state() noexcept {
     active_service_root_name_.clear();
     active_service_child_name_.clear();
     spouse_shop_self_actor_key_ = 0;
+    spouse_shop_seen_store_mode_ = false;
+    spouse_shop_b_was_down_ = false;
+    spouse_shop_has_open_pos_ = false;
     wardrobe_auto_applied_actor_key_ = 0;
     wardrobe_boots_reassert_actor_key_ = 0;
     wardrobe_boots_reassert_due_ms_ = 0;
@@ -21612,6 +21615,50 @@ bool SpouseJobsBridge::request_open_spouse_shop(const SpouseJobsConfig& cfg, uin
     return request_open_spouse_service(SpouseServiceKind::BuyShop, cfg, now_ms);
 }
 
+namespace {
+
+struct MinimalXInputGamepad {
+    uint16_t wButtons;
+    uint8_t bLeftTrigger;
+    uint8_t bRightTrigger;
+    int16_t sThumbLX;
+    int16_t sThumbLY;
+    int16_t sThumbRX;
+    int16_t sThumbRY;
+};
+struct MinimalXInputState {
+    uint32_t dwPacketNumber;
+    MinimalXInputGamepad Gamepad;
+};
+using FnXInputGetState = uint32_t(WINAPI*)(uint32_t dwUserIndex, MinimalXInputState* pState);
+
+bool xinput_gamepad_b_down() noexcept {
+    static std::atomic<int> s_init{0};
+    static FnXInputGetState s_fn = nullptr;
+    if (s_init.load(std::memory_order_acquire) == 0) {
+        HMODULE mod = LoadLibraryW(L"xinput1_4.dll");
+        if (!mod) mod = LoadLibraryW(L"xinput1_3.dll");
+        if (!mod) mod = LoadLibraryW(L"xinput9_1_0.dll");
+        if (mod) {
+            s_fn = reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState"));
+        }
+        s_init.store(1, std::memory_order_release);
+    }
+    if (!s_fn) {
+        return false;
+    }
+    constexpr uint16_t kXInputGamepadB = 0x2000u;
+    for (uint32_t idx = 0; idx < 4u; ++idx) {
+        MinimalXInputState st{};
+        if (s_fn(idx, &st) == 0u && (st.Gamepad.wButtons & kXInputGamepadB) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const SpouseJobsConfig& cfg, uint64_t now_ms) {
     if (witch_swap_state_.phase != WitchCombatSwapPhase::Idle) {
         force_abort_witch_combat_swap(true, now_ms);
@@ -21908,10 +21955,18 @@ bool SpouseJobsBridge::request_open_spouse_service(SpouseServiceKind kind, const
     active_service_child_name_ = cached.child_name;
     spouse_shop_session_active_ = true;
     spouse_shop_seen_open_ = false;
+    spouse_shop_seen_store_mode_ = false;
     spouse_shop_opened_ms_ = now_ms;
     spouse_shop_esc_was_down_ = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    spouse_shop_b_was_down_ = xinput_gamepad_b_down();
     spouse_shop_esc_pressed_ms_ = 0;
-    spouse_shop_self_actor_key_ = ps.self_actor_key;
+    spouse_shop_has_open_pos_ = has_self_pos;
+    spouse_shop_open_x_ = self_pos.x;
+    spouse_shop_open_y_ = self_pos.y;
+    spouse_shop_open_z_ = self_pos.z;
+    spouse_shop_open_sx_ = self_pos.sector_x;
+    spouse_shop_open_sz_ = self_pos.sector_z;
+    spouse_shop_self_actor_key_ = active_player_key;
     spouse_shop_bound_actor_key_ = best_spouse.actor_key;
     pending_open_shop_audit_ = true;
     pending_open_shop_audit_after_ms_ = now_ms + 300u;
@@ -22039,6 +22094,9 @@ void SpouseJobsBridge::exit_spouse_shop_session(bool force_close_view, bool allo
     last_shop_server_bridge_refresh_ms_ = 0;
     spouse_shop_session_active_ = false;
     spouse_shop_seen_open_ = false;
+    spouse_shop_seen_store_mode_ = false;
+    spouse_shop_b_was_down_ = false;
+    spouse_shop_has_open_pos_ = false;
     spouse_shop_esc_pressed_ms_ = 0;
     if (force_close_view && !active_service_root_name_.empty()) {
         if (!active_service_child_name_.empty() && spouse_shop_self_actor_key_ != 0) {
@@ -22109,6 +22167,9 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
             const bool view_live = audit.view_open ||
                 (audit.root_active != 0 &&
                  ((audit.view_flags_27c & 0x0300u) != 0 || (audit.panel_vis != 0 && audit.panel_hid == 0)));
+            if (audit.root_mode == 5u) {
+                spouse_shop_seen_store_mode_ = true;
+            }
             if (view_live) {
                 spouse_shop_seen_open_ = true;
             } else if (spouse_shop_seen_open_) {
@@ -22116,18 +22177,51 @@ void SpouseJobsBridge::drain_server_feedback(const SpouseJobsConfig& cfg, uint64
                 nax::Logger::instance().info("OpenSpouseService: native view '%s' closed; exited Store UIMode cleanly.",
                     active_service_root_name_.c_str());
             }
+            if (spouse_shop_session_active_ && spouse_shop_seen_store_mode_ && audit.root_mode != 5u) {
+                exit_spouse_shop_session(true);
+                nax::Logger::instance().info(
+                    "OpenSpouseService: UIMode left Store (rootMode=%u); closed native view '%s' cleanly.",
+                    static_cast<unsigned>(audit.root_mode),
+                    active_service_root_name_.c_str());
+            }
+        }
+        if (spouse_shop_session_active_ && spouse_shop_seen_open_ && spouse_shop_has_open_pos_ &&
+            now_ms >= spouse_shop_opened_ms_ && (now_ms - spouse_shop_opened_ms_) >= 400u) {
+            RawPlayerState move_ps{};
+            if (seh_read_player_state(syms_, move_ps) && move_ps.ready) {
+                const uint8_t* active_p = reinterpret_cast<const uint8_t*>(
+                    move_ps.control_player ? move_ps.control_player : move_ps.self_player);
+                EngineWorldPosition cur_pos{};
+                if (active_p && seh_read_actor_world_pos_locked(syms_, active_p, cur_pos)) {
+                    const float dx = (static_cast<float>(cur_pos.sector_x) - static_cast<float>(spouse_shop_open_sx_)) * 1000.0f +
+                        (cur_pos.x - spouse_shop_open_x_);
+                    const float dy = cur_pos.y - spouse_shop_open_y_;
+                    const float dz = (static_cast<float>(cur_pos.sector_z) - static_cast<float>(spouse_shop_open_sz_)) * 1000.0f +
+                        (cur_pos.z - spouse_shop_open_z_);
+                    const float dist_sq = dx * dx + dy * dy + dz * dz;
+                    if (dist_sq > (0.35f * 0.35f)) {
+                        exit_spouse_shop_session(true);
+                        nax::Logger::instance().info(
+                            "OpenSpouseService: player moved away from shop (%.2fm); closed native view '%s' and exited Store UIMode.",
+                            std::sqrt(dist_sq),
+                            active_service_root_name_.c_str());
+                    }
+                }
+            }
         }
         if (spouse_shop_session_active_) {
             const bool esc_down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-            if (esc_down && !spouse_shop_esc_was_down_ &&
+            const bool b_down = xinput_gamepad_b_down();
+            if (((esc_down && !spouse_shop_esc_was_down_) || (b_down && !spouse_shop_b_was_down_)) &&
                 now_ms >= spouse_shop_opened_ms_ && (now_ms - spouse_shop_opened_ms_) >= 250u) {
                 spouse_shop_esc_pressed_ms_ = now_ms;
             }
             spouse_shop_esc_was_down_ = esc_down;
+            spouse_shop_b_was_down_ = b_down;
             if (spouse_shop_esc_pressed_ms_ != 0 && now_ms >= spouse_shop_esc_pressed_ms_ &&
                 (now_ms - spouse_shop_esc_pressed_ms_) >= 150u) {
                 exit_spouse_shop_session(true);
-                nax::Logger::instance().info("OpenSpouseService: closed native view '%s' on ESC and exited Store UIMode.",
+                nax::Logger::instance().info("OpenSpouseService: closed native view '%s' on ESC/Gamepad-B and exited Store UIMode.",
                     active_service_root_name_.c_str());
             } else if (!spouse_shop_seen_open_ && now_ms >= spouse_shop_opened_ms_ &&
                        (now_ms - spouse_shop_opened_ms_) >= 2500u) {
