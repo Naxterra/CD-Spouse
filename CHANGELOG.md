@@ -2,6 +2,12 @@
 
 All notable changes to `Nax-SpouseJobs` are documented in this file.
 
+## [2.4.4] - 2026-12-30
+
+### Fixed
+- Kept the Witch `RadiantBlessing` (`Heal` / `Buff`) casting pose grounded with a natural forward blessing gesture instead of levitating 0.52m off the ground with wide outstretched arms.
+- Added a 6-second post-spawn settle delay before out-of-combat `need_post_fight_heal` triggers so Witch spouses never launch into a heal cast during initial save load and Wardrobe outfit transitions.
+
 ## [2.4.3] - 2026-12-30
 
 ### Fixed
